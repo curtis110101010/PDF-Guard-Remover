@@ -133,6 +133,11 @@ ipcMain.handle("logs:open", async () => {
 
 ipcMain.handle("logs:path", () => getLogPath());
 
+ipcMain.handle("app:get-info", () => ({
+  name: app.getName(),
+  version: app.getVersion(),
+}));
+
 ipcMain.handle("pdf:process", async (_event, payload) => {
   const workerPath = isDev
     ? { command: "python", args: [path.join(__dirname, "../scripts/pdf_worker.py")] }

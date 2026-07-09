@@ -27,6 +27,7 @@ contextBridge.exposeInMainWorld("pdfTool", {
   openExternal: (targetUrl) => ipcRenderer.invoke("shell:open-external", targetUrl),
   openLog: () => ipcRenderer.invoke("logs:open"),
   getLogPath: () => ipcRenderer.invoke("logs:path"),
+  getAppInfo: () => ipcRenderer.invoke("app:get-info"),
   process: (payload) => ipcRenderer.invoke("pdf:process", payload),
   checkForUpdates: () => ipcRenderer.invoke("update:check"),
   downloadUpdate: () => ipcRenderer.invoke("update:download"),

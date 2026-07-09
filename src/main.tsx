@@ -78,6 +78,7 @@ const pdfTool =
     openExternal: async () => ({ ok: false }),
     openLog: async () => "",
     getLogPath: async () => "",
+    getAppInfo: async () => ({ name: "PDF Guard Remover", version: "" }),
     process: async () => ({ ok: true, items: [] }),
     checkForUpdates: async () => ({ ok: false }),
     downloadUpdate: async () => ({ ok: false }),
@@ -99,6 +100,7 @@ function App() {
   const [results, setResults] = useState<PdfProcessItem[]>([]);
   const [error, setError] = useState("");
   const [updateStatus, setUpdateStatus] = useState<UpdateStatusPayload | null>(null);
+  const [appInfo, setAppInfo] = useState<{ name: string; version: string }>({ name: "PDF Guard Remover", version: "" });
 
   const activeMode = useMemo(() => modes.find((item) => item.value === mode)!, [mode]);
   const successCount = results.filter((item) => item.ok).length;
@@ -107,6 +109,9 @@ function App() {
 
   useEffect(() => pdfTool.onUpdateStatus(setUpdateStatus), []);
   useEffect(() => pdfTool.onFilesDropped(addFiles), []);
+  useEffect(() => {
+    pdfTool.getAppInfo().then(setAppInfo).catch(() => undefined);
+  }, []);
 
   const updateText = useMemo(() => {
     if (!updateStatus) return "检查更新";
@@ -188,7 +193,14 @@ function App() {
                 <FileLock2 size={22} />
               </ThemeIcon>
               <div>
-                <Title order={3}>PDF Guard Remover</Title>
+                <Group gap={8} align="center">
+                  <Title order={3}>{appInfo.name || "PDF Guard Remover"}</Title>
+                  {appInfo.version && (
+                    <Badge size="sm" variant="light" color="gray">
+                      v{appInfo.version}
+                    </Badge>
+                  )}
+                </Group>
                 <Text size="sm" c="dimmed">
                   批处理、权限保护、水印清理
                 </Text>

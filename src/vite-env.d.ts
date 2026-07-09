@@ -44,6 +44,7 @@ interface Window {
     openExternal: (targetUrl: string) => Promise<{ ok: boolean; message?: string }>;
     openLog: () => Promise<string>;
     getLogPath: () => Promise<string>;
+    getAppInfo: () => Promise<{ name: string; version: string }>;
     process: (payload: PdfProcessPayload) => Promise<PdfProcessResponse>;
     checkForUpdates: () => Promise<{ ok: boolean; message?: string }>;
     downloadUpdate: () => Promise<{ ok: boolean; message?: string }>;
