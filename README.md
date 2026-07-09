@@ -1,6 +1,6 @@
 # PDF Guard Remover
 
-![PDF Guard Remover 界面截图](docs/screenshot.png)
+![PDF Guard Remover 界面截图](https://cdn.jsdelivr.net/gh/curtis110101010/PDF-Guard-Remover@main/docs/screenshot.png)
 
 PDF Guard Remover 是一款面向日常办公场景的本地 PDF 批量处理工具，用于快速整理受限制、带软水印或带批注的 PDF 文件。
 
