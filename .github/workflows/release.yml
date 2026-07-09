@@ -38,10 +38,17 @@ jobs:
       - name: Typecheck
         run: npm run lint
 
-      - name: Build and publish GitHub Release
-        run: npm run dist:win -- --publish always
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build Windows installer
+        run: npm run dist:win -- --publish never
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/*.exe
+            release/*.blockmap
+            release/latest.yml
+          generate_release_notes: true
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
