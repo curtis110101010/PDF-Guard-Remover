@@ -1,6 +1,6 @@
 {
   "name": "pdf-guard-remover",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "private": true,
   "description": "Batch PDF guard removal and cleanup utility",
   "author": "PDF Tool Maintainer",
@@ -12,6 +12,7 @@
     "build:worker": "pyinstaller --clean --noconfirm --onefile --name pdf-worker --distpath build/worker --workpath build/pyinstaller --specpath build --exclude-module torch --exclude-module torchvision --exclude-module torchaudio --exclude-module pandas --exclude-module scipy --exclude-module matplotlib --exclude-module IPython --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module PySide6 --exclude-module pygame scripts/pdf_worker.py",
     "dist": "npm run build && npm run build:worker && electron-builder",
     "dist:win": "npm run build && npm run build:worker && electron-builder --win",
+    "dist:mac": "npm run build && npm run build:worker && electron-builder --mac",
     "prepare:edgeone": "node scripts/prepare-edgeone-release.cjs",
     "dist:edgeone": "npm run dist:win -- --publish never && npm run prepare:edgeone",
     "start": "electron .",
@@ -51,8 +52,8 @@
     ],
     "extraResources": [
       {
-        "from": "build/worker/pdf-worker.exe",
-        "to": "pdf-worker.exe"
+        "from": "build/worker/",
+        "to": "."
       }
     ],
     "win": {
@@ -70,6 +71,24 @@
           ]
         }
       ]
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "category": "public.app-category.productivity",
+      "artifactName": "${name}-${version}-${arch}.${ext}"
     },
     "nsis": {
       "artifactName": "${name}-setup-${version}.${ext}",

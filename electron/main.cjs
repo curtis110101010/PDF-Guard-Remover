@@ -139,9 +139,10 @@ ipcMain.handle("app:get-info", () => ({
 }));
 
 ipcMain.handle("pdf:process", async (_event, payload) => {
+  const packagedWorkerName = process.platform === "win32" ? "pdf-worker.exe" : "pdf-worker";
   const workerPath = isDev
     ? { command: "python", args: [path.join(__dirname, "../scripts/pdf_worker.py")] }
-    : { command: path.join(process.resourcesPath, "pdf-worker.exe"), args: [] };
+    : { command: path.join(process.resourcesPath, packagedWorkerName), args: [] };
   appendLog("pdf:start", {
     command: workerPath.command,
     args: workerPath.args,

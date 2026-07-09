@@ -85,3 +85,11 @@
 - 解决方案：在 `requirements.txt` 增加 `cryptography>=3.1`，并在 worker 启动依赖检查中加入 `cryptography`，确保标准 AES/RC4 加密 PDF 可以被读取和重新写出。
 - 关键代码：`requirements.txt`；`scripts/pdf_worker.py` 的 `ensure_deps`。
 - 标签：PDF、加密、AES、RC4、pypdf、cryptography、PyInstaller
+
+### 无 Mac 设备生成 macOS 测试安装包
+
+- 问题：开发者没有苹果电脑，但希望给 Electron PDF 工具生成 macOS 安装包供用户测试。
+- 原因：Electron 应用本体可以在 GitHub Actions 的 macOS runner 上打包；但 Python PyInstaller worker 不能直接使用 Windows 产物，需要在 macOS runner 上重新构建无扩展名的 `pdf-worker`。
+- 解决方案：主进程按平台选择 `pdf-worker.exe` 或 `pdf-worker`；`extraResources` 复制整个 `build/worker` 目录；Release workflow 增加 `macos-13` job，先构建并冒烟测试 worker，再生成未签名的 x64 `.dmg/.zip` 测试包并上传 GitHub Release。
+- 关键代码：`electron/main.cjs` 的平台 worker 路径；`package.json` 的 `dist:mac` 和 `build.mac`；`.github/workflows/release.yml` 的 `build-macos`。
+- 标签：Electron、macOS、GitHub Actions、PyInstaller、未签名测试版、Release
