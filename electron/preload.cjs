@@ -1,0 +1,44 @@
+const { contextBridge, ipcRenderer, webUtils } = require("electron");
+
+window.addEventListener(
+  "drop",
+  (event) => {
+    const files = Array.from(event.dataTransfer?.files || []);
+    const paths = files
+      .map((file) => {
+        try {
+          return webUtils.getPathForFile(file);
+        } catch {
+          return "";
+        }
+      })
+      .filter(Boolean);
+    if (paths.length) {
+      window.dispatchEvent(new CustomEvent("pdf-files-dropped", { detail: paths }));
+    }
+  },
+  true,
+);
+
+contextBridge.exposeInMainWorld("pdfTool", {
+  selectPdfs: () => ipcRenderer.invoke("dialog:select-pdfs"),
+  selectFolder: () => ipcRenderer.invoke("dialog:select-folder"),
+  openPath: (targetPath) => ipcRenderer.invoke("shell:open-path", targetPath),
+  openExternal: (targetUrl) => ipcRenderer.invoke("shell:open-external", targetUrl),
+  openLog: () => ipcRenderer.invoke("logs:open"),
+  getLogPath: () => ipcRenderer.invoke("logs:path"),
+  process: (payload) => ipcRenderer.invoke("pdf:process", payload),
+  checkForUpdates: () => ipcRenderer.invoke("update:check"),
+  downloadUpdate: () => ipcRenderer.invoke("update:download"),
+  installUpdate: () => ipcRenderer.invoke("update:install"),
+  onUpdateStatus: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("update:status", listener);
+    return () => ipcRenderer.removeListener("update:status", listener);
+  },
+  onFilesDropped: (callback) => {
+    const listener = (event) => callback(event.detail || []);
+    window.addEventListener("pdf-files-dropped", listener);
+    return () => window.removeEventListener("pdf-files-dropped", listener);
+  },
+});

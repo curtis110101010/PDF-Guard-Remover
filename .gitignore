@@ -1,0 +1,12 @@
+node_modules/
+dist/
+release/
+edgeone-release/
+edgeone-site/
+build/
+*.spec
+*.pyc
+__pycache__/
+tmp-ui-check.png
+*.log
+.env

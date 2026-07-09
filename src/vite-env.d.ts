@@ -1,0 +1,54 @@
+/// <reference types="vite/client" />
+
+type ProcessMode = "unlock" | "watermark" | "annotations";
+
+interface PdfProcessPayload {
+  mode: ProcessMode;
+  files: string[];
+  outputDir: string;
+  options: {
+    sourcePassword?: string;
+  };
+}
+
+interface PdfProcessItem {
+  file: string;
+  ok: boolean;
+  output: string;
+  message: string;
+}
+
+interface PdfProcessResponse {
+  ok: boolean;
+  error?: string;
+  items: PdfProcessItem[];
+}
+
+interface UpdateStatusPayload {
+  status: "checking" | "available" | "not-available" | "downloading" | "downloaded" | "error";
+  message?: string;
+  progress?: {
+    percent?: number;
+  };
+  info?: {
+    version?: string;
+    releaseName?: string;
+  };
+}
+
+interface Window {
+  pdfTool: {
+    selectPdfs: () => Promise<string[]>;
+    selectFolder: () => Promise<string>;
+    openPath: (targetPath: string) => Promise<void>;
+    openExternal: (targetUrl: string) => Promise<{ ok: boolean; message?: string }>;
+    openLog: () => Promise<string>;
+    getLogPath: () => Promise<string>;
+    process: (payload: PdfProcessPayload) => Promise<PdfProcessResponse>;
+    checkForUpdates: () => Promise<{ ok: boolean; message?: string }>;
+    downloadUpdate: () => Promise<{ ok: boolean; message?: string }>;
+    installUpdate: () => Promise<void>;
+    onUpdateStatus: (callback: (payload: UpdateStatusPayload) => void) => () => void;
+    onFilesDropped: (callback: (paths: string[]) => void) => () => void;
+  };
+}

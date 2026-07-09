@@ -1,0 +1,63 @@
+### PDF 软水印/分层浮水印批量处理架构
+
+- 问题：需要制作一个 PDF 工具，支持批量去编辑锁、去软水印、清理注释。
+- 原因：PDF 权限锁适合用 pypdf 重新写出或加密；软水印常位于 Optional Content Group 分层内容、注释层或可匹配文本内容中，硬水印像素擦除容易误伤正文。
+- 解决方案：采用 Electron + React + Mantine 构建桌面 UI；主进程调用 Python worker。权限处理用 pypdf；软水印优先过滤 `/OC ... BDC ... EMC` 图层内容流，再兜底清理文本和注释水印；普通批注用 PyMuPDF 删除 Annotation 对象。
+- 关键代码：`scripts/pdf_worker.py` 中 `remove_edit_lock`、`remove_soft_watermark`、`remove_all_annotations`。
+- 标签：PDF、软水印、OCG、Electron、pypdf、PyMuPDF
+
+### Electron 桌面应用 GitHub Releases 自动更新
+
+- 问题：桌面 PDF 工具需要分发给别人使用，并支持发布新版本后自动更新。
+- 原因：Electron 应用适合本地处理敏感 PDF；GitHub Releases 可以作为 electron-updater 的更新源；用户机器不应依赖本地 Python 环境。
+- 解决方案：使用 electron-builder 生成 Windows NSIS 安装包和 portable 便携版；使用 electron-updater 检查、下载、安装 GitHub Releases 更新；用 PyInstaller 将 Python PDF worker 打成 `pdf-worker.exe` 并作为 extraResources 随应用分发；用 GitHub Actions 在推送 `v*.*.*` 标签时自动构建并发布 Release。
+- 关键代码：`package.json` 的 `build.publish`、`build:worker`、`dist:win`；`electron/main.cjs` 的 autoUpdater IPC；`.github/workflows/release.yml`。
+- 标签：Electron、自动更新、GitHub Releases、electron-builder、electron-updater、PyInstaller
+
+### Electron 双通道更新方案
+
+- 问题：国内用户访问 GitHub Releases 不稳定，但免费国内静态托管又常有单文件大小限制，无法承载 170MB 级 Electron 安装包。
+- 原因：EdgeOne/Makers 直接上传有单文件大小限制；COS/对象存储不是长期免费。GitHub Releases 免费且适配 electron-updater，但国内网络不可控；百度/夸克网盘适合作为人工下载兜底。
+- 解决方案：主自动更新保留 GitHub Releases，让 electron-updater 自动检查、下载、安装；软件顶部新增“网盘下载”菜单，通过系统浏览器打开百度网盘/夸克网盘永久链接；GitHub Actions 在推送 `v*.*.*` 标签时构建并发布 GitHub Release。
+- 关键代码：`package.json` 的 `build.publish` 使用 GitHub provider；`.github/workflows/release.yml` 的 `npm run dist:win -- --publish always`；`src/update-links.ts` 的网盘链接配置；`electron/main.cjs` 的 `shell:open-external`；`src/main.tsx` 的“网盘下载”菜单。
+- 标签：Electron、自动更新、GitHub Releases、网盘下载、electron-updater、GitHub Actions
+
+### Electron 拖拽 PDF 后提示文件不存在
+
+- 问题：拖拽 PDF 后执行去编辑锁失败，状态/输出显示失败，日志显示 `文件不存在`，payload 中路径类似 `./xxx.pdf`。
+- 原因：新版 Electron 渲染进程中的 `File.path` 不可靠，拖拽文件时可能拿到相对路径或空路径，Python worker 会在项目工作目录下查找，导致找不到真实 PDF。
+- 解决方案：在 preload 中使用 Electron `webUtils.getPathForFile(file)` 获取拖拽文件的真实绝对路径，并暴露给 React Dropzone 使用；主进程增加 UTF-8 日志，便于定位失败原因。
+- 关键代码：`electron/preload.cjs` 的 `getPathForFile`；`src/main.tsx` 的 Dropzone `onDrop`；`electron/main.cjs` 的 `appendLog`。
+- 标签：Electron、文件拖拽、webUtils、PDF、日志
+
+### Electron Dropzone 跨 contextBridge 传 File 失效
+
+- 问题：修复拖拽绝对路径后，Dropzone 不能拖拽导入文件。
+- 原因：把 `File` 对象从 React 通过 contextBridge 传给 preload 再调用 `webUtils.getPathForFile(file)` 不稳定，Electron 的原生 File 对象可能在桥接过程中丢失能力。
+- 解决方案：在 preload 中直接监听捕获阶段 `drop` 事件，立即用 `webUtils.getPathForFile` 转成绝对路径，再通过自定义事件 `pdf-files-dropped` 通知 React；React 只接收字符串路径，不再跨桥传 File 对象。
+- 关键代码：`electron/preload.cjs` 的原生 drop 监听和 `onFilesDropped`；`src/main.tsx` 的 `useEffect(() => window.pdfTool.onFilesDropped(addFiles), [])`。
+- 标签：Electron、Dropzone、contextBridge、拖拽导入、webUtils
+
+### 自动去浮水印避免误伤正文
+
+- 问题：去浮水印功能不应要求输入水印文本，并且不能伤及原文档正文内容。
+- 原因：按用户输入或关键词搜索正文文本再删除，容易把正文中相同文字误删；安全的自动清理应限制在 PDF 分层浮水印和明确标记为水印的注释对象。
+- 解决方案：去水印模式不再要求水印文本；后端只自动过滤名称/属性命中水印特征的 Optional Content Group 图层内容，以及标题/内容/类型明显像水印的 Annotation；不再对页面正文文本做 search/redaction；未发现安全目标时返回“未发现可安全自动移除的浮水印”。
+- 关键代码：`scripts/pdf_worker.py` 的 `remove_soft_watermark`、`collect_soft_watermark_properties`、`remove_watermark_annotations`；`src/main.tsx` 去除水印文本输入。
+- 标签：PDF、浮水印、OCG、Annotation、防误删
+
+### 透明旋转文本水印未被 OCG 规则识别
+
+- 问题：PDF 明明有浮水印，但自动去水印提示“未发现可安全自动移除的浮水印”。
+- 原因：该水印不是 OCG 图层或注释，而是直接写入页面内容流的透明旋转文本；文字内容在 PDF 内容流中可能被编码成短字节串，无法直接按可见文本匹配。
+- 解决方案：增加保守的内容流过滤：识别低透明度 ExtGState、旋转 `cm` 矩阵、大字号、短文本绘制、同页大量重复的组合，只删除符合这些特征的绘制块；不按普通正文文本搜索删除。
+- 关键代码：`scripts/pdf_worker.py` 的 `low_alpha_graphics_states`、`collect_repeated_transparent_text_blocks`、`filter_repeated_transparent_text_watermark`。
+- 标签：PDF、浮水印、透明文本、内容流、pypdf、防误删
+
+### 多形态 PDF 浮水印保守识别
+
+- 问题：不同 PDF 的浮水印可能以 OCG 图层、Artifact 标记、透明旋转文本、透明 Form/Image XObject、注释水印等形式存在，单一规则覆盖不足。
+- 原因：PDF 水印不一定有可读文本或明确名称，可能被编码为短字节串、包在标记内容块中，或作为低透明度 XObject 绘制；但直接删除普通文本/图片会伤及正文。
+- 解决方案：统一内容流过滤器，组合识别：命名 OCG 属性、Watermark/Artifact 标记块、低透明度 ExtGState、旋转或大尺寸矩阵、大字号短文本重复绘制、命名水印 XObject、明显水印注释。只有满足结构化水印特征才删除，普通正文文本不做搜索删除。
+- 关键代码：`scripts/pdf_worker.py` 的 `filter_content_watermarks`、`collect_watermark_artifact_blocks`、`collect_transparent_xobject_blocks`、`collect_repeated_transparent_text_blocks`、`collect_watermark_xobjects`。
+- 标签：PDF、浮水印、Artifact、XObject、OCG、透明度、防误删

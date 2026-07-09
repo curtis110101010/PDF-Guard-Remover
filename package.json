@@ -1,0 +1,92 @@
+{
+  "name": "pdf-guard-remover",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Batch PDF guard removal and cleanup utility",
+  "author": "PDF Tool Maintainer",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && electron .\"",
+    "build": "vite build",
+    "build:worker": "pyinstaller --clean --noconfirm --onefile --name pdf-worker --distpath build/worker --workpath build/pyinstaller --specpath build --exclude-module torch --exclude-module torchvision --exclude-module torchaudio --exclude-module pandas --exclude-module scipy --exclude-module matplotlib --exclude-module IPython --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module PySide6 --exclude-module pygame scripts/pdf_worker.py",
+    "dist": "npm run build && npm run build:worker && electron-builder",
+    "dist:win": "npm run build && npm run build:worker && electron-builder --win",
+    "prepare:edgeone": "node scripts/prepare-edgeone-release.cjs",
+    "dist:edgeone": "npm run dist:win -- --publish never && npm run prepare:edgeone",
+    "start": "electron .",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@mantine/core": "^9.4.1",
+    "@mantine/dropzone": "^9.4.1",
+    "@mantine/hooks": "^9.4.1",
+    "@vitejs/plugin-react": "^5.0.0",
+    "concurrently": "^9.2.1",
+    "electron-updater": "^6.6.8",
+    "lucide-react": "^0.468.0",
+    "react": "^19.2.1",
+    "react-dom": "^19.2.1",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.7",
+    "wait-on": "^9.0.3"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "electron": "^43.1.0",
+    "electron-builder": "^26.0.12",
+    "playwright": "^1.61.1"
+  },
+  "build": {
+    "appId": "com.pdftool.guardremover",
+    "productName": "PDF Guard Remover",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "build/worker/pdf-worker.exe",
+        "to": "pdf-worker.exe"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "artifactName": "${name}-setup-${version}.${ext}",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "portable": {
+      "artifactName": "${name}-portable-${version}.${ext}"
+    },
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "curtis110101010",
+        "repo": "PDF-Guard-Remover"
+      }
+    ]
+  }
+}
