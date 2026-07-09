@@ -30,6 +30,14 @@
 - 关键代码：`electron/preload.cjs` 的 `getPathForFile`；`src/main.tsx` 的 Dropzone `onDrop`；`electron/main.cjs` 的 `appendLog`。
 - 标签：Electron、文件拖拽、webUtils、PDF、日志
 
+### Electron 自动更新错误不应撑破界面
+
+- 问题：安装版启动后顶部显示很长的 GitHub 自动更新报错，并出现默认 `File/Edit/View/Window` 菜单。
+- 原因：GitHub Releases 尚未生成正式 Release 时，electron-updater 请求 `/releases/latest` 会返回 406/404；主进程把底层英文异常原样传给渲染进程，前端按钮直接渲染完整错误文本。Electron 默认应用菜单未隐藏。
+- 解决方案：主进程将自动更新异常写入日志，并转成短中文提示；前端更新按钮固定显示短文案，详细原因仅放在 `title`；启动时调用 `Menu.setApplicationMenu(null)` 隐藏默认菜单。
+- 关键代码：`electron/main.cjs` 的 `friendlyUpdateError`、`Menu.setApplicationMenu(null)`；`src/main.tsx` 的 `updateText` 和按钮 `title`。
+- 标签：Electron、自动更新、GitHub Releases、UI、错误处理
+
 ### Electron Dropzone 跨 contextBridge 传 File 失效
 
 - 问题：修复拖拽绝对路径后，Dropzone 不能拖拽导入文件。
