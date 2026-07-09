@@ -455,7 +455,7 @@ function App() {
                         <div>
                           <Text fw={700}>版权信息</Text>
                           <Text size="sm" c="dimmed">
-                            淘宝@PDF编辑软件服务、闲鱼@巴黎宁静的贝尔
+                            淘宝@PDF编辑软件服务
                           </Text>
                         </div>
                       </Group>
@@ -484,3 +484,4 @@ function App() {
 }
 
 ReactDOM.createRoot(document.getElementById("root")!).render(<App />);
+
