@@ -22,3 +22,7 @@ PDF Guard Remover 是一款面向日常办公场景的本地 PDF 批量处理工
 ## 处理原则
 
 软件优先处理 PDF 中可识别的软水印、分层浮水印和注释层对象。对于扫描件水印、图片硬水印或已经和正文合成到同一图像里的水印，软件不会强行擦除，避免误伤正文内容。
+
+## Star 增长趋势
+
+[![Star History Chart](https://api.star-history.com/svg?repos=curtis110101010/PDF-Guard-Remover&type=Date)](https://www.star-history.com/#curtis110101010/PDF-Guard-Remover&Date)
