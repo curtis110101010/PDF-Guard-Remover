@@ -115,7 +115,7 @@ function App() {
     if (updateStatus.status === "downloading") return `下载中 ${Math.round(updateStatus.progress?.percent || 0)}%`;
     if (updateStatus.status === "downloaded") return "重启安装";
     if (updateStatus.status === "not-available") return "已是最新版";
-    return updateStatus.message || "更新失败";
+    return "更新失败";
   }, [updateStatus]);
 
   const handleUpdate = async () => {
@@ -202,6 +202,7 @@ function App() {
                 leftSection={<RefreshCw size={14} />}
                 onClick={handleUpdate}
                 loading={updateStatus?.status === "checking" || updateStatus?.status === "downloading"}
+                title={updateStatus?.status === "error" ? updateStatus.message : undefined}
               >
                 {updateText}
               </Button>
