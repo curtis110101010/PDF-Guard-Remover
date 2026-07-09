@@ -77,3 +77,11 @@
 - 解决方案：统一内容流过滤器，组合识别：命名 OCG 属性、Watermark/Artifact 标记块、低透明度 ExtGState、旋转或大尺寸矩阵、大字号短文本重复绘制、命名水印 XObject、明显水印注释。只有满足结构化水印特征才删除，普通正文文本不做搜索删除。
 - 关键代码：`scripts/pdf_worker.py` 的 `filter_content_watermarks`、`collect_watermark_artifact_blocks`、`collect_transparent_xobject_blocks`、`collect_repeated_transparent_text_blocks`、`collect_watermark_xobjects`。
 - 标签：PDF、浮水印、Artifact、XObject、OCG、透明度、防误删
+
+### AES 加密 PDF 处理缺少 cryptography
+
+- 问题：处理 128/256 位 AES 加密 PDF 时报错 `cryptography>=3.1 is required for AES algorithm`。
+- 原因：pypdf 的 AES 解密需要额外安装 `cryptography`，但项目依赖和 PyInstaller 打包链路未显式包含它。
+- 解决方案：在 `requirements.txt` 增加 `cryptography>=3.1`，并在 worker 启动依赖检查中加入 `cryptography`，确保标准 AES/RC4 加密 PDF 可以被读取和重新写出。
+- 关键代码：`requirements.txt`；`scripts/pdf_worker.py` 的 `ensure_deps`。
+- 标签：PDF、加密、AES、RC4、pypdf、cryptography、PyInstaller

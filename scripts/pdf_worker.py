@@ -20,6 +20,10 @@ def ensure_deps():
         import pypdf  # noqa: F401
     except Exception:
         missing.append("pypdf")
+    try:
+        import cryptography  # noqa: F401
+    except Exception:
+        missing.append("cryptography")
     if missing:
         raise RuntimeError(
             "缺少 Python 依赖："
