@@ -1,87 +1,26 @@
 # PDF Guard Remover
 
-一个本地运行的 PDF 桌面工具，支持批量去编辑锁、清理软水印/分层浮水印、清理注释批注。
+PDF Guard Remover 是一款面向日常办公场景的本地 PDF 批量处理工具，用于快速整理受限制、带软水印或带批注的 PDF 文件。
 
-## 开发运行
+## 主要用途
 
-```bash
-npm install
-python -m pip install -r requirements.txt
-npm run dev
-```
+- 批量去除 PDF 编辑限制，生成可编辑副本
+- 批量清理 PDF 软水印、分层浮水印和水印注释
+- 批量清理 PDF 注释、批注、高亮、图章、绘图和形状标记
+- 支持多个 PDF 一次性导入处理
+- 输出为新文件，不覆盖原始 PDF
 
-## 本地打包 Windows 安装包
+## 适用场景
 
-```bash
-npm run dist:win
-```
+- 文档存在编辑限制，需要生成便于后续处理的副本
+- PDF 中带有分层浮水印、透明文字水印或水印注释
+- 需要批量删除 PDF 中的批注、标记、图章或高亮
+- 需要在本地离线处理敏感 PDF 文件
 
-产物会输出到 `release/`。
+## 处理原则
 
-## 更新方案
+软件优先处理 PDF 中可识别的软水印、分层浮水印和注释层对象。对于扫描件水印、图片硬水印或已经和正文合成到同一图像里的水印，软件不会强行擦除，避免误伤正文内容。
 
-当前采用双通道更新：
+## 版权信息
 
-- 软件内 GitHub Releases 自动检查更新
-- 软件内提供百度网盘、夸克网盘永久链接，用户点击后用浏览器下载新版
-
-## GitHub Releases 自动更新
-
-正式发布前，先把 `package.json` 里的 GitHub 仓库信息改成你的仓库：
-
-```json
-"publish": [
-  {
-    "provider": "github",
-    "owner": "你的GitHub用户名",
-    "repo": "你的仓库名"
-  }
-]
-```
-
-注意：这个配置会写进安装包。改完仓库信息后必须重新打包，并让用户安装这版安装包，后续才能自动更新。
-
-本地打包：
-
-```bash
-npm run dist:win
-```
-
-产物会在 `release/`，其中自动更新需要：
-
-```text
-latest.yml
-pdf-guard-remover-setup-x.y.z.exe
-pdf-guard-remover-setup-x.y.z.exe.blockmap
-```
-
-## 网盘下载链接
-
-网盘链接配置在：
-
-```text
-src/update-links.ts
-```
-
-拿到百度网盘、夸克网盘永久链接后，把对应 `url` 填进去即可。
-
-## GitHub Actions 发布
-
-```bash
-npm version patch
-git push
-git push --tags
-```
-
-GitHub Actions 会自动：
-
-1. 构建 Windows 安装包
-2. 生成 `latest.yml`
-3. 发布到 GitHub Releases
-4. 同时上传 `windows-release` 工件作为备份
-
-## 注意
-
-- 分发版会内置 Python worker，不要求用户安装 Python。
-- 当前硬水印/扫描件像素水印不做自动擦除，避免误伤正文。
-- Windows 自动更新依赖 NSIS 安装版，便携版主要用于免安装试用。
+闲鱼-巴黎宁静的贝尔
