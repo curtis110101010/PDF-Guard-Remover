@@ -38,6 +38,14 @@
 - 关键代码：`electron/main.cjs` 的 `friendlyUpdateError`、`Menu.setApplicationMenu(null)`；`src/main.tsx` 的 `updateText` 和按钮 `title`。
 - 标签：Electron、自动更新、GitHub Releases、UI、错误处理
 
+### GitHub Actions 成功但 Releases 为空
+
+- 问题：推送版本 tag 后 GitHub Actions 显示成功，但仓库 Releases 页面仍为空，软件自动更新也找不到 `/releases/latest`。
+- 原因：只依赖 `electron-builder --publish always` 隐式发布不够可靠；workflow 可以构建成功并上传 artifact，但没有显式调用 GitHub Release 创建/上传步骤，最终不会生成正式 Release。
+- 解决方案：构建步骤改为 `npm run dist:win -- --publish never`，然后使用 `softprops/action-gh-release@v2` 显式创建 GitHub Release，并上传 `release/*.exe`、`release/*.blockmap`、`release/latest.yml`。
+- 关键代码：`.github/workflows/release.yml` 的 `Build Windows installer` 和 `Publish GitHub Release`。
+- 标签：GitHub Actions、Release、electron-builder、自动更新、CI/CD
+
 ### Electron Dropzone 跨 contextBridge 传 File 失效
 
 - 问题：修复拖拽绝对路径后，Dropzone 不能拖拽导入文件。
