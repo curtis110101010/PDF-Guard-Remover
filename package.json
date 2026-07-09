@@ -1,6 +1,6 @@
 {
   "name": "pdf-guard-remover",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "private": true,
   "description": "Batch PDF guard removal and cleanup utility",
   "author": "PDF Tool Maintainer",
@@ -74,18 +74,8 @@
     },
     "mac": {
       "target": [
-        {
-          "target": "dmg",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "zip",
-          "arch": [
-            "x64"
-          ]
-        }
+        "dmg",
+        "zip"
       ],
       "category": "public.app-category.productivity",
       "artifactName": "${name}-${version}-${arch}.${ext}"

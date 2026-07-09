@@ -60,7 +60,7 @@ jobs:
             release/latest.yml
 
   build-macos:
-    runs-on: macos-13
+    runs-on: macos-latest
 
     steps:
       - name: Checkout
