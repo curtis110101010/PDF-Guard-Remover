@@ -455,7 +455,7 @@ function App() {
                         <div>
                           <Text fw={700}>版权信息</Text>
                           <Text size="sm" c="dimmed">
-                            淘宝@PDF编辑软件服务
+                            大希软件服务
                           </Text>
                         </div>
                       </Group>

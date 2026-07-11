@@ -1,9 +1,9 @@
 {
   "name": "pdf-guard-remover",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "private": true,
   "description": "Batch PDF guard removal and cleanup utility",
-  "author": "PDF Tool Maintainer",
+  "author": "大希软件服务",
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
