@@ -93,3 +93,27 @@
 - 解决方案：主进程按平台选择 `pdf-worker.exe` 或 `pdf-worker`；`extraResources` 复制整个 `build/worker` 目录；Release workflow 增加 `macos-latest` job，先构建并冒烟测试 worker，再按 runner 原生架构生成未签名 `.dmg/.zip` 测试包并上传 GitHub Release。
 - 关键代码：`electron/main.cjs` 的平台 worker 路径；`package.json` 的 `dist:mac` 和 `build.mac`；`.github/workflows/release.yml` 的 `build-macos`。
 - 标签：Electron、macOS、GitHub Actions、PyInstaller、未签名测试版、Release
+
+### 实验性去硬水印光栅化处理
+
+- 问题：部分 PDF 水印已经压平成页面像素或扫描图，OCG、Annotation、Artifact、透明文本等软水印规则无法识别。
+- 原因：硬水印不再保留 PDF 结构对象，只能从渲染后的图像像素上按颜色/亮度特征擦除；但通用像素擦除容易误伤浅灰正文、表格底色和图片细节。
+- 解决方案：新增独立“去硬水印”实验模式，不并入默认去水印；用 PyMuPDF 将页面按 144 DPI 渲染为 RGB 图像，只对白色背景上的浅灰、近中性像素做阈值刷白，再重建图片版 PDF；前端提供轻度/标准/强力三档并明确提示会丢失文本层、链接和矢量结构。
+- 关键代码：`scripts/pdf_worker.py` 的 `remove_hard_watermark`、`clean_light_gray_pixels`、`HARD_WATERMARK_PRESETS`；`src/main.tsx` 的 `hardWatermark` 模式和强度选择。
+- 标签：PDF、硬水印、光栅化、像素阈值、PyMuPDF、实验模式
+
+### 扫描软件页脚图片水印结构化删除
+
+- 问题：CamScanner/扫描全能王导出的 PDF 每页底部带二维码和品牌页脚，但普通软水印规则无法识别。
+- 原因：主体扫描页和页脚标识都是 Image XObject；页脚对象没有 watermark 命名，只是固定在页面底部/右下角的小图片贴片，不能靠 OCG、Annotation 或命名 XObject 匹配。
+- 解决方案：在去水印模式中先用 PyMuPDF 收集跨页重复的底部小图片 xref，单页仅在元数据明显来自 CamScanner/扫描全能王时启用；再映射到 pypdf 页面资源名；过滤内容流中的 `q cm Do Q` 图片绘制块，并删除对应 `/XObject` 资源引用，保留主体扫描图。
+- 关键代码：`scripts/pdf_worker.py` 的 `collect_repeated_footer_image_xrefs`、`collect_footer_image_blocks`、`remove_xobject_resource_entries`、`filter_content_watermarks`。
+- 标签：PDF、CamScanner、扫描全能王、Image XObject、页脚水印、内容流
+
+### 注释清理可选删除页眉页脚文字
+
+- 问题：清理注释功能需要支持清理 PDF 页面页眉页脚文字，但不应默认删除正文附近内容。
+- 原因：页眉页脚文字属于页面正文绘制内容，不是 Annotation 对象；直接默认删除顶部/底部文字可能误伤合法标题、正文尾注或表格内容；单页 PDF 的页眉页脚无法依赖跨页重复检测。
+- 解决方案：前端在清理注释模式分别提供“同时清理页眉文字”和“同时清理页脚文字”复选框；后端仅按勾选区域清理页面顶部/底部区域的跨页重复短文本、同页顶部和底部重复短文本、页码类文本，默认仍只删除 Annotation 对象。
+- 关键代码：`src/main.tsx` 的 `clearHeaderText`、`clearFooterText` 选项；`scripts/pdf_worker.py` 的 `remove_header_footer_text`、`header_footer_text_candidates`、`remove_all_annotations`。
+- 标签：PDF、Annotation、页眉、页脚、页码、PyMuPDF、防误删

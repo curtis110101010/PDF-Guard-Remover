@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 
-type ProcessMode = "unlock" | "watermark" | "annotations";
+type ProcessMode = "unlock" | "watermark" | "hardWatermark" | "annotations";
+type HardWatermarkPreset = "light" | "standard" | "strong";
 
 interface PdfProcessPayload {
   mode: ProcessMode;
@@ -8,6 +9,10 @@ interface PdfProcessPayload {
   outputDir: string;
   options: {
     sourcePassword?: string;
+    hardWatermarkPreset?: HardWatermarkPreset;
+    clearHeaderText?: boolean;
+    clearFooterText?: boolean;
+    clearHeaderFooterText?: boolean;
   };
 }
 

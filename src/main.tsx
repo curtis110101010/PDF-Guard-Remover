@@ -5,6 +5,7 @@ import {
   AppShell,
   Badge,
   Button,
+  Checkbox,
   Container,
   Divider,
   Group,
@@ -30,7 +31,6 @@ import {
   KeyRound,
   MessageSquareOff,
   Play,
-  RefreshCw,
   ShieldCheck,
   Sparkles,
   Info,
@@ -39,6 +39,7 @@ import {
   Wand2,
   DownloadCloud,
   ChevronDown,
+  ImageOff,
 } from "lucide-react";
 import "@mantine/core/styles.css";
 import "@mantine/dropzone/styles.css";
@@ -50,21 +51,28 @@ const modes = [
     value: "unlock",
     label: "去编辑锁",
     title: "批量去除 PDF 编辑限制",
-    description: "重新写出可编辑副本。若文件有打开密码，请填写源文件密码。",
+    description: "无损去除文档编辑修改、打印限制。若文件有打开密码，请填写源文件密码。",
     icon: UnlockKeyhole,
   },
   {
     value: "watermark",
-    label: "去水印",
-    title: "批量清理文本/注释水印",
-    description: "优先清理软水印/分层浮水印，并辅助清理文本水印和注释水印。",
+    label: "去软水印",
+    title: "批量清理软水印",
+    description: "无损清理分层浮水印、结构化水印和疑似水印的注释对象，支持扫描全能王水印去除。",
     icon: Wand2,
+  },
+  {
+    value: "hardWatermark",
+    label: "去硬水印",
+    title: "实验模式清理文字、图片硬水印（仅浅灰水印）",
+    description: "有损擦除浅灰文字或图案水印，生成图片版PDF，底部可选三种强度，当去软水印无法去除时使用。",
+    icon: ImageOff,
   },
   {
     value: "annotations",
     label: "清理注释",
-    title: "批量清理 PDF 注释批注",
-    description: "删除高亮、文本批注、图章、绘图、形状等 PDF Annotation 对象。",
+    title: "批量清理 PDF 注释和页眉页脚文字",
+    description: "删除高亮、文本批注、图章、绘图、形状等 Annotation 对象，可选清理页面页眉页脚文字。",
     icon: MessageSquareOff,
   },
 ] as const;
@@ -96,10 +104,12 @@ function App() {
   const [files, setFiles] = useState<string[]>([]);
   const [outputDir, setOutputDir] = useState("");
   const [sourcePassword, setSourcePassword] = useState("");
+  const [hardWatermarkPreset, setHardWatermarkPreset] = useState<HardWatermarkPreset>("standard");
+  const [clearHeaderText, setClearHeaderText] = useState(false);
+  const [clearFooterText, setClearFooterText] = useState(false);
   const [busy, setBusy] = useState(false);
   const [results, setResults] = useState<PdfProcessItem[]>([]);
   const [error, setError] = useState("");
-  const [updateStatus, setUpdateStatus] = useState<UpdateStatusPayload | null>(null);
   const [appInfo, setAppInfo] = useState<{ name: string; version: string }>({ name: "PDF Guard Remover", version: "" });
 
   const activeMode = useMemo(() => modes.find((item) => item.value === mode)!, [mode]);
@@ -107,37 +117,13 @@ function App() {
   const failedCount = results.filter((item) => !item.ok).length;
   const canRun = files.length > 0 && outputDir.length > 0;
 
-  useEffect(() => pdfTool.onUpdateStatus(setUpdateStatus), []);
   useEffect(() => pdfTool.onFilesDropped(addFiles), []);
   useEffect(() => {
     pdfTool.getAppInfo().then(setAppInfo).catch(() => undefined);
   }, []);
 
-  const updateText = useMemo(() => {
-    if (!updateStatus) return "检查更新";
-    if (updateStatus.status === "checking") return "检查中";
-    if (updateStatus.status === "available") return `发现 ${updateStatus.info?.version || "新版本"}`;
-    if (updateStatus.status === "downloading") return `下载中 ${Math.round(updateStatus.progress?.percent || 0)}%`;
-    if (updateStatus.status === "downloaded") return "重启安装";
-    if (updateStatus.status === "not-available") return "已是最新版";
-    return "更新失败";
-  }, [updateStatus]);
-
-  const handleUpdate = async () => {
-    if (updateStatus?.status === "available") {
-      await pdfTool.downloadUpdate();
-      return;
-    }
-    if (updateStatus?.status === "downloaded") {
-      await pdfTool.installUpdate();
-      return;
-    }
-    await pdfTool.checkForUpdates();
-  };
-
   const openManualUpdateLink = async (url: string) => {
     if (!url) {
-      setUpdateStatus({ status: "error", message: "网盘下载链接稍后提供" });
       return;
     }
     await pdfTool.openExternal(url);
@@ -175,6 +161,9 @@ function App() {
       outputDir,
       options: {
         sourcePassword,
+        hardWatermarkPreset,
+        clearHeaderText,
+        clearFooterText,
       },
     });
 
@@ -202,22 +191,11 @@ function App() {
                   )}
                 </Group>
                 <Text size="sm" c="dimmed">
-                  批处理、权限保护、水印清理
+                  批处理、去除权限保护、水印清理
                 </Text>
               </div>
             </Group>
             <Group gap="xs">
-              <Button
-                size="xs"
-                variant="light"
-                color={updateStatus?.status === "available" || updateStatus?.status === "downloaded" ? "cyan" : "gray"}
-                leftSection={<RefreshCw size={14} />}
-                onClick={handleUpdate}
-                loading={updateStatus?.status === "checking" || updateStatus?.status === "downloading"}
-                title={updateStatus?.status === "error" ? updateStatus.message : undefined}
-              >
-                {updateText}
-              </Button>
               <Menu shadow="md" width={150} position="bottom-end">
                 <Menu.Target>
                   <Button
@@ -227,7 +205,7 @@ function App() {
                     leftSection={<DownloadCloud size={14} />}
                     rightSection={<ChevronDown size={13} />}
                   >
-                    网盘下载
+                    网盘更新下载
                   </Button>
                 </Menu.Target>
                 <Menu.Dropdown>
@@ -253,7 +231,7 @@ function App() {
             <div className="workspace">
               <section className="control-panel">
                 <Stack gap="md">
-                  <Group justify="space-between" align="flex-start">
+                  <Stack gap="sm" align="flex-start">
                     <div>
                       <Title order={3}>{activeMode.title}</Title>
                       <Text c="dimmed" mt={4}>
@@ -263,7 +241,7 @@ function App() {
                     <ThemeIcon size={42} radius="md" variant="light" color="teal">
                       <activeMode.icon size={24} />
                     </ThemeIcon>
-                  </Group>
+                  </Stack>
 
                   <Tabs value={mode} onChange={(value) => setMode(value as ProcessMode)}>
                     <Tabs.List grow>
@@ -281,9 +259,9 @@ function App() {
                     multiple
                     onDrop={() => undefined}
                   >
-                    <Stack align="center" gap={6}>
-                      <ThemeIcon size={44} radius="md" variant="light" color="cyan">
-                        <FileText size={24} />
+                    <Stack align="center" gap={4}>
+                      <ThemeIcon size={38} radius="md" variant="light" color="cyan">
+                        <FileText size={21} />
                       </ThemeIcon>
                       <Text fw={600}>拖入 PDF 文件到这里</Text>
                       <Text size="xs" c="dimmed">
@@ -322,6 +300,35 @@ function App() {
                       onChange={(event) => setSourcePassword(event.currentTarget.value)}
                       leftSection={<KeyRound size={16} />}
                     />
+
+                    {mode === "hardWatermark" && (
+                      <SegmentedControl
+                        value={hardWatermarkPreset}
+                        onChange={(value) => setHardWatermarkPreset(value as HardWatermarkPreset)}
+                        data={[
+                          { label: "轻度", value: "light" },
+                          { label: "标准", value: "standard" },
+                          { label: "强力", value: "strong" },
+                        ]}
+                      />
+                    )}
+
+                    {mode === "annotations" && (
+                      <Group grow align="flex-start">
+                        <Checkbox
+                          label="同时清理页眉文字"
+                          description="仅清理页面顶部重复短文本"
+                          checked={clearHeaderText}
+                          onChange={(event) => setClearHeaderText(event.currentTarget.checked)}
+                        />
+                        <Checkbox
+                          label="同时清理页脚文字"
+                          description="仅清理页面底部重复短文本和页码类文本"
+                          checked={clearFooterText}
+                          onChange={(event) => setClearFooterText(event.currentTarget.checked)}
+                        />
+                      </Group>
+                    )}
 
                   </Stack>
 
@@ -379,12 +386,17 @@ function App() {
                   )}
                   {mode === "annotations" && (
                     <Alert color="cyan" variant="light" icon={<MessageSquareOff size={18} />}>
-                      此模式会删除 PDF 注释层对象，不会主动擦除正文内容或页面图像。
+                      默认只删除 PDF 注释层对象；勾选后会按选择额外清理页面顶部或底部的重复文字和页码类文本。
                     </Alert>
                   )}
                   {mode === "watermark" && (
                     <Alert color="yellow" variant="light" icon={<Sparkles size={18} />}>
-                      自动清理分层浮水印和水印注释。不会按正文文本搜索删除内容，避免误伤原文档。
+                      无损清理分层软水印、结构化水印和疑似水印的注释对象，支持扫描全能王水印去除。不会按正文文本搜索删除内容，避免误伤原文档。
+                    </Alert>
+                  )}
+                  {mode === "hardWatermark" && (
+                    <Alert color="orange" variant="light" icon={<ImageOff size={18} />}>
+                      有损擦除浅灰文字或图案水印，生成图片版PDF，底部可选三种强度，当去软水印无法去除时使用。
                     </Alert>
                   )}
 
@@ -455,7 +467,7 @@ function App() {
                         <div>
                           <Text fw={700}>版权信息</Text>
                           <Text size="sm" c="dimmed">
-                            大希软件服务
+                            淘宝@大希软件服务
                           </Text>
                         </div>
                       </Group>

@@ -1,5 +1,4 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require("electron");
-const { autoUpdater } = require("electron-updater");
 const path = require("path");
 const { spawn } = require("child_process");
 const fs = require("fs");
@@ -24,14 +23,6 @@ function appendLog(scope, data) {
     data,
   });
   fs.appendFileSync(getLogPath(), `${line}\n`, "utf8");
-}
-
-function friendlyUpdateError(error) {
-  appendLog("update:error", { message: error.message, stack: error.stack });
-  if (/404|406|latest version|releases\/latest|No published versions/i.test(error.message || "")) {
-    return "暂未发布可自动更新版本";
-  }
-  return "检查更新失败";
 }
 
 function maskPayload(payload) {
@@ -68,29 +59,9 @@ function createWindow() {
   mainWindow = win;
 }
 
-function notifyRenderer(channel, payload) {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send(channel, payload);
-  }
-}
-
-function configureAutoUpdater() {
-  if (isDev) return;
-
-  autoUpdater.autoDownload = false;
-  autoUpdater.on("checking-for-update", () => notifyRenderer("update:status", { status: "checking" }));
-  autoUpdater.on("update-available", (info) => notifyRenderer("update:status", { status: "available", info }));
-  autoUpdater.on("update-not-available", () => notifyRenderer("update:status", { status: "not-available" }));
-  autoUpdater.on("download-progress", (progress) => notifyRenderer("update:status", { status: "downloading", progress }));
-  autoUpdater.on("update-downloaded", (info) => notifyRenderer("update:status", { status: "downloaded", info }));
-  autoUpdater.on("error", (error) => notifyRenderer("update:status", { status: "error", message: friendlyUpdateError(error) }));
-}
-
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
   createWindow();
-  configureAutoUpdater();
-  if (!isDev) autoUpdater.checkForUpdates().catch(() => undefined);
 });
 
 app.on("window-all-closed", () => {
@@ -207,21 +178,13 @@ ipcMain.handle("pdf:process", async (_event, payload) => {
 });
 
 ipcMain.handle("update:check", async () => {
-  if (isDev) return { ok: false, message: "开发模式不检查更新" };
-  try {
-    const result = await autoUpdater.checkForUpdates();
-    return { ok: true, updateInfo: result?.updateInfo };
-  } catch (error) {
-    return { ok: false, message: friendlyUpdateError(error) };
-  }
+  return { ok: false, message: "已关闭在线更新，请使用网盘更新下载" };
 });
 
 ipcMain.handle("update:download", async () => {
-  if (isDev) return { ok: false, message: "开发模式不下载更新" };
-  await autoUpdater.downloadUpdate();
-  return { ok: true };
+  return { ok: false, message: "已关闭在线下载更新，请使用网盘更新下载" };
 });
 
 ipcMain.handle("update:install", () => {
-  if (!isDev) autoUpdater.quitAndInstall();
+  return { ok: false, message: "已关闭在线安装更新，请使用网盘更新下载" };
 });

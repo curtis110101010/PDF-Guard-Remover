@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -304,6 +305,26 @@ def collect_transparent_xobject_blocks(content, low_alpha_states: set[str], wate
     return blocks if len(blocks) >= 2 or watermark_xobjects else []
 
 
+def collect_footer_image_blocks(content, footer_image_names: set[str]) -> list[tuple[int, int]]:
+    if not footer_image_names:
+        return []
+    blocks: list[tuple[int, int]] = []
+    operations = content.operations
+    for index, (operands, operator) in enumerate(operations):
+        if operator_name(operator) != "Do" or not operands or str(operands[0]) not in footer_image_names:
+            continue
+        start = index
+        end = index
+        if index >= 1 and operator_name(operations[index - 1][1]) == "cm":
+            start = index - 1
+        if start >= 1 and operator_name(operations[start - 1][1]) == "q":
+            start -= 1
+        if index + 1 < len(operations) and operator_name(operations[index + 1][1]) == "Q":
+            end = index + 1
+        blocks.append((start, end))
+    return blocks
+
+
 def collect_watermark_xobjects(page) -> set[str]:
     resources = page.get("/Resources") or {}
     xobjects = resources.get("/XObject") or {}
@@ -323,7 +344,80 @@ def collect_watermark_xobjects(page) -> set[str]:
     return matches
 
 
-def filter_content_watermarks(page, layer_names: set[str]) -> bool:
+def page_xobject_names_by_xref(page) -> dict[int, str]:
+    resources = page.get("/Resources") or {}
+    xobjects = resources.get("/XObject") or {}
+    xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
+    names: dict[int, str] = {}
+    for name, ref in xobjects.items():
+        xref = getattr(ref, "idnum", None)
+        if xref is not None:
+            names[int(xref)] = str(name)
+    return names
+
+
+def remove_xobject_resource_entries(page, names: set[str]):
+    if not names:
+        return
+    resources = page.get("/Resources") or {}
+    xobjects = resources.get("/XObject") or {}
+    xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
+    for name in names:
+        key = NameObject(name)
+        if key in xobjects:
+            del xobjects[key]
+
+
+def is_footer_image_rect(rect, page_rect) -> bool:
+    width = rect.width
+    height = rect.height
+    page_width = page_rect.width
+    page_height = page_rect.height
+    if width <= 0 or height <= 0:
+        return False
+    is_small = width <= page_width * 0.38 and height <= page_height * 0.14
+    is_footer = rect.y0 >= page_height * 0.78
+    is_side_logo = rect.x0 >= page_width * 0.55 or rect.x1 <= page_width * 0.45
+    return is_small and is_footer and is_side_logo
+
+
+def metadata_matches_scan_app(metadata: dict) -> bool:
+    text = " ".join(str(value) for value in metadata.values() if value).lower()
+    return "camscanner" in text or "扫描全能王" in text
+
+
+def collect_repeated_footer_image_xrefs(input_path: str, password: str) -> dict[int, set[int]]:
+    doc = fitz.open(input_path)
+    if doc.needs_pass:
+        if not doc.authenticate(password or ""):
+            raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+
+    page_candidates: dict[int, set[int]] = {}
+    appearances: dict[int, int] = {}
+    allow_single_page_footer = metadata_matches_scan_app(doc.metadata or {})
+    for page_index, page in enumerate(doc):
+        page_candidates[page_index] = set()
+        for image in page.get_images(full=True):
+            xref = int(image[0])
+            rects = page.get_image_rects(xref)
+            if any(is_footer_image_rect(rect, page.rect) for rect in rects):
+                page_candidates[page_index].add(xref)
+                appearances[xref] = appearances.get(xref, 0) + 1
+
+    has_multiple_pages = doc.page_count >= 2
+    doc.close()
+
+    result: dict[int, set[int]] = {}
+    for page_index, xrefs in page_candidates.items():
+        repeated = {xref for xref in xrefs if appearances.get(xref, 0) >= 2}
+        if repeated:
+            result[page_index] = repeated
+        elif allow_single_page_footer and not has_multiple_pages and len(xrefs) == 1:
+            result[page_index] = set(xrefs)
+    return result
+
+
+def filter_content_watermarks(page, layer_names: set[str], footer_image_names: set[str] | None = None) -> bool:
     contents = page.get_contents()
     if contents is None:
         return False
@@ -335,6 +429,7 @@ def filter_content_watermarks(page, layer_names: set[str]) -> bool:
     blocks.extend(collect_watermark_artifact_blocks(content))
     blocks.extend(collect_repeated_transparent_text_blocks(content, low_alpha_states))
     blocks.extend(collect_transparent_xobject_blocks(content, low_alpha_states, watermark_xobjects))
+    blocks.extend(collect_footer_image_blocks(content, footer_image_names or set()))
 
     if layer_names:
         filtered = []
@@ -370,6 +465,7 @@ def filter_content_watermarks(page, layer_names: set[str]) -> bool:
         skip_indexes.update(range(start, end + 1))
     if skip_indexes:
         content.operations = [operation for index, operation in enumerate(content.operations) if index not in skip_indexes]
+        remove_xobject_resource_entries(page, footer_image_names or set())
 
     write_content_stream(page, content.operations)
     return True
@@ -401,14 +497,94 @@ def remove_watermark_annotations(input_path: str, output_path: str, password: st
     return True
 
 
+def normalize_footer_text(text: str) -> str:
+    return re.sub(r"\s+", "", text or "").lower()
+
+
+def is_page_number_text(text: str) -> bool:
+    normalized = normalize_footer_text(text)
+    return bool(
+        re.fullmatch(r"[.\-]*\d{1,4}[.\-]*", normalized)
+        or re.fullmatch(r"第\d{1,4}页", normalized)
+        or re.fullmatch(r"page\d{1,4}", normalized)
+        or re.fullmatch(r"\d{1,4}/\d{1,4}", normalized)
+    )
+
+
+def header_footer_text_candidates(doc) -> list[list[tuple[fitz.Rect, str, str]]]:
+    pages: list[list[tuple[fitz.Rect, str, str]]] = []
+    for page in doc:
+        page_candidates: list[tuple[fitz.Rect, str, str]] = []
+        header_bottom = page.rect.height * 0.14
+        footer_top = page.rect.height * 0.86
+        for block in page.get_text("dict").get("blocks", []):
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                spans = line.get("spans", [])
+                text = "".join(span.get("text", "") for span in spans).strip()
+                if not text:
+                    continue
+                rect = fitz.Rect(line.get("bbox"))
+                zone = ""
+                if rect.y1 <= header_bottom:
+                    zone = "header"
+                elif rect.y0 >= footer_top:
+                    zone = "footer"
+                is_short = len(text) <= 80
+                is_reasonable_height = rect.height <= page.rect.height * 0.04
+                if zone and is_short and is_reasonable_height:
+                    page_candidates.append((rect, text, zone))
+        pages.append(page_candidates)
+    return pages
+
+
+def remove_header_footer_text(doc, clear_header: bool, clear_footer: bool) -> int:
+    if not clear_header and not clear_footer:
+        return 0
+
+    candidates_by_page = header_footer_text_candidates(doc)
+    text_counts: dict[str, int] = {}
+    for candidates in candidates_by_page:
+        seen_on_page = {normalize_footer_text(text) for _rect, text, _zone in candidates if normalize_footer_text(text)}
+        for text in seen_on_page:
+            text_counts[text] = text_counts.get(text, 0) + 1
+
+    removed = 0
+    for page, candidates in zip(doc, candidates_by_page):
+        page_removed = 0
+        zones_by_text: dict[str, set[str]] = {}
+        for _rect, text, zone in candidates:
+            normalized = normalize_footer_text(text)
+            if normalized:
+                zones_by_text.setdefault(normalized, set()).add(zone)
+        for rect, text, _zone in candidates:
+            normalized = normalize_footer_text(text)
+            appears_in_header_and_footer = zones_by_text.get(normalized, set()) == {"header", "footer"}
+            zone_allowed = (_zone == "header" and clear_header) or (_zone == "footer" and clear_footer)
+            should_remove = text_counts.get(normalized, 0) >= 2 or appears_in_header_and_footer or is_page_number_text(text)
+            if not zone_allowed or not should_remove:
+                continue
+            redaction_rect = rect + (-2, -1, 2, 1)
+            page.add_redact_annot(redaction_rect, fill=(1, 1, 1))
+            removed += 1
+            page_removed += 1
+        if page_removed:
+            page.apply_redactions()
+    return removed
+
+
 def remove_soft_watermark(input_path: str, output_path: str, password: str):
     reader = open_reader(input_path, password)
     layer_names = collect_soft_watermark_properties(reader, [])
+    footer_image_xrefs = collect_repeated_footer_image_xrefs(input_path, password)
     writer = PdfWriter()
     removed_content = 0
 
-    for page in reader.pages:
-        if filter_content_watermarks(page, layer_names):
+    for page_index, page in enumerate(reader.pages):
+        names_by_xref = page_xobject_names_by_xref(page)
+        footer_image_names = {names_by_xref[xref] for xref in footer_image_xrefs.get(page_index, set()) if xref in names_by_xref}
+        if filter_content_watermarks(page, layer_names, footer_image_names):
             removed_content += 1
         writer.add_page(page)
 
@@ -426,24 +602,116 @@ def remove_soft_watermark(input_path: str, output_path: str, password: str):
     raise RuntimeError("未发现可安全自动移除的浮水印")
 
 
-def remove_all_annotations(input_path: str, output_path: str, password: str):
+def remove_all_annotations(input_path: str, output_path: str, password: str, options: dict) -> tuple[int, int]:
     doc = fitz.open(input_path)
     if doc.needs_pass:
         if not doc.authenticate(password or ""):
             raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
 
-    removed = 0
+    removed_annotations = 0
     for page in doc:
         for annot in list(page.annots() or []):
             page.delete_annot(annot)
-            removed += 1
+            removed_annotations += 1
 
-    if removed == 0:
+    clear_header = bool(options.get("clearHeaderText") or options.get("clearHeaderFooterText"))
+    clear_footer = bool(options.get("clearFooterText") or options.get("clearHeaderFooterText"))
+    removed_header_footer_text = remove_header_footer_text(doc, clear_header, clear_footer)
+
+    if removed_annotations == 0 and removed_header_footer_text == 0:
         doc.close()
-        raise RuntimeError("未发现可清理的 PDF 注释")
+        raise RuntimeError("未发现可清理的 PDF 注释或页眉页脚文字")
 
     doc.save(output_path, garbage=4, deflate=True, clean=True)
     doc.close()
+    return removed_annotations, removed_header_footer_text
+
+
+HARD_WATERMARK_PRESETS = {
+    "light": {
+        "min_rgb": 190,
+        "max_rgb": 248,
+        "neutral_tolerance": 22,
+    },
+    "standard": {
+        "min_rgb": 176,
+        "max_rgb": 250,
+        "neutral_tolerance": 36,
+    },
+    "strong": {
+        "min_rgb": 160,
+        "max_rgb": 252,
+        "neutral_tolerance": 54,
+    },
+}
+
+
+def hard_watermark_options(options: dict):
+    preset_name = options.get("hardWatermarkPreset") or "standard"
+    preset = HARD_WATERMARK_PRESETS.get(preset_name, HARD_WATERMARK_PRESETS["standard"])
+    return {
+        "min_rgb": int(preset["min_rgb"]),
+        "max_rgb": int(preset["max_rgb"]),
+        "neutral_tolerance": int(preset["neutral_tolerance"]),
+        "dpi": 144,
+    }
+
+
+def clean_light_gray_pixels(pixmap, cleanup_options: dict) -> tuple[object, int]:
+    min_rgb = cleanup_options["min_rgb"]
+    max_rgb = cleanup_options["max_rgb"]
+    neutral_tolerance = cleanup_options["neutral_tolerance"]
+    samples = bytearray(pixmap.samples)
+    removed = 0
+
+    for index in range(0, len(samples), 3):
+        red = samples[index]
+        green = samples[index + 1]
+        blue = samples[index + 2]
+        brightest = max(red, green, blue)
+        darkest = min(red, green, blue)
+        is_light = min_rgb <= darkest and brightest <= max_rgb
+        is_neutral = brightest - darkest <= neutral_tolerance
+        if is_light and is_neutral:
+            samples[index] = 255
+            samples[index + 1] = 255
+            samples[index + 2] = 255
+            removed += 1
+
+    cleaned = fitz.Pixmap(fitz.csRGB, pixmap.width, pixmap.height, bytes(samples), False)
+    return cleaned, removed
+
+
+def remove_hard_watermark(input_path: str, output_path: str, password: str, options: dict):
+    source = fitz.open(input_path)
+    if source.needs_pass:
+        if not source.authenticate(password or ""):
+            raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+
+    cleanup_options = hard_watermark_options(options)
+    scale = cleanup_options["dpi"] / 72
+    matrix = fitz.Matrix(scale, scale)
+    output = fitz.open()
+    removed_pixels = 0
+
+    for page in source:
+        pixmap = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
+        cleaned, page_removed_pixels = clean_light_gray_pixels(pixmap, cleanup_options)
+        removed_pixels += page_removed_pixels
+        target_page = output.new_page(width=page.rect.width, height=page.rect.height)
+        target_page.insert_image(target_page.rect, pixmap=cleaned)
+
+    if source.metadata:
+        output.set_metadata(source.metadata)
+
+    if removed_pixels == 0:
+        output.close()
+        source.close()
+        raise RuntimeError("未发现符合阈值的浅灰硬水印像素")
+
+    output.save(output_path, garbage=4, deflate=True)
+    output.close()
+    source.close()
 
 
 def run(payload):
@@ -473,10 +741,31 @@ def run(payload):
                     options.get("sourcePassword", ""),
                 )
                 results.append(Result(file_path, True, output, "已清理浮水印").__dict__)
+            elif mode == "hardWatermark":
+                output = safe_output_path(file_path, output_dir, "-hard-watermark-removed")
+                remove_hard_watermark(
+                    file_path,
+                    output,
+                    options.get("sourcePassword", ""),
+                    options,
+                )
+                results.append(Result(file_path, True, output, "已实验性清理硬水印").__dict__)
             elif mode == "annotations":
                 output = safe_output_path(file_path, output_dir, "-annotations-removed")
-                remove_all_annotations(file_path, output, options.get("sourcePassword", ""))
-                results.append(Result(file_path, True, output, "已清理所有注释").__dict__)
+                removed_annotations, removed_header_footer_text = remove_all_annotations(file_path, output, options.get("sourcePassword", ""), options)
+                if removed_header_footer_text:
+                    clear_header = bool(options.get("clearHeaderText") or options.get("clearHeaderFooterText"))
+                    clear_footer = bool(options.get("clearFooterText") or options.get("clearHeaderFooterText"))
+                    if clear_header and clear_footer:
+                        text_target = "页眉页脚文字"
+                    elif clear_header:
+                        text_target = "页眉文字"
+                    else:
+                        text_target = "页脚文字"
+                    message = f"已清理注释和{text_target}" if removed_annotations else f"已清理{text_target}"
+                else:
+                    message = "已清理所有注释"
+                results.append(Result(file_path, True, output, message).__dict__)
             else:
                 raise RuntimeError("未知处理模式")
         except Exception as exc:
