@@ -11,6 +11,7 @@ import {
   Group,
   MantineProvider,
   Menu,
+  Modal,
   PasswordInput,
   Progress,
   SegmentedControl,
@@ -110,6 +111,7 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [results, setResults] = useState<PdfProcessItem[]>([]);
   const [error, setError] = useState("");
+  const [changelogOpened, setChangelogOpened] = useState(false);
   const [appInfo, setAppInfo] = useState<{ name: string; version: string }>({ name: "PDF Guard Remover", version: "" });
 
   const activeMode = useMemo(() => modes.find((item) => item.value === mode)!, [mode]);
@@ -174,6 +176,13 @@ function App() {
 
   return (
     <MantineProvider defaultColorScheme="dark" theme={{ primaryColor: "teal", radius: { md: "8px", lg: "8px" } }}>
+      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title="更新日志" centered>
+        <Stack gap="xs">
+          <Text>1. 去软水印新增“扫描全能王”水印的功能。</Text>
+          <Text>2. 新增去硬水印（实验性功能）。</Text>
+          <Text>3. 其余功能性改进及修复。</Text>
+        </Stack>
+      </Modal>
       <AppShell header={{ height: 64 }} padding="sm">
         <AppShell.Header className="app-header">
           <Group h="100%" px="lg" justify="space-between">
@@ -218,6 +227,9 @@ function App() {
               </Menu>
               <Button size="xs" variant="subtle" color="gray" leftSection={<FileText size={14} />} onClick={() => pdfTool.openLog()}>
                 打开日志
+              </Button>
+              <Button size="xs" variant="subtle" color="gray" leftSection={<Info size={14} />} onClick={() => setChangelogOpened(true)}>
+                更新日志
               </Button>
               <Badge variant="light" color="teal" leftSection={<ShieldCheck size={14} />}>
                 本地处理
