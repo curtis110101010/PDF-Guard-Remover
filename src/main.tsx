@@ -176,7 +176,7 @@ function App() {
 
   return (
     <MantineProvider defaultColorScheme="dark" theme={{ primaryColor: "teal", radius: { md: "8px", lg: "8px" } }}>
-      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title="更新日志" centered>
+      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${appInfo.version || "0.1.11"}`} centered>
         <Stack gap="xs">
           <Text>1. 去软水印新增“扫描全能王”水印的功能。</Text>
           <Text>2. 新增去硬水印（实验性功能）。</Text>
