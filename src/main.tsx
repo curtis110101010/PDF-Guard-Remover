@@ -332,16 +332,7 @@ function App() {
 
                   </Stack>
 
-                  <Group justify="space-between">
-                    <Button
-                      variant="subtle"
-                      color="red"
-                      leftSection={<Trash2 size={16} />}
-                      onClick={clearTasks}
-                      disabled={!files.length || busy}
-                    >
-                      清空列表
-                    </Button>
+                  <Group justify="center">
                     <Button leftSection={<Play size={17} />} onClick={run} disabled={!canRun} loading={busy}>
                       开始处理
                     </Button>
