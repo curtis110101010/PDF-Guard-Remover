@@ -65,8 +65,8 @@ const modes = [
   {
     value: "hardWatermark",
     label: "去硬水印",
-    title: "实验模式清理文字、图片硬水印（仅浅灰水印）",
-    description: "有损擦除浅灰文字或图案水印，生成图片版PDF，底部可选三种强度，当去软水印无法去除时使用。",
+    title: "实验模式清理文字、图片硬水印",
+    description: "有损擦除浅灰水印，可选清理彩色浅水印并生成图片版 PDF；当去软水印无法去除时使用。",
     icon: ImageOff,
   },
   {
@@ -106,6 +106,7 @@ function App() {
   const [outputDir, setOutputDir] = useState("");
   const [sourcePassword, setSourcePassword] = useState("");
   const [hardWatermarkPreset, setHardWatermarkPreset] = useState<HardWatermarkPreset>("standard");
+  const [removeColoredWatermark, setRemoveColoredWatermark] = useState(false);
   const [clearHeaderText, setClearHeaderText] = useState(false);
   const [clearFooterText, setClearFooterText] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -164,6 +165,7 @@ function App() {
       options: {
         sourcePassword,
         hardWatermarkPreset,
+        removeColoredWatermark,
         clearHeaderText,
         clearFooterText,
       },
@@ -179,7 +181,7 @@ function App() {
       <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${appInfo.version || "0.1.11"}`} centered>
         <Stack gap="xs">
           <Text>1. 去软水印功能中新增支持清除“扫描全能王”水印。</Text>
-          <Text>2. 新增去硬水印（实验性功能）。</Text>
+          <Text>2. 去硬水印支持可选清理彩色浅水印。</Text>
           <Text>3. 其余功能性改进及修复。</Text>
         </Stack>
       </Modal>
@@ -314,15 +316,23 @@ function App() {
                     />
 
                     {mode === "hardWatermark" && (
-                      <SegmentedControl
-                        value={hardWatermarkPreset}
-                        onChange={(value) => setHardWatermarkPreset(value as HardWatermarkPreset)}
-                        data={[
-                          { label: "轻度", value: "light" },
-                          { label: "标准", value: "standard" },
-                          { label: "强力", value: "strong" },
-                        ]}
-                      />
+                      <Stack gap="sm">
+                        <SegmentedControl
+                          value={hardWatermarkPreset}
+                          onChange={(value) => setHardWatermarkPreset(value as HardWatermarkPreset)}
+                          data={[
+                            { label: "轻度", value: "light" },
+                            { label: "标准", value: "standard" },
+                            { label: "强力", value: "strong" },
+                          ]}
+                        />
+                        <Checkbox
+                          label="同时清理彩色浅水印"
+                          description="适合黑白扫描件；可能使彩色文字、图表或图片褪色"
+                          checked={removeColoredWatermark}
+                          onChange={(event) => setRemoveColoredWatermark(event.currentTarget.checked)}
+                        />
+                      </Stack>
                     )}
 
                     {mode === "annotations" && (
@@ -399,7 +409,7 @@ function App() {
                   )}
                   {mode === "hardWatermark" && (
                     <Alert color="orange" variant="light" icon={<ImageOff size={18} />}>
-                      有损擦除浅灰文字或图案水印，生成图片版PDF，底部可选三种强度，当去软水印无法去除时使用。
+                      有损擦除浅灰文字或图案水印并生成图片版 PDF。彩色浅水印清理默认关闭，仅建议用于黑白扫描件。
                     </Alert>
                   )}
 

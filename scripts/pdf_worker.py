@@ -2,6 +2,7 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -632,16 +633,25 @@ HARD_WATERMARK_PRESETS = {
         "min_rgb": 190,
         "max_rgb": 248,
         "neutral_tolerance": 22,
+        "color_min_rgb": 205,
+        "color_chroma": 34,
+        "color_white_min_rgb": 160,
     },
     "standard": {
         "min_rgb": 176,
         "max_rgb": 250,
         "neutral_tolerance": 36,
+        "color_min_rgb": 175,
+        "color_chroma": 24,
+        "color_white_min_rgb": 115,
     },
     "strong": {
         "min_rgb": 160,
         "max_rgb": 252,
         "neutral_tolerance": 54,
+        "color_min_rgb": 145,
+        "color_chroma": 16,
+        "color_white_min_rgb": 80,
     },
 }
 
@@ -653,15 +663,55 @@ def hard_watermark_options(options: dict):
         "min_rgb": int(preset["min_rgb"]),
         "max_rgb": int(preset["max_rgb"]),
         "neutral_tolerance": int(preset["neutral_tolerance"]),
+        "color_min_rgb": int(preset["color_min_rgb"]),
+        "color_chroma": int(preset["color_chroma"]),
+        "color_white_min_rgb": int(preset["color_white_min_rgb"]),
+        "remove_colored": bool(options.get("removeColoredWatermark")),
         "dpi": 144,
     }
 
 
-def clean_light_gray_pixels(pixmap, cleanup_options: dict) -> tuple[object, int]:
+def color_hue_key(red: int, green: int, blue: int) -> int:
+    channels = (red, green, blue)
+    ordered = sorted(range(3), key=channels.__getitem__)
+    low, middle, high = ordered
+    if channels[high] - channels[middle] >= channels[middle] - channels[low]:
+        return high
+    return low + 3
+
+
+def collect_colored_watermark_hues(samples: bytearray, cleanup_options: dict) -> set[int]:
+    color_min_rgb = cleanup_options["color_min_rgb"]
+    color_chroma = cleanup_options["color_chroma"]
+    hue_counts = Counter()
+    colored_pixels = 0
+    total_pixels = len(samples) // 3
+
+    for index in range(0, len(samples), 3):
+        red, green, blue = samples[index : index + 3]
+        brightest = max(red, green, blue)
+        darkest = min(red, green, blue)
+        if darkest >= color_min_rgb and brightest - darkest >= color_chroma:
+            hue_counts[color_hue_key(red, green, blue)] += 1
+            colored_pixels += 1
+
+    if colored_pixels == 0 or colored_pixels / max(total_pixels, 1) > 0.12:
+        return set()
+
+    minimum_pixels = max(32, total_pixels // 20000)
+    return {hue for hue, count in hue_counts.items() if count >= minimum_pixels}
+
+
+def clean_hard_watermark_pixels(pixmap, cleanup_options: dict) -> tuple[object, int]:
     min_rgb = cleanup_options["min_rgb"]
     max_rgb = cleanup_options["max_rgb"]
     neutral_tolerance = cleanup_options["neutral_tolerance"]
     samples = bytearray(pixmap.samples)
+    colored_hues = (
+        collect_colored_watermark_hues(samples, cleanup_options)
+        if cleanup_options["remove_colored"]
+        else set()
+    )
     removed = 0
 
     for index in range(0, len(samples), 3):
@@ -676,6 +726,25 @@ def clean_light_gray_pixels(pixmap, cleanup_options: dict) -> tuple[object, int]
             samples[index] = 255
             samples[index + 1] = 255
             samples[index + 2] = 255
+            removed += 1
+            continue
+
+        chroma = brightest - darkest
+        if colored_hues:
+            hue = color_hue_key(red, green, blue)
+            if hue not in colored_hues:
+                continue
+            is_colored_edge = (
+                darkest >= cleanup_options["color_white_min_rgb"]
+                and chroma >= max(3, cleanup_options["color_chroma"] // 4)
+            )
+            is_colored_overlap = chroma >= cleanup_options["color_chroma"]
+            if not is_colored_edge and not is_colored_overlap:
+                continue
+            replacement = 255 if is_colored_edge else darkest
+            samples[index] = replacement
+            samples[index + 1] = replacement
+            samples[index + 2] = replacement
             removed += 1
 
     cleaned = fitz.Pixmap(fitz.csRGB, pixmap.width, pixmap.height, bytes(samples), False)
@@ -696,7 +765,7 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
 
     for page in source:
         pixmap = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
-        cleaned, page_removed_pixels = clean_light_gray_pixels(pixmap, cleanup_options)
+        cleaned, page_removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options)
         removed_pixels += page_removed_pixels
         target_page = output.new_page(width=page.rect.width, height=page.rect.height)
         target_page.insert_image(target_page.rect, pixmap=cleaned)
@@ -707,7 +776,7 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
     if removed_pixels == 0:
         output.close()
         source.close()
-        raise RuntimeError("未发现符合阈值的浅灰硬水印像素")
+        raise RuntimeError("未发现符合阈值的浅色硬水印像素")
 
     output.save(output_path, garbage=4, deflate=True)
     output.close()
@@ -749,7 +818,8 @@ def run(payload):
                     options.get("sourcePassword", ""),
                     options,
                 )
-                results.append(Result(file_path, True, output, "已实验性清理硬水印").__dict__)
+                message = "已实验性清理彩色浅水印" if options.get("removeColoredWatermark") else "已实验性清理硬水印"
+                results.append(Result(file_path, True, output, message).__dict__)
             elif mode == "annotations":
                 output = safe_output_path(file_path, output_dir, "-annotations-removed")
                 removed_annotations, removed_header_footer_text = remove_all_annotations(file_path, output, options.get("sourcePassword", ""), options)

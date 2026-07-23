@@ -117,3 +117,11 @@
 - 解决方案：前端在清理注释模式分别提供“同时清理页眉文字”和“同时清理页脚文字”复选框；后端仅按勾选区域清理页面顶部/底部区域的跨页重复短文本、同页顶部和底部重复短文本、页码类文本，默认仍只删除 Annotation 对象。
 - 关键代码：`src/main.tsx` 的 `clearHeaderText`、`clearFooterText` 选项；`scripts/pdf_worker.py` 的 `remove_header_footer_text`、`header_footer_text_candidates`、`remove_all_annotations`。
 - 标签：PDF、Annotation、页眉、页脚、页码、PyMuPDF、防误删
+
+### 彩色浅水印保守光栅化清理
+
+- 问题：去硬水印只能处理浅灰、近中性色像素，压平到扫描页中的浅红、浅蓝等彩色水印会残留。
+- 原因：现有规则要求 RGB 通道差不超过中性容差，彩色浅水印具有明显色差；直接清除所有彩色像素又会误伤彩色文字、图表和图片。
+- 解决方案：增加默认关闭的“同时清理彩色浅水印”选项；先从高亮度彩色像素识别页面主要水印色相，再清除同色相主体及浅色抗锯齿边缘；覆盖黑字的深色水印像素仅转为灰度，并在彩色像素占比过高时停止彩色清理。
+- 关键代码：`scripts/pdf_worker.py` 的 `collect_colored_watermark_hues`、`color_hue_key`、`clean_hard_watermark_pixels`；`src/main.tsx` 的 `removeColoredWatermark` 选项。
+- 标签：PDF、硬水印、彩色浅水印、色相检测、光栅化、PyMuPDF、防误删

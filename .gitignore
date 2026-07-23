@@ -8,5 +8,8 @@ build/
 *.pyc
 __pycache__/
 tmp-ui-check.png
+tmp/
+output/playwright/
+.playwright-cli/
 *.log
 .env

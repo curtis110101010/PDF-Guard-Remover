@@ -10,6 +10,7 @@ interface PdfProcessPayload {
   options: {
     sourcePassword?: string;
     hardWatermarkPreset?: HardWatermarkPreset;
+    removeColoredWatermark?: boolean;
     clearHeaderText?: boolean;
     clearFooterText?: boolean;
     clearHeaderFooterText?: boolean;
