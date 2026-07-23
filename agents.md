@@ -94,6 +94,14 @@
 - 关键代码：`electron/main.cjs` 的平台 worker 路径；`package.json` 的 `dist:mac` 和 `build.mac`；`.github/workflows/release.yml` 的 `build-macos`。
 - 标签：Electron、macOS、GitHub Actions、PyInstaller、未签名测试版、Release
 
+### Release 工作流因 Artifact 配额失败
+
+- 问题：GitHub Actions 已成功构建并发布 Release，但任务最终因 Artifact 存储配额不足显示失败。
+- 原因：Release 资产和 `actions/upload-artifact` 是独立上传链路；安装包已经由 `softprops/action-gh-release` 上传后，额外的 Artifact 上传仍会占用配额并导致 job 失败。
+- 解决方案：发布工作流只保留构建及 GitHub Release 上传步骤，删除重复的 `actions/upload-artifact` 步骤；安装包统一从 Release 下载。
+- 关键代码：`.github/workflows/release.yml` 的两个 `Publish GitHub Release` 步骤。
+- 标签：GitHub Actions、Release、Artifact、配额、CI/CD
+
 ### 实验性去硬水印光栅化处理
 
 - 问题：部分 PDF 水印已经压平成页面像素或扫描图，OCG、Annotation、Artifact、透明文本等软水印规则无法识别。
