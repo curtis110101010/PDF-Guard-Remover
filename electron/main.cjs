@@ -73,12 +73,26 @@ app.on("activate", () => {
   if (BrowserWindow.getAllWindows().length === 0) createWindow();
 });
 
-ipcMain.handle("dialog:select-pdfs", async () => {
-  const result = await dialog.showOpenDialog({
+ipcMain.handle("dialog:select-pdfs", async (event) => {
+  const owner = BrowserWindow.fromWebContents(event.sender);
+  const options = {
     properties: ["openFile", "multiSelections"],
     filters: [{ name: "PDF files", extensions: ["pdf"] }],
-  });
-  return result.canceled ? [] : result.filePaths;
+  };
+  appendLog("dialog:select-pdfs:start", { hasOwner: Boolean(owner) });
+  try {
+    const result = owner
+      ? await dialog.showOpenDialog(owner, options)
+      : await dialog.showOpenDialog(options);
+    appendLog("dialog:select-pdfs:close", {
+      canceled: result.canceled,
+      fileCount: result.filePaths.length,
+    });
+    return result.canceled ? [] : result.filePaths;
+  } catch (error) {
+    appendLog("dialog:select-pdfs:error", { message: error.message });
+    throw error;
+  }
 });
 
 ipcMain.handle("dialog:select-folder", async () => {

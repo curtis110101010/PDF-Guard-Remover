@@ -178,11 +178,11 @@ function App() {
 
   return (
     <MantineProvider defaultColorScheme="dark" theme={{ primaryColor: "teal", radius: { md: "8px", lg: "8px" } }}>
-      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${appInfo.version || "0.1.11"}`} centered>
+      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${appInfo.version || "0.1.12"}`} centered>
         <Stack gap="xs">
-          <Text>1. 去软水印功能中新增支持清除“扫描全能王”水印。</Text>
-          <Text>2. 去硬水印支持可选清理彩色浅水印。</Text>
-          <Text>3. 其余功能性改进及修复。</Text>
+          <Text>1. 去硬水印支持清理彩色浅水印。</Text>
+          <Text>2. 修复“选择 PDF”无法导入文件的问题。</Text>
+          <Text>3. 优化默认窗口大小和内容显示。</Text>
         </Stack>
       </Modal>
       <AppShell header={{ height: 64 }} padding="sm">
@@ -271,6 +271,7 @@ function App() {
                     className="dropzone"
                     accept={["application/pdf"]}
                     multiple
+                    activateOnClick={false}
                     onDrop={() => undefined}
                   >
                     <Stack align="center" gap={4}>
@@ -281,11 +282,18 @@ function App() {
                       <Text size="xs" c="dimmed">
                         也可以点击下方按钮批量选择
                       </Text>
-                      <Button leftSection={<FolderOpen size={16} />} variant="light" onClick={selectPdfs}>
-                        选择 PDF
-                      </Button>
                     </Stack>
                   </Dropzone>
+                  <Group justify="center">
+                    <Button
+                      type="button"
+                      leftSection={<FolderOpen size={16} />}
+                      variant="light"
+                      onClick={() => void selectPdfs()}
+                    >
+                      选择 PDF
+                    </Button>
+                  </Group>
 
                   <Group grow>
                     <TextInput label="已选择文件" value={`${files.length} 个 PDF`} readOnly />

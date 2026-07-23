@@ -133,3 +133,11 @@
 - 解决方案：启用 `useContentSize`，让默认宽高按网页内容区计算，并将默认内容区高度调整为 900px，确保最复杂的去硬水印模式完整显示。
 - 关键代码：`electron/main.cjs` 的 BrowserWindow `height` 和 `useContentSize` 配置。
 - 标签：Electron、BrowserWindow、窗口尺寸、useContentSize、UI
+
+### Dropzone 内选择 PDF 按钮无法导入文件
+
+- 问题：点击“选择 PDF”后无法把选中的 PDF 加入任务列表。
+- 原因：按钮嵌套在 Mantine Dropzone 内，点击时 Dropzone 自带的浏览器文件选择与 Electron IPC 对话框同时响应；Dropzone 的 `onDrop` 又不接收浏览器 File，最终选择结果被丢弃。
+- 解决方案：为 Dropzone 设置 `activateOnClick={false}`，只保留拖拽能力；把“选择 PDF”按钮移出 Dropzone 覆盖范围并单独调用 preload 暴露的 Electron 文件对话框；主进程把对话框绑定到当前 BrowserWindow。
+- 关键代码：`src/main.tsx` 的 Dropzone 和“选择 PDF”按钮；`electron/main.cjs` 的 `dialog:select-pdfs` IPC。
+- 标签：Electron、Mantine、Dropzone、文件选择、IPC、事件冒泡
