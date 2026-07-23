@@ -7,6 +7,6 @@ export const manualUpdateLinks = [
   {
     id: "quark",
     label: "夸克网盘",
-    url: "https://pan.quark.cn/s/c1dc53d89aa5",
+    url: "https://pan.quark.cn/s/cf9523acfce2",
   },
 ] as const;
