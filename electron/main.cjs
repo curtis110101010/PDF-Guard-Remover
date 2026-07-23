@@ -38,7 +38,8 @@ function maskPayload(payload) {
 function createWindow() {
   const win = new BrowserWindow({
     width: 1280,
-    height: 860,
+    height: 900,
+    useContentSize: true,
     minWidth: 960,
     minHeight: 720,
     title: "PDF Guard Remover",

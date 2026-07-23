@@ -125,3 +125,11 @@
 - 解决方案：增加默认关闭的“同时清理彩色浅水印”选项；先从高亮度彩色像素识别页面主要水印色相，再清除同色相主体及浅色抗锯齿边缘；覆盖黑字的深色水印像素仅转为灰度，并在彩色像素占比过高时停止彩色清理。
 - 关键代码：`scripts/pdf_worker.py` 的 `collect_colored_watermark_hues`、`color_hue_key`、`clean_hard_watermark_pixels`；`src/main.tsx` 的 `removeColoredWatermark` 选项。
 - 标签：PDF、硬水印、彩色浅水印、色相检测、光栅化、PyMuPDF、防误删
+
+### Electron 默认窗口底部内容显示不全
+
+- 问题：软件默认打开后，去硬水印模式底部的彩色水印选项或开始处理按钮不能完整显示，需要在左侧面板内滚动。
+- 原因：BrowserWindow 的 `1280×860` 默认按包含系统标题栏的窗口外框计算，Windows 标题栏占用部分高度，实际网页内容区不足。
+- 解决方案：启用 `useContentSize`，让默认宽高按网页内容区计算，并将默认内容区高度调整为 900px，确保最复杂的去硬水印模式完整显示。
+- 关键代码：`electron/main.cjs` 的 BrowserWindow `height` 和 `useContentSize` 配置。
+- 标签：Electron、BrowserWindow、窗口尺寸、useContentSize、UI
