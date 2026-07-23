@@ -1,9 +1,6 @@
 node_modules/
 dist/
 release/
-edgeone-release/
-edgeone-site/
-edgeone-pages-source.zip
 build/
 *.spec
 *.pyc

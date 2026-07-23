@@ -13,8 +13,6 @@
     "dist": "npm run build && npm run build:worker && electron-builder",
     "dist:win": "npm run build && npm run build:worker && electron-builder --win",
     "dist:mac": "npm run build && npm run build:worker && electron-builder --mac",
-    "prepare:edgeone": "node scripts/prepare-edgeone-release.cjs",
-    "dist:edgeone": "npm run prepare:edgeone",
     "start": "electron .",
     "lint": "tsc --noEmit"
   },

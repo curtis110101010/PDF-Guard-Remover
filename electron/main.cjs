@@ -102,7 +102,7 @@ async function getUpdateMetadata(force = false) {
     });
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) {
-        throw new Error(`更新服务未公开访问（${response.status}），请检查 EdgeOne 项目的访问权限`);
+        throw new Error(`更新服务未公开访问（${response.status}），请检查更新地址的访问权限`);
       }
       throw new Error(`更新服务器返回 ${response.status}`);
     }

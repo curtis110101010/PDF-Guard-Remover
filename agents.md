@@ -17,7 +17,7 @@
 ### Electron 双通道更新方案
 
 - 问题：国内用户访问 GitHub Releases 不稳定，但免费国内静态托管又常有单文件大小限制，无法承载 170MB 级 Electron 安装包。
-- 原因：EdgeOne/Makers 直接上传有单文件大小限制；COS/对象存储不是长期免费。GitHub Releases 免费且适配 electron-updater，但国内网络不可控；百度/夸克网盘适合作为人工下载兜底。
+- 原因：部分国内静态托管有单文件大小限制；对象存储不是长期免费。GitHub Releases 免费且适配 electron-updater，但国内网络不可控；百度/夸克网盘适合作为人工下载兜底。
 - 解决方案：主自动更新保留 GitHub Releases，让 electron-updater 自动检查、下载、安装；软件顶部新增“网盘下载”菜单，通过系统浏览器打开百度网盘/夸克网盘永久链接；GitHub Actions 在推送 `v*.*.*` 标签时构建并发布 GitHub Release。
 - 关键代码：`package.json` 的 `build.publish` 使用 GitHub provider；`.github/workflows/release.yml` 的 `npm run dist:win -- --publish always`；`src/update-links.ts` 的网盘链接配置；`electron/main.cjs` 的 `shell:open-external`；`src/main.tsx` 的“网盘下载”菜单。
 - 标签：Electron、自动更新、GitHub Releases、网盘下载、electron-updater、GitHub Actions
@@ -148,20 +148,4 @@
 - 原因：前端仅保存远程元数据，按钮文案只在发现新版本时变化，也未显示请求失败信息。
 - 解决方案：手动查询完成后显示“已是最新版本 / 发现新版本 / 查询失败”状态标签；查询成功时自动打开远程更新日志。
 - 关键代码：`src/main.tsx` 的 `checkUpdateMetadata`、`updateCheckResult`。
-- 标签：Electron、更新检查、UI 反馈、EdgeOne
-
-### Electron 直连 EdgeOne 返回 401
-
-- 问题：软件主进程请求 EdgeOne Pages 的 `update.json` 时返回 `401 UNAUTHORIZED`，但浏览器可正常打开同一地址。
-- 原因：Node 原生 `fetch` 不使用 Chromium 网络栈，未继承系统代理或与 EdgeOne Pages 的网络访问路径不兼容。
-- 解决方案：在 Electron 主进程使用 `net.fetch` 请求版本元数据，使请求使用 Chromium 的网络和系统代理配置。
-- 关键代码：`electron/main.cjs` 的 `getUpdateMetadata`。
-- 标签：Electron、EdgeOne、net.fetch、代理、更新检查
-
-### EdgeOne 浏览器可访问但桌面软件返回 401
-
-- 问题：浏览器已登录状态下能打开 EdgeOne 的 `update.json`，但 Electron 软件匿名请求仍返回 401。
-- 原因：浏览器可能携带 EdgeOne 访问会话或经过特定代理；Electron 应用不会复用浏览器 Cookie，必须能匿名读取公开地址。
-- 解决方案：将 EdgeOne 生产项目设为公开访问，并使用无痕窗口验证；客户端对 401/403 显示明确的部署权限提示。
-- 关键代码：`electron/main.cjs` 的 `getUpdateMetadata`。
-- 标签：EdgeOne、访问控制、401、Electron、更新检查
+- 标签：Electron、更新检查、UI 反馈
