@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell, net } = require("electron");
 const path = require("path");
 const { spawn } = require("child_process");
 const fs = require("fs");
@@ -6,6 +6,8 @@ const fs = require("fs");
 const isDev = !app.isPackaged;
 let mainWindow;
 let logPath;
+const UPDATE_METADATA_URL = "https://curtis110101010.github.io/PDF-Guard-Remover-Update/update.json";
+const UPDATE_METADATA_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 function getLogPath() {
   if (!logPath) {
@@ -33,6 +35,100 @@ function maskPayload(payload) {
       sourcePassword: payload.options?.sourcePassword ? "***" : "",
     },
   };
+}
+
+function getUpdateMetadataCachePath() {
+  return path.join(app.getPath("userData"), "update-metadata-cache.json");
+}
+
+function compareVersions(left, right) {
+  const parse = (value) => String(value || "")
+    .replace(/^v/i, "")
+    .split("-")[0]
+    .split(".")
+    .map((part) => Number.parseInt(part, 10) || 0);
+  const leftParts = parse(left);
+  const rightParts = parse(right);
+  for (let index = 0; index < Math.max(leftParts.length, rightParts.length, 3); index += 1) {
+    const difference = (leftParts[index] || 0) - (rightParts[index] || 0);
+    if (difference !== 0) return difference;
+  }
+  return 0;
+}
+
+function normalizeUpdateMetadata(value) {
+  if (!value || typeof value !== "object" || typeof value.version !== "string" || !value.version.trim()) {
+    throw new Error("版本信息格式无效");
+  }
+  return {
+    version: value.version.trim().replace(/^v/i, ""),
+    publishedAt: typeof value.publishedAt === "string" ? value.publishedAt : "",
+    releaseNotes: Array.isArray(value.releaseNotes)
+      ? value.releaseNotes.filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean).slice(0, 30)
+      : [],
+  };
+}
+
+function readUpdateMetadataCache() {
+  try {
+    const cache = JSON.parse(fs.readFileSync(getUpdateMetadataCachePath(), "utf8"));
+    if (!cache || typeof cache.checkedAt !== "number") return null;
+    return { ...normalizeUpdateMetadata(cache), checkedAt: cache.checkedAt };
+  } catch {
+    return null;
+  }
+}
+
+function writeUpdateMetadataCache(metadata) {
+  fs.writeFileSync(getUpdateMetadataCachePath(), JSON.stringify(metadata), "utf8");
+}
+
+async function getUpdateMetadata(force = false) {
+  const cached = readUpdateMetadataCache();
+  const now = Date.now();
+  if (!force && cached && now - cached.checkedAt < UPDATE_METADATA_MAX_AGE_MS) {
+    return {
+      ok: true,
+      source: "cache",
+      updateAvailable: compareVersions(cached.version, app.getVersion()) > 0,
+      ...cached,
+    };
+  }
+
+  try {
+    const response = await net.fetch(UPDATE_METADATA_URL, {
+      headers: { Accept: "application/json", "Cache-Control": "no-cache" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        throw new Error(`更新服务未公开访问（${response.status}），请检查 EdgeOne 项目的访问权限`);
+      }
+      throw new Error(`更新服务器返回 ${response.status}`);
+    }
+    const metadata = normalizeUpdateMetadata(await response.json());
+    const result = { ...metadata, checkedAt: now };
+    writeUpdateMetadataCache(result);
+    appendLog("update:metadata", { source: "network", version: metadata.version });
+    return {
+      ok: true,
+      source: "network",
+      updateAvailable: compareVersions(metadata.version, app.getVersion()) > 0,
+      ...result,
+    };
+  } catch (error) {
+    appendLog("update:metadata-error", { message: error.message });
+    if (cached) {
+      return {
+        ok: true,
+        source: "stale-cache",
+        updateAvailable: compareVersions(cached.version, app.getVersion()) > 0,
+        ...cached,
+        message: "网络请求失败，已显示上次获取的更新信息",
+      };
+    }
+    return { ok: false, message: error instanceof Error ? error.message : "暂时无法获取更新信息" };
+  }
 }
 
 function createWindow() {
@@ -123,6 +219,8 @@ ipcMain.handle("app:get-info", () => ({
   name: app.getName(),
   version: app.getVersion(),
 }));
+
+ipcMain.handle("update:metadata", async (_event, force) => getUpdateMetadata(Boolean(force)));
 
 ipcMain.handle("pdf:process", async (_event, payload) => {
   const packagedWorkerName = process.platform === "win32" ? "pdf-worker.exe" : "pdf-worker";

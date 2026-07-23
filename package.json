@@ -1,6 +1,6 @@
 {
   "name": "pdf-guard-remover",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "private": true,
   "description": "Batch PDF guard removal and cleanup utility",
   "author": "大希软件服务",
@@ -14,7 +14,7 @@
     "dist:win": "npm run build && npm run build:worker && electron-builder --win",
     "dist:mac": "npm run build && npm run build:worker && electron-builder --mac",
     "prepare:edgeone": "node scripts/prepare-edgeone-release.cjs",
-    "dist:edgeone": "npm run dist:win -- --publish never && npm run prepare:edgeone",
+    "dist:edgeone": "npm run prepare:edgeone",
     "start": "electron .",
     "lint": "tsc --noEmit"
   },

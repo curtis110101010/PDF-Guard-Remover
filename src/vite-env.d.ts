@@ -42,6 +42,17 @@ interface UpdateStatusPayload {
   };
 }
 
+interface UpdateMetadataResponse {
+  ok: boolean;
+  source?: "network" | "cache" | "stale-cache";
+  updateAvailable?: boolean;
+  version?: string;
+  publishedAt?: string;
+  releaseNotes?: string[];
+  checkedAt?: number;
+  message?: string;
+}
+
 interface Window {
   pdfTool: {
     selectPdfs: () => Promise<string[]>;
@@ -51,6 +62,7 @@ interface Window {
     openLog: () => Promise<string>;
     getLogPath: () => Promise<string>;
     getAppInfo: () => Promise<{ name: string; version: string }>;
+    getUpdateMetadata: (force?: boolean) => Promise<UpdateMetadataResponse>;
     process: (payload: PdfProcessPayload) => Promise<PdfProcessResponse>;
     checkForUpdates: () => Promise<{ ok: boolean; message?: string }>;
     downloadUpdate: () => Promise<{ ok: boolean; message?: string }>;

@@ -141,3 +141,27 @@
 - 解决方案：为 Dropzone 设置 `activateOnClick={false}`，只保留拖拽能力；把“选择 PDF”按钮移出 Dropzone 覆盖范围并单独调用 preload 暴露的 Electron 文件对话框；主进程把对话框绑定到当前 BrowserWindow。
 - 关键代码：`src/main.tsx` 的 Dropzone 和“选择 PDF”按钮；`electron/main.cjs` 的 `dialog:select-pdfs` IPC。
 - 标签：Electron、Mantine、Dropzone、文件选择、IPC、事件冒泡
+
+### 手动检查更新无可见反馈
+
+- 问题：点击“检查更新”后，远程版本与本地版本相同时界面没有任何可见变化，用户无法判断请求是否成功。
+- 原因：前端仅保存远程元数据，按钮文案只在发现新版本时变化，也未显示请求失败信息。
+- 解决方案：手动查询完成后显示“已是最新版本 / 发现新版本 / 查询失败”状态标签；查询成功时自动打开远程更新日志。
+- 关键代码：`src/main.tsx` 的 `checkUpdateMetadata`、`updateCheckResult`。
+- 标签：Electron、更新检查、UI 反馈、EdgeOne
+
+### Electron 直连 EdgeOne 返回 401
+
+- 问题：软件主进程请求 EdgeOne Pages 的 `update.json` 时返回 `401 UNAUTHORIZED`，但浏览器可正常打开同一地址。
+- 原因：Node 原生 `fetch` 不使用 Chromium 网络栈，未继承系统代理或与 EdgeOne Pages 的网络访问路径不兼容。
+- 解决方案：在 Electron 主进程使用 `net.fetch` 请求版本元数据，使请求使用 Chromium 的网络和系统代理配置。
+- 关键代码：`electron/main.cjs` 的 `getUpdateMetadata`。
+- 标签：Electron、EdgeOne、net.fetch、代理、更新检查
+
+### EdgeOne 浏览器可访问但桌面软件返回 401
+
+- 问题：浏览器已登录状态下能打开 EdgeOne 的 `update.json`，但 Electron 软件匿名请求仍返回 401。
+- 原因：浏览器可能携带 EdgeOne 访问会话或经过特定代理；Electron 应用不会复用浏览器 Cookie，必须能匿名读取公开地址。
+- 解决方案：将 EdgeOne 生产项目设为公开访问，并使用无痕窗口验证；客户端对 401/403 显示明确的部署权限提示。
+- 关键代码：`electron/main.cjs` 的 `getUpdateMetadata`。
+- 标签：EdgeOne、访问控制、401、Electron、更新检查

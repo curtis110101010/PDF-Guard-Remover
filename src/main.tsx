@@ -41,6 +41,7 @@ import {
   DownloadCloud,
   ChevronDown,
   ImageOff,
+  RefreshCw,
 } from "lucide-react";
 import "@mantine/core/styles.css";
 import "@mantine/dropzone/styles.css";
@@ -88,6 +89,7 @@ const pdfTool =
     openLog: async () => "",
     getLogPath: async () => "",
     getAppInfo: async () => ({ name: "PDF Guard Remover", version: "" }),
+    getUpdateMetadata: async () => ({ ok: false }),
     process: async () => ({ ok: true, items: [] }),
     checkForUpdates: async () => ({ ok: false }),
     downloadUpdate: async () => ({ ok: false }),
@@ -114,6 +116,9 @@ function App() {
   const [error, setError] = useState("");
   const [changelogOpened, setChangelogOpened] = useState(false);
   const [appInfo, setAppInfo] = useState<{ name: string; version: string }>({ name: "PDF Guard Remover", version: "" });
+  const [updateInfo, setUpdateInfo] = useState<UpdateMetadataResponse | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateCheckResult, setUpdateCheckResult] = useState<{ message: string; color: "teal" | "red" } | null>(null);
 
   const activeMode = useMemo(() => modes.find((item) => item.value === mode)!, [mode]);
   const successCount = results.filter((item) => item.ok).length;
@@ -124,6 +129,38 @@ function App() {
   useEffect(() => {
     pdfTool.getAppInfo().then(setAppInfo).catch(() => undefined);
   }, []);
+  useEffect(() => {
+    pdfTool.getUpdateMetadata().then((response) => {
+      if (response.ok) setUpdateInfo(response);
+    }).catch(() => undefined);
+  }, []);
+
+  const checkUpdateMetadata = async () => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    const response: UpdateMetadataResponse = await pdfTool
+      .getUpdateMetadata(true)
+      .catch((): UpdateMetadataResponse => ({ ok: false, message: "暂时无法获取更新信息" }));
+    if (response.ok) {
+      setUpdateInfo(response);
+      setUpdateCheckResult({
+        color: "teal",
+        message: response.updateAvailable ? `发现新版本 v${response.version}` : `已是最新版本 v${appInfo.version || response.version}`,
+      });
+      setChangelogOpened(true);
+    } else {
+      setUpdateCheckResult({ color: "red", message: response.message || "暂时无法获取更新信息" });
+    }
+    setCheckingUpdate(false);
+  };
+
+  const displayedChangelog = updateInfo?.releaseNotes?.length
+    ? updateInfo.releaseNotes
+    : [
+      "去硬水印支持清理彩色浅水印。",
+      "修复“选择 PDF”无法导入文件的问题。",
+      "优化默认窗口大小和内容显示。",
+    ];
 
   const openManualUpdateLink = async (url: string) => {
     if (!url) {
@@ -178,11 +215,10 @@ function App() {
 
   return (
     <MantineProvider defaultColorScheme="dark" theme={{ primaryColor: "teal", radius: { md: "8px", lg: "8px" } }}>
-      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${appInfo.version || "0.1.12"}`} centered>
+      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${updateInfo?.version || appInfo.version || "0.1.13"}`} centered>
         <Stack gap="xs">
-          <Text>1. 去硬水印支持清理彩色浅水印。</Text>
-          <Text>2. 修复“选择 PDF”无法导入文件的问题。</Text>
-          <Text>3. 优化默认窗口大小和内容显示。</Text>
+          {displayedChangelog.map((item, index) => <Text key={`${index}-${item}`}>{index + 1}. {item}</Text>)}
+          {updateInfo?.publishedAt && <Text size="xs" c="dimmed">发布时间：{updateInfo.publishedAt}</Text>}
         </Stack>
       </Modal>
       <AppShell header={{ height: 64 }} padding="sm">
@@ -207,6 +243,21 @@ function App() {
               </div>
             </Group>
             <Group gap="xs">
+              <Button
+                size="xs"
+                variant={updateInfo?.updateAvailable ? "light" : "subtle"}
+                color={updateInfo?.updateAvailable ? "teal" : "gray"}
+                leftSection={<RefreshCw size={14} />}
+                onClick={() => void checkUpdateMetadata()}
+                loading={checkingUpdate}
+              >
+                {updateInfo?.updateAvailable ? `发现 v${updateInfo.version}` : "检查更新"}
+              </Button>
+              {updateCheckResult && (
+                <Badge size="sm" variant="light" color={updateCheckResult.color}>
+                  {updateCheckResult.message}
+                </Badge>
+              )}
               <Menu shadow="md" width={150} position="bottom-end">
                 <Menu.Target>
                   <Button
