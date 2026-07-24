@@ -157,3 +157,11 @@
 - 解决方案：手动查询完成后显示“已是最新版本 / 发现新版本 / 查询失败”状态标签；查询成功时自动打开远程更新日志。
 - 关键代码：`src/main.tsx` 的 `checkUpdateMetadata`、`updateCheckResult`。
 - 标签：Electron、更新检查、UI 反馈
+
+### GitHub Releases 同时构建 Apple 芯片和 Intel macOS 安装包
+
+- 问题：现有 `macos-latest` 工作流只生成 Apple 芯片版 macOS 安装包，Intel Mac 无法直接使用。
+- 原因：Electron 应用和 PyInstaller worker 都跟随 GitHub Actions runner 的原生架构；仅给 electron-builder 指定 x64 会把 ARM64 worker 错误打入 Intel 应用。
+- 解决方案：ARM64 构建固定使用 `macos-15` 和 `--arm64`；新增 `macos-15-intel` job，原生构建并校验 x86_64 worker，再用 `--x64` 生成 Intel DMG/ZIP。Intel job 不上传 `latest-mac.yml`，避免覆盖 ARM64 自动更新元数据。
+- 关键代码：`.github/workflows/release.yml` 的 `build-macos`、`build-macos-intel`。
+- 标签：Electron、macOS、Intel、Apple Silicon、GitHub Actions、PyInstaller
