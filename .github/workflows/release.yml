@@ -50,6 +50,50 @@ jobs:
             release/latest.yml
           generate_release_notes: true
 
+  build-windows-x86:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Setup 32-bit Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x86
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Verify 32-bit Python
+        run: python -c "import struct; assert struct.calcsize('P') == 4, 'Expected 32-bit Python'"
+
+      - name: Typecheck
+        run: npm run lint
+
+      - name: Build 32-bit Windows installer
+        run: npm run dist:win:x86 -- --publish never
+
+      - name: Publish 32-bit Windows installer
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release/*-ia32.exe
+            release/*-ia32.exe.blockmap
+          generate_release_notes: true
+
   build-macos:
     runs-on: macos-15
 

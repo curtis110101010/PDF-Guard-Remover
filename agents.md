@@ -165,3 +165,11 @@
 - 解决方案：ARM64 构建固定使用 `macos-15` 和 `--arm64`；新增 `macos-15-intel` job，原生构建并校验 x86_64 worker，再用 `--x64` 生成 Intel DMG/ZIP。Intel job 不上传 `latest-mac.yml`，避免覆盖 ARM64 自动更新元数据。
 - 关键代码：`.github/workflows/release.yml` 的 `build-macos`、`build-macos-intel`。
 - 标签：Electron、macOS、Intel、Apple Silicon、GitHub Actions、PyInstaller
+
+### GitHub Releases 新增原生 Windows 32 位安装包
+
+- 问题：GitHub Release 仅提供 Windows x64 安装版和便携版，32 位 Windows 无法使用。
+- 原因：Electron 可以生成 ia32 应用，但随应用分发的 PyInstaller worker 也必须是 32 位；在 x64 Python 下直接打 ia32 Electron 会把 x64 worker 错误打入 32 位应用。
+- 解决方案：Windows x64 job 明确使用 `--x64`；新增 `build-windows-x86` job，通过 `actions/setup-python` 安装 x86 Python、校验指针宽度后原生构建 worker，再用 `--ia32` 构建 NSIS 和 portable 产物。所有 Windows 资产名包含 `${arch}`，避免 x64/x86 覆盖。
+- 关键代码：`package.json` 的 `dist:win`、`dist:win:x86`、`build.win`；`.github/workflows/release.yml` 的 `build-windows-x86`。
+- 标签：Electron、Windows、x86、ia32、GitHub Actions、PyInstaller

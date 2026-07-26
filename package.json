@@ -1,6 +1,6 @@
 {
   "name": "pdf-guard-remover",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "private": true,
   "description": "Batch PDF guard removal and cleanup utility",
   "author": "大希软件服务",
@@ -11,7 +11,8 @@
     "build": "vite build",
     "build:worker": "pyinstaller --clean --noconfirm --onefile --name pdf-worker --distpath build/worker --workpath build/pyinstaller --specpath build --exclude-module torch --exclude-module torchvision --exclude-module torchaudio --exclude-module pandas --exclude-module scipy --exclude-module matplotlib --exclude-module IPython --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module PySide6 --exclude-module pygame scripts/pdf_worker.py",
     "dist": "npm run build && npm run build:worker && electron-builder",
-    "dist:win": "npm run build && npm run build:worker && electron-builder --win",
+    "dist:win": "npm run build && npm run build:worker && electron-builder --win --x64",
+    "dist:win:x86": "npm run build && npm run build:worker && electron-builder --win --ia32",
     "dist:mac": "npm run build && npm run build:worker && electron-builder --mac",
     "start": "electron .",
     "lint": "tsc --noEmit"
@@ -59,13 +60,15 @@
         {
           "target": "nsis",
           "arch": [
-            "x64"
+            "x64",
+            "ia32"
           ]
         },
         {
           "target": "portable",
           "arch": [
-            "x64"
+            "x64",
+            "ia32"
           ]
         }
       ]
@@ -79,14 +82,14 @@
       "artifactName": "${name}-${version}-${arch}.${ext}"
     },
     "nsis": {
-      "artifactName": "${name}-setup-${version}.${ext}",
+      "artifactName": "${name}-setup-${version}-${arch}.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
     },
     "portable": {
-      "artifactName": "${name}-portable-${version}.${ext}"
+      "artifactName": "${name}-portable-${version}-${arch}.${ext}"
     },
     "publish": [
       {
