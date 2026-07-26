@@ -181,3 +181,11 @@
 - 解决方案：将依赖约束为 `cryptography>=3.1,<46`，使用仍包含 Python 3.12 Win32 wheel 的 45.x 版本，避免从源码构建。
 - 关键代码：`requirements.txt`；`.github/workflows/release.yml` 的 `build-windows-x86`。
 - 标签：Python、cryptography、Windows、x86、PyInstaller、GitHub Actions
+
+### Electron Builder 同时声明架构导致 Windows Release 重复产物
+
+- 问题：分别执行 x64 与 ia32 构建后，Release 额外出现未带架构后缀的超大 Windows EXE。
+- 原因：`build.win.target` 同时声明 `x64` 与 `ia32`，又在构建命令中传入 `--x64` 或 `--ia32`，electron-builder 同时按配置和命令行解析目标，生成了重复的多架构 NSIS/portable 文件。
+- 解决方案：`build.win.target` 只声明 `nsis` 和 `portable` 类型；架构仅由 `dist:win` 的 `--x64` 与 `dist:win:x86` 的 `--ia32` 控制，产物名通过 `${arch}` 唯一标识。
+- 关键代码：`package.json` 的 `scripts.dist:win`、`scripts.dist:win:x86`、`build.win.target`。
+- 标签：Electron、electron-builder、Windows、x64、ia32、Release
