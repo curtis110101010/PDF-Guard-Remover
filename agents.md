@@ -173,3 +173,11 @@
 - 解决方案：Windows x64 job 明确使用 `--x64`；新增 `build-windows-x86` job，通过 `actions/setup-python` 安装 x86 Python、校验指针宽度后原生构建 worker，再用 `--ia32` 构建 NSIS 和 portable 产物。所有 Windows 资产名包含 `${arch}`，避免 x64/x86 覆盖。
 - 关键代码：`package.json` 的 `dist:win`、`dist:win:x86`、`build.win`；`.github/workflows/release.yml` 的 `build-windows-x86`。
 - 标签：Electron、Windows、x86、ia32、GitHub Actions、PyInstaller
+
+### Windows x86 打包因 cryptography 缺少预编译包失败
+
+- 问题：GitHub Actions 使用 32 位 Python 构建 Windows ia32 安装包时，安装 Python 依赖失败。
+- 原因：`cryptography` 最新版本不再发布 Win32 wheel，pip 回退到源码编译；GitHub runner 没有构建该版本所需的 32 位 OpenSSL 环境。
+- 解决方案：将依赖约束为 `cryptography>=3.1,<46`，使用仍包含 Python 3.12 Win32 wheel 的 45.x 版本，避免从源码构建。
+- 关键代码：`requirements.txt`；`.github/workflows/release.yml` 的 `build-windows-x86`。
+- 标签：Python、cryptography、Windows、x86、PyInstaller、GitHub Actions
