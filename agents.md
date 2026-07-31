@@ -189,3 +189,51 @@
 - 解决方案：`build.win.target` 只声明 `nsis` 和 `portable` 类型；架构仅由 `dist:win` 的 `--x64` 与 `dist:win:x86` 的 `--ia32` 控制，产物名通过 `${arch}` 唯一标识。
 - 关键代码：`package.json` 的 `scripts.dist:win`、`scripts.dist:win:x86`、`build.win.target`。
 - 标签：Electron、electron-builder、Windows、x64、ia32、Release
+
+### 用户点击拾取多个硬水印色阶
+
+- 问题：自动阈值难以兼顾同一 PDF 中多种深浅或不同颜色的硬水印，清理过弱会残留，清理过强容易误伤正文。
+- 原因：整页自动检测只能依据亮度、色相和固定阈值推测水印颜色，缺少用户对真实水印像素的精确指示。
+- 解决方案：新增 PDF 页面预览与点击取色，支持跨页、跨文件累计多个 RGB 色阶并调整颜色容差；存在拾取色阶时切换为定向清理，仅擦除与任一样本颜色距离匹配的像素，不再叠加自动强度和彩色识别规则。
+- 关键代码：`src/main.tsx` 的取色预览弹窗和 `pickCanvasColor`；`electron/main.cjs` 的 `pdf:preview` IPC；`scripts/pdf_worker.py` 的 `render_pdf_preview`、`hard_watermark_options`、`clean_hard_watermark_pixels`。
+- 标签：PDF、硬水印、点击取色、多色阶、颜色容差、PyMuPDF、防误删
+
+### 硬水印取色预览无法放大
+
+- 问题：PDF 整页预览被缩小到取色弹窗高度内，细小或浅色水印难以准确点击。
+- 原因：预览画布同时受 `max-width` 和 `max-height` 限制，界面没有缩放、复位或放大后滚动定位能力。
+- 解决方案：保留 100% 整页适应视图，新增 50%–600% 放大缩小、适应窗口和 Ctrl+滚轮缩放；放大时解除画布最大尺寸限制，并在预览容器内双向滚动，取色坐标继续映射到原始像素；使用隐藏图片的 `onLoad` 确保弹窗挂载后再按 PDF 原始尺寸绘制画布。
+- 关键代码：`src/main.tsx` 的 `changePreviewZoom`、`previewContainerRef` 非 passive 滚轮监听、`drawPreviewImage` 和预览缩放工具栏；`src/styles.css` 的 `.watermark-preview`、`.watermark-preview-canvas`。
+- 标签：PDF、硬水印、取色、画布缩放、滚动定位、Electron
+
+### Electron 批处理逐文件实时进度
+
+- 问题：批量处理 PDF 时进度条固定在 45%，只有整个批次结束后才能看到各文件成功或失败，无法判断当前正在处理哪个文件。
+- 原因：Python worker 原先只在所有文件处理完成后输出一次 JSON 结果，Electron 主进程和 React 渲染进程收不到处理中间状态。
+- 解决方案：worker 使用 NDJSON 在每个文件开始和结束时输出并刷新进度事件，最终再输出结果事件；Electron 按行解析 stdout 并通过 IPC 实时转发；React 为每个文件维护待处理、处理中、已完成、失败状态，并按结束文件数计算真实进度百分比和成功失败计数。
+- 关键代码：`scripts/pdf_worker.py` 的 `run`、`main` 流式事件；`electron/main.cjs` 的 `runPdfWorker` 行解析和 `pdf:progress`；`electron/preload.cjs` 的 `onProcessProgress`；`src/main.tsx` 的 `taskProgress`。
+- 标签：Electron、Python、批处理、实时进度、NDJSON、IPC、状态管理
+
+### 用户框选页眉页脚范围精准清理
+
+- 问题：固定顶部/底部比例和重复文字规则无法覆盖不同版式的页眉页脚，图片、线条或位置特殊的页脚也不能精准删除。
+- 原因：原逻辑只在页面顶部 14% 和底部 14% 内识别重复短文本及页码，不处理用户指定区域内的图片和矢量内容。
+- 解决方案：清理注释模式新增 PDF 预览框选，页眉、页脚可分别保存归一化矩形；后端把矩形按每页尺寸映射为 PDF 坐标并执行 redaction，清除框内文字、图片和线条。未框选的勾选项继续使用原有保守文字识别，可与框选范围混用。
+- 关键代码：`src/main.tsx` 的 `startRangeSelection`、`moveRangeSelection`、`finishRangeSelection`；`scripts/pdf_worker.py` 的 `normalized_page_rect`、`remove_header_footer_text`。
+- 标签：PDF、页眉、页脚、框选范围、归一化坐标、Redaction、PyMuPDF、精准清理
+
+### MuPDF 诊断输出导致 JSON 结果解析失败
+
+- 问题：处理结构不完整的 PDF 后提示 `Unexpected token 'M', "MuPDF erro"... is not valid JSON`，但输出文件实际已经生成。
+- 原因：PyMuPDF/MuPDF 会把缺失 ExtGState 等 PDF 语法诊断写入 stdout，与 worker 的 JSON 协议混在一起；旧主进程把整段 stdout 直接交给 `JSON.parse`。
+- 解决方案：worker 启动时关闭 MuPDF 控制台错误和警告展示；Electron 从 stdout 后向前查找结构合法的结果 JSON，忽略第三方诊断行；超长诊断输出写入日志时截断，避免日志膨胀。
+- 关键代码：`scripts/pdf_worker.py` 的 `fitz.TOOLS.mupdf_display_errors`、`mupdf_display_warnings`；`electron/main.cjs` 的 `parseWorkerResponse`、`loggedWorkerStdout`。
+- 标签：PDF、PyMuPDF、MuPDF、stdout、JSON、Electron、容错解析、ExtGState
+
+### 开始处理按钮缺少输出目录提示
+
+- 问题：用户已选择 PDF 但忘记设置输出目录时，“开始处理”按钮保持不可用，界面没有说明原因。
+- 原因：按钮只根据文件和输出目录是否存在进行禁用，没有将缺失条件反馈给用户。
+- 解决方案：在已选择文件但尚未选择输出目录时，给输出目录输入框显示校验提示，并在禁用的开始处理按钮下显示当前缺少的操作条件。
+- 关键代码：`src/main.tsx` 的 `runBlockedMessage`、输出目录 `TextInput` 和开始处理区域。
+- 标签：Electron、React、Mantine、表单校验、UX、输出目录

@@ -3,6 +3,20 @@
 type ProcessMode = "unlock" | "watermark" | "hardWatermark" | "annotations";
 type HardWatermarkPreset = "light" | "standard" | "strong";
 
+interface PickedWatermarkColor {
+  r: number;
+  g: number;
+  b: number;
+  hex: string;
+}
+
+interface NormalizedPageRect {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
 interface PdfProcessPayload {
   mode: ProcessMode;
   files: string[];
@@ -11,9 +25,13 @@ interface PdfProcessPayload {
     sourcePassword?: string;
     hardWatermarkPreset?: HardWatermarkPreset;
     removeColoredWatermark?: boolean;
+    hardWatermarkColors?: PickedWatermarkColor[];
+    hardWatermarkColorTolerance?: number;
     clearHeaderText?: boolean;
     clearFooterText?: boolean;
     clearHeaderFooterText?: boolean;
+    headerRange?: NormalizedPageRect;
+    footerRange?: NormalizedPageRect;
   };
 }
 
@@ -28,6 +46,24 @@ interface PdfProcessResponse {
   ok: boolean;
   error?: string;
   items: PdfProcessItem[];
+}
+
+interface PdfProcessProgress {
+  file: string;
+  status: "pending" | "processing" | "completed" | "failed";
+  index: number;
+  total: number;
+  item?: PdfProcessItem;
+}
+
+interface PdfPreviewResponse {
+  ok: boolean;
+  error?: string;
+  page?: number;
+  pageCount?: number;
+  width?: number;
+  height?: number;
+  dataUrl?: string;
 }
 
 interface UpdateStatusPayload {
@@ -63,7 +99,9 @@ interface Window {
     getLogPath: () => Promise<string>;
     getAppInfo: () => Promise<{ name: string; version: string }>;
     getUpdateMetadata: (force?: boolean) => Promise<UpdateMetadataResponse>;
+    previewPdf: (file: string, sourcePassword: string, page?: number) => Promise<PdfPreviewResponse>;
     process: (payload: PdfProcessPayload) => Promise<PdfProcessResponse>;
+    onProcessProgress: (callback: (payload: PdfProcessProgress) => void) => () => void;
     checkForUpdates: () => Promise<{ ok: boolean; message?: string }>;
     downloadUpdate: () => Promise<{ ok: boolean; message?: string }>;
     installUpdate: () => Promise<void>;

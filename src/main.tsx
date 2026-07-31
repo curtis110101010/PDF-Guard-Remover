@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import ReactDOM from "react-dom/client";
 import {
+  ActionIcon,
   Alert,
   AppShell,
   Badge,
@@ -14,7 +15,9 @@ import {
   Modal,
   PasswordInput,
   Progress,
+  Select,
   SegmentedControl,
+  Slider,
   Stack,
   Table,
   Tabs,
@@ -42,6 +45,14 @@ import {
   ChevronDown,
   ImageOff,
   RefreshCw,
+  Pipette,
+  ChevronLeft,
+  ChevronRight,
+  Crop,
+  Maximize2,
+  X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import "@mantine/core/styles.css";
 import "@mantine/dropzone/styles.css";
@@ -73,8 +84,8 @@ const modes = [
   {
     value: "annotations",
     label: "清理注释",
-    title: "批量清理 PDF 注释和页眉页脚文字",
-    description: "删除高亮、文本批注、图章、绘图、形状等 Annotation 对象，可选清理页面页眉页脚文字。",
+    title: "批量清理 PDF 注释和页眉页脚内容",
+    description: "删除高亮、文本批注、图章、绘图、形状等 Annotation 对象，可自动识别文字或框选页眉页脚范围精准清理。",
     icon: MessageSquareOff,
   },
 ] as const;
@@ -90,7 +101,9 @@ const pdfTool =
     getLogPath: async () => "",
     getAppInfo: async () => ({ name: "PDF Guard Remover", version: "" }),
     getUpdateMetadata: async () => ({ ok: false }),
+    previewPdf: async () => ({ ok: false, error: "请在 Electron 应用中使用取色功能" }),
     process: async () => ({ ok: true, items: [] }),
+    onProcessProgress: () => () => undefined,
     checkForUpdates: async () => ({ ok: false }),
     downloadUpdate: async () => ({ ok: false }),
     installUpdate: async () => undefined,
@@ -109,23 +122,56 @@ function App() {
   const [sourcePassword, setSourcePassword] = useState("");
   const [hardWatermarkPreset, setHardWatermarkPreset] = useState<HardWatermarkPreset>("standard");
   const [removeColoredWatermark, setRemoveColoredWatermark] = useState(false);
+  const [pickedWatermarkColors, setPickedWatermarkColors] = useState<PickedWatermarkColor[]>([]);
+  const [pickedColorTolerance, setPickedColorTolerance] = useState(24);
+  const [colorPickerOpened, setColorPickerOpened] = useState(false);
+  const [previewFile, setPreviewFile] = useState("");
+  const [previewPage, setPreviewPage] = useState(0);
+  const [preview, setPreview] = useState<PdfPreviewResponse | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewError, setPreviewError] = useState("");
+  const [previewZoom, setPreviewZoom] = useState(100);
+  const [previewFitWidth, setPreviewFitWidth] = useState(0);
   const [clearHeaderText, setClearHeaderText] = useState(false);
   const [clearFooterText, setClearFooterText] = useState(false);
+  const [rangePickerOpened, setRangePickerOpened] = useState(false);
+  const [rangeTarget, setRangeTarget] = useState<"header" | "footer">("footer");
+  const [headerRange, setHeaderRange] = useState<NormalizedPageRect | null>(null);
+  const [footerRange, setFooterRange] = useState<NormalizedPageRect | null>(null);
+  const [rangeDraft, setRangeDraft] = useState<NormalizedPageRect | null>(null);
   const [busy, setBusy] = useState(false);
   const [results, setResults] = useState<PdfProcessItem[]>([]);
+  const [taskProgress, setTaskProgress] = useState<Record<string, PdfProcessProgress>>({});
   const [error, setError] = useState("");
   const [changelogOpened, setChangelogOpened] = useState(false);
   const [appInfo, setAppInfo] = useState<{ name: string; version: string }>({ name: "PDF Guard Remover", version: "" });
   const [updateInfo, setUpdateInfo] = useState<UpdateMetadataResponse | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateCheckResult, setUpdateCheckResult] = useState<{ message: string; color: "teal" | "red" } | null>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement>(null);
+  const previewContainerRef = useRef<HTMLDivElement>(null);
+  const rangeCanvasRef = useRef<HTMLCanvasElement>(null);
+  const rangeStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const activeMode = useMemo(() => modes.find((item) => item.value === mode)!, [mode]);
   const successCount = results.filter((item) => item.ok).length;
   const failedCount = results.filter((item) => !item.ok).length;
+  const processedCount = Object.values(taskProgress).filter((item) => item.status === "completed" || item.status === "failed").length;
+  const progressPercent = files.length ? processedCount / files.length * 100 : 0;
   const canRun = files.length > 0 && outputDir.length > 0;
+  const runBlockedMessage = !files.length
+    ? "请先选择至少一个 PDF 文件"
+    : !outputDir
+      ? "还差一步：请选择输出目录"
+      : "";
 
   useEffect(() => pdfTool.onFilesDropped(addFiles), []);
+  useEffect(() => pdfTool.onProcessProgress((progress) => {
+    setTaskProgress((current) => ({ ...current, [progress.file]: progress }));
+    if (progress.item) {
+      setResults((current) => [...current.filter((item) => item.file !== progress.file), progress.item!]);
+    }
+  }), []);
   useEffect(() => {
     pdfTool.getAppInfo().then(setAppInfo).catch(() => undefined);
   }, []);
@@ -134,7 +180,6 @@ function App() {
       if (response.ok) setUpdateInfo(response);
     }).catch(() => undefined);
   }, []);
-
   const checkUpdateMetadata = async () => {
     if (checkingUpdate) return;
     setCheckingUpdate(true);
@@ -186,7 +231,167 @@ function App() {
   const clearTasks = () => {
     setFiles([]);
     setResults([]);
+    setTaskProgress({});
     setError("");
+  };
+
+  const loadPreview = async (file: string, page: number) => {
+    if (!file || previewLoading) return;
+    setPreviewLoading(true);
+    setPreviewError("");
+    const response = await pdfTool.previewPdf(file, sourcePassword, page).catch(
+      (): PdfPreviewResponse => ({ ok: false, error: "无法加载 PDF 预览" }),
+    );
+    if (response.ok) {
+      setPreview(response);
+      setPreviewPage(response.page || 0);
+    } else {
+      setPreview(null);
+      setPreviewError(response.error || "无法加载 PDF 预览");
+    }
+    setPreviewLoading(false);
+  };
+
+  const openColorPicker = () => {
+    const file = previewFile && files.includes(previewFile) ? previewFile : files[0];
+    if (!file) return;
+    setPreviewFile(file);
+    setColorPickerOpened(true);
+    void loadPreview(file, 0);
+  };
+
+  const openRangePicker = () => {
+    const file = previewFile && files.includes(previewFile) ? previewFile : files[0];
+    if (!file) return;
+    setPreviewFile(file);
+    setRangeTarget(clearHeaderText && !clearFooterText ? "header" : "footer");
+    setRangeDraft(null);
+    setRangePickerOpened(true);
+    void loadPreview(file, 0);
+  };
+
+  const changePreviewFile = (file: string | null) => {
+    if (!file) return;
+    setPreviewFile(file);
+    setPreviewPage(0);
+    void loadPreview(file, 0);
+  };
+
+  const changePreviewPage = (page: number) => {
+    if (!previewFile || previewLoading) return;
+    void loadPreview(previewFile, page);
+  };
+
+  const changePreviewZoom = (nextZoom: number) => {
+    const canvas = previewCanvasRef.current;
+    if (!previewFitWidth && canvas) setPreviewFitWidth(canvas.getBoundingClientRect().width);
+    setPreviewZoom(Math.max(50, Math.min(600, nextZoom)));
+  };
+
+  useEffect(() => {
+    const container = previewContainerRef.current;
+    if (!colorPickerOpened || !container) return;
+    const handleWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey) return;
+      event.preventDefault();
+      const canvas = previewCanvasRef.current;
+      if (!previewFitWidth && canvas) setPreviewFitWidth(canvas.getBoundingClientRect().width);
+      setPreviewZoom((current) => Math.max(50, Math.min(600, current + (event.deltaY < 0 ? 25 : -25))));
+    };
+    container.addEventListener("wheel", handleWheel, { passive: false });
+    return () => container.removeEventListener("wheel", handleWheel);
+  }, [colorPickerOpened, previewFitWidth]);
+
+  const drawPreviewImage = (event: React.SyntheticEvent<HTMLImageElement>) => {
+    const canvas = previewCanvasRef.current;
+    if (!canvas || !preview?.width || !preview.height) return;
+    canvas.style.width = "";
+    canvas.style.maxWidth = "";
+    canvas.style.maxHeight = "";
+    canvas.width = preview.width;
+    canvas.height = preview.height;
+    canvas.getContext("2d", { willReadFrequently: true })?.drawImage(event.currentTarget, 0, 0);
+    setPreviewZoom(100);
+    requestAnimationFrame(() => setPreviewFitWidth(canvas.getBoundingClientRect().width));
+  };
+
+  const drawRangePreviewImage = (event: React.SyntheticEvent<HTMLImageElement>) => {
+    const canvas = rangeCanvasRef.current;
+    if (!canvas || !preview?.width || !preview.height) return;
+    canvas.width = preview.width;
+    canvas.height = preview.height;
+    canvas.getContext("2d")?.drawImage(event.currentTarget, 0, 0);
+  };
+
+  const rangePoint = (event: React.PointerEvent<HTMLDivElement>) => {
+    const bounds = event.currentTarget.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)),
+      y: Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height)),
+    };
+  };
+
+  const startRangeSelection = (event: React.PointerEvent<HTMLDivElement>) => {
+    const point = rangePoint(event);
+    rangeStartRef.current = point;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setRangeDraft({ x0: point.x, y0: point.y, x1: point.x, y1: point.y });
+  };
+
+  const moveRangeSelection = (event: React.PointerEvent<HTMLDivElement>) => {
+    const start = rangeStartRef.current;
+    if (!start) return;
+    const point = rangePoint(event);
+    setRangeDraft({
+      x0: Math.min(start.x, point.x),
+      y0: Math.min(start.y, point.y),
+      x1: Math.max(start.x, point.x),
+      y1: Math.max(start.y, point.y),
+    });
+  };
+
+  const finishRangeSelection = (event: React.PointerEvent<HTMLDivElement>) => {
+    const start = rangeStartRef.current;
+    if (!start) return;
+    const point = rangePoint(event);
+    const rect = {
+      x0: Math.min(start.x, point.x),
+      y0: Math.min(start.y, point.y),
+      x1: Math.max(start.x, point.x),
+      y1: Math.max(start.y, point.y),
+    };
+    rangeStartRef.current = null;
+    setRangeDraft(null);
+    if (rect.x1 - rect.x0 < 0.005 || rect.y1 - rect.y0 < 0.005) return;
+    if (rangeTarget === "header") {
+      setHeaderRange(rect);
+      setClearHeaderText(true);
+    } else {
+      setFooterRange(rect);
+      setClearFooterText(true);
+    }
+  };
+
+  const rangeBoxStyle = (rect: NormalizedPageRect) => ({
+    left: `${rect.x0 * 100}%`,
+    top: `${rect.y0 * 100}%`,
+    width: `${(rect.x1 - rect.x0) * 100}%`,
+    height: `${(rect.y1 - rect.y0) * 100}%`,
+  });
+
+  const pickCanvasColor = (event: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = previewCanvasRef.current;
+    const context = canvas?.getContext("2d", { willReadFrequently: true });
+    if (!canvas || !context) return;
+    const bounds = canvas.getBoundingClientRect();
+    const x = Math.max(0, Math.min(canvas.width - 1, Math.floor((event.clientX - bounds.left) * canvas.width / bounds.width)));
+    const y = Math.max(0, Math.min(canvas.height - 1, Math.floor((event.clientY - bounds.top) * canvas.height / bounds.height)));
+    const [r, g, b] = context.getImageData(x, y, 1, 1).data;
+    const hex = `#${[r, g, b].map((channel) => channel.toString(16).padStart(2, "0")).join("")}`;
+    setPickedWatermarkColors((current) => {
+      if (current.some((color) => color.r === r && color.g === g && color.b === b) || current.length >= 24) return current;
+      return [...current, { r, g, b, hex }];
+    });
   };
 
   const run = async () => {
@@ -194,6 +399,12 @@ function App() {
     setBusy(true);
     setError("");
     setResults([]);
+    setTaskProgress(Object.fromEntries(files.map((file, index) => [file, {
+      file,
+      status: "pending" as const,
+      index,
+      total: files.length,
+    }])));
 
     const response = await pdfTool.process({
       mode,
@@ -203,18 +414,214 @@ function App() {
         sourcePassword,
         hardWatermarkPreset,
         removeColoredWatermark,
+        hardWatermarkColors: pickedWatermarkColors,
+        hardWatermarkColorTolerance: pickedColorTolerance,
         clearHeaderText,
         clearFooterText,
+        headerRange: headerRange || undefined,
+        footerRange: footerRange || undefined,
       },
     });
 
-    if (!response.ok) setError(response.error || "处理失败");
+    if (!response.ok) {
+      setError(response.error || "处理失败");
+      setTaskProgress((current) => Object.fromEntries(Object.entries(current).map(([file, progress]) => [
+        file,
+        progress.status === "completed" || progress.status === "failed" ? progress : { ...progress, status: "failed" },
+      ])));
+    }
     setResults(response.items || []);
+    if (response.ok) {
+      setTaskProgress((current) => {
+        const next = { ...current };
+        for (const item of response.items || []) {
+          next[item.file] = {
+            file: item.file,
+            status: item.ok ? "completed" : "failed",
+            index: next[item.file]?.index || 0,
+            total: files.length,
+            item,
+          };
+        }
+        return next;
+      });
+    }
     setBusy(false);
   };
 
   return (
     <MantineProvider defaultColorScheme="dark" theme={{ primaryColor: "teal", radius: { md: "8px", lg: "8px" } }}>
+      <Modal
+        opened={rangePickerOpened}
+        onClose={() => setRangePickerOpened(false)}
+        title="框选页眉页脚清理范围"
+        size="min(1200px, calc(100vw - 32px))"
+        centered
+      >
+        <Stack gap="sm">
+          <Group justify="space-between" align="flex-end">
+            <Select
+              label="预览文件"
+              data={files.map((file) => ({ value: file, label: fileName(file) }))}
+              value={previewFile}
+              onChange={changePreviewFile}
+              allowDeselect={false}
+              searchable
+              className="preview-file-select"
+            />
+            <Group gap="xs">
+              <ActionIcon variant="light" aria-label="上一页" title="上一页" disabled={previewLoading || previewPage <= 0} onClick={() => changePreviewPage(previewPage - 1)}>
+                <ChevronLeft size={18} />
+              </ActionIcon>
+              <Text size="sm">{preview ? `${previewPage + 1} / ${preview.pageCount}` : "- / -"}</Text>
+              <ActionIcon variant="light" aria-label="下一页" title="下一页" disabled={previewLoading || !preview?.pageCount || previewPage >= preview.pageCount - 1} onClick={() => changePreviewPage(previewPage + 1)}>
+                <ChevronRight size={18} />
+              </ActionIcon>
+            </Group>
+          </Group>
+          <Group justify="space-between">
+            <SegmentedControl
+              value={rangeTarget}
+              onChange={(value) => { setRangeTarget(value as "header" | "footer"); setRangeDraft(null); }}
+              data={[{ label: "框选页眉", value: "header" }, { label: "框选页脚", value: "footer" }]}
+            />
+            <Button
+              size="xs"
+              variant="subtle"
+              color="gray"
+              leftSection={<Trash2 size={14} />}
+              disabled={rangeTarget === "header" ? !headerRange : !footerRange}
+              onClick={() => rangeTarget === "header" ? setHeaderRange(null) : setFooterRange(null)}
+            >
+              清除当前范围
+            </Button>
+          </Group>
+          {previewError && <Alert color="red">{previewError}</Alert>}
+          <div className="range-preview">
+            {previewLoading && <Text c="dimmed">正在渲染预览...</Text>}
+            {preview?.dataUrl && <img src={preview.dataUrl} alt="" hidden aria-hidden="true" onLoad={drawRangePreviewImage} />}
+            <div className="range-preview-page" hidden={previewLoading || !preview?.dataUrl}>
+              <canvas ref={rangeCanvasRef} className="range-preview-canvas" />
+              <div
+                className="range-selection-layer"
+                onPointerDown={startRangeSelection}
+                onPointerMove={moveRangeSelection}
+                onPointerUp={finishRangeSelection}
+              >
+                {headerRange && <div className="range-box range-box-header" style={rangeBoxStyle(headerRange)}><span>页眉</span></div>}
+                {footerRange && <div className="range-box range-box-footer" style={rangeBoxStyle(footerRange)}><span>页脚</span></div>}
+                {rangeDraft && <div className={`range-box ${rangeTarget === "header" ? "range-box-header" : "range-box-footer"}`} style={rangeBoxStyle(rangeDraft)} />}
+              </div>
+            </div>
+          </div>
+          <Group gap="xs">
+            <Badge color={headerRange ? "cyan" : "gray"} variant="light">页眉范围：{headerRange ? "已框选" : "未框选"}</Badge>
+            <Badge color={footerRange ? "teal" : "gray"} variant="light">页脚范围：{footerRange ? "已框选" : "未框选"}</Badge>
+          </Group>
+          <Text size="xs" c="dimmed">按住鼠标拖出矩形。框选范围会按页面比例应用到本批次所有 PDF 页面，并清除框内文字、图片和线条。</Text>
+        </Stack>
+      </Modal>
+      <Modal
+        opened={colorPickerOpened}
+        onClose={() => setColorPickerOpened(false)}
+        title="拾取硬水印色阶"
+        size="min(1200px, calc(100vw - 32px))"
+        centered
+      >
+        <Stack gap="sm">
+          <Group justify="space-between" align="flex-end">
+            <Select
+              label="预览文件"
+              data={files.map((file) => ({ value: file, label: fileName(file) }))}
+              value={previewFile}
+              onChange={changePreviewFile}
+              allowDeselect={false}
+              searchable
+              className="preview-file-select"
+            />
+            <Group gap="xs">
+              <ActionIcon variant="light" aria-label="上一页" title="上一页" disabled={previewLoading || previewPage <= 0} onClick={() => changePreviewPage(previewPage - 1)}>
+                <ChevronLeft size={18} />
+              </ActionIcon>
+              <Text size="sm">{preview ? `${previewPage + 1} / ${preview.pageCount}` : "- / -"}</Text>
+              <ActionIcon
+                variant="light"
+                aria-label="下一页"
+                title="下一页"
+                disabled={previewLoading || !preview?.pageCount || previewPage >= preview.pageCount - 1}
+                onClick={() => changePreviewPage(previewPage + 1)}
+              >
+                <ChevronRight size={18} />
+              </ActionIcon>
+            </Group>
+          </Group>
+
+          <Group justify="flex-end" gap="xs" className="preview-zoom-toolbar">
+            <Tooltip label="缩小（Ctrl + 滚轮）">
+              <ActionIcon variant="light" aria-label="缩小预览" disabled={previewZoom <= 50} onClick={() => changePreviewZoom(previewZoom - 25)}>
+                <ZoomOut size={18} />
+              </ActionIcon>
+            </Tooltip>
+            <Text size="sm" className="preview-zoom-value">{previewZoom}%</Text>
+            <Tooltip label="放大（Ctrl + 滚轮）">
+              <ActionIcon variant="light" aria-label="放大预览" disabled={previewZoom >= 600} onClick={() => changePreviewZoom(previewZoom + 25)}>
+                <ZoomIn size={18} />
+              </ActionIcon>
+            </Tooltip>
+            <Tooltip label="适应窗口">
+              <ActionIcon variant="subtle" color="gray" aria-label="适应窗口" onClick={() => changePreviewZoom(100)}>
+                <Maximize2 size={17} />
+              </ActionIcon>
+            </Tooltip>
+          </Group>
+
+          {previewError && <Alert color="red">{previewError}</Alert>}
+          <div ref={previewContainerRef} className="watermark-preview">
+            {previewLoading && <Text c="dimmed">正在渲染预览...</Text>}
+            {preview?.dataUrl && <img src={preview.dataUrl} alt="" hidden aria-hidden="true" onLoad={drawPreviewImage} />}
+            <canvas
+              ref={previewCanvasRef}
+              className="watermark-preview-canvas"
+              hidden={previewLoading || !preview?.dataUrl}
+              style={previewZoom === 100 ? undefined : {
+                width: `${previewFitWidth * previewZoom / 100}px`,
+                maxWidth: "none",
+                maxHeight: "none",
+              }}
+              onClick={pickCanvasColor}
+              title="点击水印像素拾取色阶"
+            />
+          </div>
+
+          <Group justify="space-between" align="center">
+            <Group gap="xs">
+              <Text size="sm" fw={600}>已拾取 {pickedWatermarkColors.length}/24</Text>
+              {pickedWatermarkColors.map((color, index) => (
+                <Tooltip key={`${color.hex}-${index}`} label={`${color.hex} · RGB(${color.r}, ${color.g}, ${color.b})`}>
+                  <button
+                    type="button"
+                    className="picked-color"
+                    style={{ backgroundColor: color.hex }}
+                    aria-label={`删除色阶 ${color.hex}`}
+                    onClick={() => setPickedWatermarkColors((current) => current.filter((_, itemIndex) => itemIndex !== index))}
+                  >
+                    <X size={12} />
+                  </button>
+                </Tooltip>
+              ))}
+            </Group>
+            <Button size="xs" variant="subtle" color="gray" onClick={() => setPickedWatermarkColors([])} disabled={!pickedWatermarkColors.length}>
+              清空色阶
+            </Button>
+          </Group>
+
+          <div>
+            <Group justify="space-between"><Text size="sm" fw={600}>颜色容差</Text><Text size="sm">{pickedColorTolerance}</Text></Group>
+            <Slider min={2} max={60} step={1} value={pickedColorTolerance} onChange={setPickedColorTolerance} />
+            <Text size="xs" c="dimmed" mt={4}>容差越高，抗锯齿边缘清理越完整，但更容易影响相近颜色内容。</Text>
+          </div>
+        </Stack>
+      </Modal>
       <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${updateInfo?.version || appInfo.version || "0.1.13"}`} centered>
         <Stack gap="xs">
           {displayedChangelog.map((item, index) => <Text key={`${index}-${item}`}>{index + 1}. {item}</Text>)}
@@ -353,6 +760,7 @@ function App() {
                       value={outputDir}
                       placeholder="请选择输出目录"
                       readOnly
+                      error={files.length > 0 && !outputDir ? "开始处理前请先选择输出目录" : undefined}
                       rightSection={
                         <Tooltip label="选择输出目录">
                           <Button size="compact-sm" variant="subtle" onClick={selectOutput}>
@@ -379,6 +787,7 @@ function App() {
                         <SegmentedControl
                           value={hardWatermarkPreset}
                           onChange={(value) => setHardWatermarkPreset(value as HardWatermarkPreset)}
+                          disabled={pickedWatermarkColors.length > 0}
                           data={[
                             { label: "轻度", value: "light" },
                             { label: "标准", value: "standard" },
@@ -390,34 +799,57 @@ function App() {
                           description="适合黑白扫描件；可能使彩色文字、图表或图片褪色"
                           checked={removeColoredWatermark}
                           onChange={(event) => setRemoveColoredWatermark(event.currentTarget.checked)}
+                          disabled={pickedWatermarkColors.length > 0}
                         />
+                        <Button
+                          variant="light"
+                          leftSection={<Pipette size={16} />}
+                          onClick={openColorPicker}
+                          disabled={!files.length}
+                        >
+                          {pickedWatermarkColors.length ? `已拾取 ${pickedWatermarkColors.length} 个色阶` : "预览 PDF 并点击拾取色阶"}
+                        </Button>
+                        <Text size="xs" c="dimmed">
+                          仅当自动模式仍有水印残留，或提高强度会误伤正文时使用；请点击水印主体及深浅边缘拾取代表性色阶。
+                        </Text>
+                        {pickedWatermarkColors.length > 0 && (
+                          <Text size="xs" c="dimmed">
+                            已启用定向清理，只擦除与拾取色阶相近的像素；自动强度和彩色识别暂不参与。
+                          </Text>
+                        )}
                       </Stack>
                     )}
 
                     {mode === "annotations" && (
-                      <Group grow align="flex-start">
-                        <Checkbox
-                          label="同时清理页眉文字"
-                          description="仅清理页面顶部重复短文本"
-                          checked={clearHeaderText}
-                          onChange={(event) => setClearHeaderText(event.currentTarget.checked)}
-                        />
-                        <Checkbox
-                          label="同时清理页脚文字"
-                          description="仅清理页面底部重复短文本和页码类文本"
-                          checked={clearFooterText}
-                          onChange={(event) => setClearFooterText(event.currentTarget.checked)}
-                        />
-                      </Group>
+                      <Stack gap="sm">
+                        <Group grow align="flex-start">
+                          <Checkbox
+                            label="同时清理页眉文字"
+                            description={headerRange ? "按已框选范围清理全部内容" : "自动清理页面顶部重复短文本"}
+                            checked={clearHeaderText}
+                            onChange={(event) => setClearHeaderText(event.currentTarget.checked)}
+                          />
+                          <Checkbox
+                            label="同时清理页脚文字"
+                            description={footerRange ? "按已框选范围清理全部内容" : "自动清理底部重复短文本和页码"}
+                            checked={clearFooterText}
+                            onChange={(event) => setClearFooterText(event.currentTarget.checked)}
+                          />
+                        </Group>
+                        <Button variant="light" leftSection={<Crop size={16} />} onClick={openRangePicker} disabled={!files.length}>
+                          {headerRange || footerRange ? "调整页眉页脚框选范围" : "预览 PDF 并框选清理范围"}
+                        </Button>
+                      </Stack>
                     )}
 
                   </Stack>
 
-                  <Group justify="center">
+                  <Stack gap={4} align="center">
                     <Button leftSection={<Play size={17} />} onClick={run} disabled={!canRun} loading={busy}>
                       开始处理
                     </Button>
-                  </Group>
+                    {!canRun && <Text size="xs" c="dimmed">{runBlockedMessage}</Text>}
+                  </Stack>
                 </Stack>
               </section>
 
@@ -450,7 +882,15 @@ function App() {
                     </Group>
                   </Group>
 
-                  {busy && <Progress value={45} striped animated color="teal" />}
+                  {busy && (
+                    <Stack gap={4}>
+                      <Group justify="space-between">
+                        <Text size="xs" c="dimmed">批处理进度</Text>
+                        <Text size="xs" c="dimmed">已完成 {processedCount} / {files.length}</Text>
+                      </Group>
+                      <Progress value={progressPercent} striped animated color="teal" />
+                    </Stack>
+                  )}
                   {error && (
                     <Alert color="red" title="处理失败">
                       {error}
@@ -458,7 +898,9 @@ function App() {
                   )}
                   {mode === "annotations" && (
                     <Alert color="cyan" variant="light" icon={<MessageSquareOff size={18} />}>
-                      默认只删除 PDF 注释层对象；勾选后会按选择额外清理页面顶部或底部的重复文字和页码类文本。
+                      {headerRange || footerRange
+                        ? "已框选的页眉页脚区域会清除框内文字、图片和线条；未框选的勾选项仍使用重复文字和页码识别。"
+                        : "默认只删除 PDF 注释层对象；可自动清理顶部或底部重复文字，也可预览 PDF 后框选范围精准清理。"}
                     </Alert>
                   )}
                   {mode === "watermark" && (
@@ -493,6 +935,7 @@ function App() {
                         )}
                         {files.map((file) => {
                           const result = results.find((item) => item.file === file);
+                          const progress = taskProgress[file];
                           return (
                             <Table.Tr key={file}>
                               <Table.Td>
@@ -505,6 +948,14 @@ function App() {
                                 {result ? (
                                   <Badge color={result.ok ? "teal" : "red"} variant="light">
                                     {result.message}
+                                  </Badge>
+                                ) : progress?.status === "processing" ? (
+                                  <Badge color="cyan" variant="light">
+                                    处理中
+                                  </Badge>
+                                ) : progress?.status === "failed" ? (
+                                  <Badge color="red" variant="light">
+                                    处理失败
                                   </Badge>
                                 ) : (
                                   <Badge color="gray" variant="light">

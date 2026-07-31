@@ -29,7 +29,13 @@ contextBridge.exposeInMainWorld("pdfTool", {
   getLogPath: () => ipcRenderer.invoke("logs:path"),
   getAppInfo: () => ipcRenderer.invoke("app:get-info"),
   getUpdateMetadata: (force = false) => ipcRenderer.invoke("update:metadata", force),
+  previewPdf: (file, sourcePassword, page = 0) => ipcRenderer.invoke("pdf:preview", { file, sourcePassword, page }),
   process: (payload) => ipcRenderer.invoke("pdf:process", payload),
+  onProcessProgress: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("pdf:progress", listener);
+    return () => ipcRenderer.removeListener("pdf:progress", listener);
+  },
   checkForUpdates: () => ipcRenderer.invoke("update:check"),
   downloadUpdate: () => ipcRenderer.invoke("update:download"),
   installUpdate: () => ipcRenderer.invoke("update:install"),

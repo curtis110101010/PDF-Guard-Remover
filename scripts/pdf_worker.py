@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -39,6 +40,9 @@ ensure_deps()
 import fitz
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ContentStream, DecodedStreamObject, NameObject
+
+fitz.TOOLS.mupdf_display_errors(False)
+fitz.TOOLS.mupdf_display_warnings(False)
 
 
 @dataclass
@@ -540,9 +544,57 @@ def header_footer_text_candidates(doc) -> list[list[tuple[fitz.Rect, str, str]]]
     return pages
 
 
-def remove_header_footer_text(doc, clear_header: bool, clear_footer: bool) -> int:
+def normalized_page_rect(page, value) -> fitz.Rect | None:
+    if not isinstance(value, dict):
+        return None
+    try:
+        x0 = max(0.0, min(1.0, float(value["x0"])))
+        y0 = max(0.0, min(1.0, float(value["y0"])))
+        x1 = max(0.0, min(1.0, float(value["x1"])))
+        y1 = max(0.0, min(1.0, float(value["y1"])))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if x1 - x0 < 0.002 or y1 - y0 < 0.002:
+        return None
+    return fitz.Rect(
+        page.rect.x0 + page.rect.width * x0,
+        page.rect.y0 + page.rect.height * y0,
+        page.rect.x0 + page.rect.width * x1,
+        page.rect.y0 + page.rect.height * y1,
+    )
+
+
+def remove_header_footer_text(
+    doc,
+    clear_header: bool,
+    clear_footer: bool,
+    header_range=None,
+    footer_range=None,
+) -> int:
     if not clear_header and not clear_footer:
         return 0
+
+    custom_ranges = []
+    if clear_header and header_range:
+        custom_ranges.append(("header", header_range))
+    if clear_footer and footer_range:
+        custom_ranges.append(("footer", footer_range))
+
+    removed = 0
+    if custom_ranges:
+        for page in doc:
+            page_ranges = [normalized_page_rect(page, value) for _zone, value in custom_ranges]
+            page_ranges = [rect for rect in page_ranges if rect is not None]
+            for rect in page_ranges:
+                page.add_redact_annot(rect, fill=(1, 1, 1))
+                removed += 1
+            if page_ranges:
+                page.apply_redactions()
+
+    auto_clear_header = clear_header and not header_range
+    auto_clear_footer = clear_footer and not footer_range
+    if not auto_clear_header and not auto_clear_footer:
+        return removed
 
     candidates_by_page = header_footer_text_candidates(doc)
     text_counts: dict[str, int] = {}
@@ -551,7 +603,6 @@ def remove_header_footer_text(doc, clear_header: bool, clear_footer: bool) -> in
         for text in seen_on_page:
             text_counts[text] = text_counts.get(text, 0) + 1
 
-    removed = 0
     for page, candidates in zip(doc, candidates_by_page):
         page_removed = 0
         zones_by_text: dict[str, set[str]] = {}
@@ -562,7 +613,7 @@ def remove_header_footer_text(doc, clear_header: bool, clear_footer: bool) -> in
         for rect, text, _zone in candidates:
             normalized = normalize_footer_text(text)
             appears_in_header_and_footer = zones_by_text.get(normalized, set()) == {"header", "footer"}
-            zone_allowed = (_zone == "header" and clear_header) or (_zone == "footer" and clear_footer)
+            zone_allowed = (_zone == "header" and auto_clear_header) or (_zone == "footer" and auto_clear_footer)
             should_remove = text_counts.get(normalized, 0) >= 2 or appears_in_header_and_footer or is_page_number_text(text)
             if not zone_allowed or not should_remove:
                 continue
@@ -617,7 +668,13 @@ def remove_all_annotations(input_path: str, output_path: str, password: str, opt
 
     clear_header = bool(options.get("clearHeaderText") or options.get("clearHeaderFooterText"))
     clear_footer = bool(options.get("clearFooterText") or options.get("clearHeaderFooterText"))
-    removed_header_footer_text = remove_header_footer_text(doc, clear_header, clear_footer)
+    removed_header_footer_text = remove_header_footer_text(
+        doc,
+        clear_header,
+        clear_footer,
+        options.get("headerRange"),
+        options.get("footerRange"),
+    )
 
     if removed_annotations == 0 and removed_header_footer_text == 0:
         doc.close()
@@ -659,6 +716,15 @@ HARD_WATERMARK_PRESETS = {
 def hard_watermark_options(options: dict):
     preset_name = options.get("hardWatermarkPreset") or "standard"
     preset = HARD_WATERMARK_PRESETS.get(preset_name, HARD_WATERMARK_PRESETS["standard"])
+    picked_colors = []
+    for value in options.get("hardWatermarkColors") or []:
+        if not isinstance(value, dict):
+            continue
+        try:
+            picked_colors.append(tuple(max(0, min(255, int(value[channel]))) for channel in ("r", "g", "b")))
+        except (KeyError, TypeError, ValueError):
+            continue
+
     return {
         "min_rgb": int(preset["min_rgb"]),
         "max_rgb": int(preset["max_rgb"]),
@@ -667,6 +733,8 @@ def hard_watermark_options(options: dict):
         "color_chroma": int(preset["color_chroma"]),
         "color_white_min_rgb": int(preset["color_white_min_rgb"]),
         "remove_colored": bool(options.get("removeColoredWatermark")),
+        "picked_colors": picked_colors[:24],
+        "picked_color_tolerance": max(2, min(80, int(options.get("hardWatermarkColorTolerance") or 24))),
         "dpi": 144,
     }
 
@@ -707,6 +775,8 @@ def clean_hard_watermark_pixels(pixmap, cleanup_options: dict) -> tuple[object, 
     max_rgb = cleanup_options["max_rgb"]
     neutral_tolerance = cleanup_options["neutral_tolerance"]
     samples = bytearray(pixmap.samples)
+    picked_colors = cleanup_options["picked_colors"]
+    picked_tolerance = cleanup_options["picked_color_tolerance"]
     colored_hues = (
         collect_colored_watermark_hues(samples, cleanup_options)
         if cleanup_options["remove_colored"]
@@ -720,6 +790,24 @@ def clean_hard_watermark_pixels(pixmap, cleanup_options: dict) -> tuple[object, 
         blue = samples[index + 2]
         brightest = max(red, green, blue)
         darkest = min(red, green, blue)
+
+        if picked_colors:
+            matches_sample = any(
+                max(abs(red - sample_red), abs(green - sample_green), abs(blue - sample_blue)) <= picked_tolerance
+                and (
+                    (red - sample_red) ** 2
+                    + (green - sample_green) ** 2
+                    + (blue - sample_blue) ** 2
+                ) <= (picked_tolerance * 1.5) ** 2
+                for sample_red, sample_green, sample_blue in picked_colors
+            )
+            if matches_sample:
+                samples[index] = 255
+                samples[index + 1] = 255
+                samples[index + 2] = 255
+                removed += 1
+            continue
+
         is_light = min_rgb <= darkest and brightest <= max_rgb
         is_neutral = brightest - darkest <= neutral_tolerance
         if is_light and is_neutral:
@@ -749,6 +837,30 @@ def clean_hard_watermark_pixels(pixmap, cleanup_options: dict) -> tuple[object, 
 
     cleaned = fitz.Pixmap(fitz.csRGB, pixmap.width, pixmap.height, bytes(samples), False)
     return cleaned, removed
+
+
+def render_pdf_preview(input_path: str, password: str, page_number: int):
+    if not os.path.isfile(input_path):
+        raise RuntimeError("文件不存在")
+    document = fitz.open(input_path)
+    try:
+        if document.needs_pass and not document.authenticate(password or ""):
+            raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+        if document.page_count == 0:
+            raise RuntimeError("PDF 没有可预览页面")
+        selected_page = max(0, min(int(page_number or 0), document.page_count - 1))
+        pixmap = document[selected_page].get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False, colorspace=fitz.csRGB)
+        png = pixmap.tobytes("png")
+        return {
+            "ok": True,
+            "page": selected_page,
+            "pageCount": document.page_count,
+            "width": pixmap.width,
+            "height": pixmap.height,
+            "dataUrl": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
+        }
+    finally:
+        document.close()
 
 
 def remove_hard_watermark(input_path: str, output_path: str, password: str, options: dict):
@@ -783,8 +895,14 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
     source.close()
 
 
-def run(payload):
+def run(payload, progress_callback=None):
     mode = payload.get("mode")
+    if mode == "preview":
+        return render_pdf_preview(
+            payload.get("file") or "",
+            (payload.get("options") or {}).get("sourcePassword", ""),
+            payload.get("page", 0),
+        )
     files = payload.get("files") or []
     output_dir = payload.get("outputDir") or ""
     options = payload.get("options") or {}
@@ -794,7 +912,15 @@ def run(payload):
         raise RuntimeError("请选择输出目录")
 
     results = []
-    for file_path in files:
+    total_files = len(files)
+    for index, file_path in enumerate(files):
+        if progress_callback:
+            progress_callback({
+                "file": file_path,
+                "status": "processing",
+                "index": index,
+                "total": total_files,
+            })
         try:
             if not os.path.isfile(file_path):
                 raise RuntimeError("文件不存在")
@@ -818,7 +944,10 @@ def run(payload):
                     options.get("sourcePassword", ""),
                     options,
                 )
-                message = "已实验性清理彩色浅水印" if options.get("removeColoredWatermark") else "已实验性清理硬水印"
+                if options.get("hardWatermarkColors"):
+                    message = f"已按 {len(options['hardWatermarkColors'])} 个拾取色阶清理硬水印"
+                else:
+                    message = "已实验性清理彩色浅水印" if options.get("removeColoredWatermark") else "已实验性清理硬水印"
                 results.append(Result(file_path, True, output, message).__dict__)
             elif mode == "annotations":
                 output = safe_output_path(file_path, output_dir, "-annotations-removed")
@@ -826,12 +955,13 @@ def run(payload):
                 if removed_header_footer_text:
                     clear_header = bool(options.get("clearHeaderText") or options.get("clearHeaderFooterText"))
                     clear_footer = bool(options.get("clearFooterText") or options.get("clearHeaderFooterText"))
+                    target_kind = "内容" if options.get("headerRange") or options.get("footerRange") else "文字"
                     if clear_header and clear_footer:
-                        text_target = "页眉页脚文字"
+                        text_target = f"页眉页脚{target_kind}"
                     elif clear_header:
-                        text_target = "页眉文字"
+                        text_target = f"页眉{target_kind}"
                     else:
-                        text_target = "页脚文字"
+                        text_target = f"页脚{target_kind}"
                     message = f"已清理注释和{text_target}" if removed_annotations else f"已清理{text_target}"
                 else:
                     message = "已清理所有注释"
@@ -840,15 +970,35 @@ def run(payload):
                 raise RuntimeError("未知处理模式")
         except Exception as exc:
             results.append(Result(file_path, False, "", str(exc)).__dict__)
+        if progress_callback:
+            item = results[-1]
+            progress_callback({
+                "file": file_path,
+                "status": "completed" if item["ok"] else "failed",
+                "index": index,
+                "total": total_files,
+                "item": item,
+            })
     return {"ok": True, "items": results}
 
 
 def main():
     payload = json.loads(sys.stdin.read() or "{}")
     try:
-        print(json.dumps(run(payload), ensure_ascii=True))
+        if payload.get("streamProgress"):
+            def emit_progress(progress):
+                print(json.dumps({"type": "progress", "payload": progress}, ensure_ascii=True), flush=True)
+
+            result = run(payload, emit_progress)
+            print(json.dumps({"type": "result", "payload": result}, ensure_ascii=True), flush=True)
+        else:
+            print(json.dumps(run(payload), ensure_ascii=True))
     except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc), "items": []}, ensure_ascii=True))
+        error_result = {"ok": False, "error": str(exc), "items": []}
+        if payload.get("streamProgress"):
+            print(json.dumps({"type": "result", "payload": error_result}, ensure_ascii=True), flush=True)
+        else:
+            print(json.dumps(error_result, ensure_ascii=True))
 
 
 if __name__ == "__main__":

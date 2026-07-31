@@ -222,12 +222,35 @@ ipcMain.handle("app:get-info", () => ({
 
 ipcMain.handle("update:metadata", async (_event, force) => getUpdateMetadata(Boolean(force)));
 
-ipcMain.handle("pdf:process", async (_event, payload) => {
+function parseWorkerResponse(stdout) {
+  const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (!lines[index].startsWith("{")) continue;
+    try {
+      const candidate = JSON.parse(lines[index]);
+      if (candidate?.type === "result" && candidate.payload && typeof candidate.payload.ok === "boolean") {
+        return candidate.payload;
+      }
+      if (typeof candidate?.ok === "boolean") return candidate;
+    } catch {
+      // Third-party PDF libraries may write diagnostics around the JSON protocol.
+    }
+  }
+  throw new Error("PDF worker 未返回有效的 JSON 结果");
+}
+
+function loggedWorkerStdout(stdout, scope) {
+  if (scope === "pdf-preview") return `[preview response ${stdout.length} bytes]`;
+  if (stdout.length <= 8000) return stdout.trim();
+  return `${stdout.slice(0, 2000).trim()}\n...[省略 ${stdout.length - 6000} 字节诊断输出]...\n${stdout.slice(-4000).trim()}`;
+}
+
+async function runPdfWorker(payload, scope = "pdf", onProgress) {
   const packagedWorkerName = process.platform === "win32" ? "pdf-worker.exe" : "pdf-worker";
   const workerPath = isDev
     ? { command: "python", args: [path.join(__dirname, "../scripts/pdf_worker.py")] }
     : { command: path.join(process.resourcesPath, packagedWorkerName), args: [] };
-  appendLog("pdf:start", {
+  appendLog(`${scope}:start`, {
     command: workerPath.command,
     args: workerPath.args,
     payload: maskPayload(payload),
@@ -244,14 +267,31 @@ ipcMain.handle("pdf:process", async (_event, payload) => {
 
   const stdoutChunks = [];
   const stderrChunks = [];
+  let progressBuffer = "";
   child.stdout.on("data", (data) => {
     stdoutChunks.push(data);
+    if (onProgress) {
+      progressBuffer += data.toString("utf8");
+      const lines = progressBuffer.split(/\r?\n/);
+      progressBuffer = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const message = JSON.parse(line);
+          if (message.type === "progress" && message.payload) onProgress(message.payload);
+        } catch (error) {
+          if (line.trim().startsWith("{")) {
+            appendLog(`${scope}:progress-parse-error`, { message: error.message, line });
+          }
+        }
+      }
+    }
   });
   child.stderr.on("data", (data) => {
     stderrChunks.push(data);
   });
   child.on("error", (error) => {
-    appendLog("pdf:spawn-error", { message: error.message, stack: error.stack });
+    appendLog(`${scope}:spawn-error`, { message: error.message, stack: error.stack });
   });
   child.stdin.write(JSON.stringify(payload));
   child.stdin.end();
@@ -260,9 +300,9 @@ ipcMain.handle("pdf:process", async (_event, payload) => {
     child.on("close", (code) => {
       const stdout = Buffer.concat(stdoutChunks).toString("utf8");
       const stderr = Buffer.concat(stderrChunks).toString("utf8");
-      appendLog("pdf:close", {
+      appendLog(`${scope}:close`, {
         code,
-        stdout: stdout.trim(),
+        stdout: loggedWorkerStdout(stdout, scope),
         stderr: stderr.trim(),
       });
       if (code !== 0) {
@@ -275,11 +315,11 @@ ipcMain.handle("pdf:process", async (_event, payload) => {
       }
 
       try {
-        const parsed = JSON.parse(stdout);
-        appendLog("pdf:result", parsed);
+        const parsed = parseWorkerResponse(stdout);
+        appendLog(`${scope}:result`, scope === "pdf-preview" ? { ok: parsed.ok, page: parsed.page, pageCount: parsed.pageCount } : parsed);
         resolve(parsed);
       } catch (error) {
-        appendLog("pdf:parse-error", { message: error.message, stdout: stdout.trim(), stderr: stderr.trim() });
+        appendLog(`${scope}:parse-error`, { message: error.message, stdout: stdout.trim(), stderr: stderr.trim() });
         resolve({
           ok: false,
           error: `无法解析处理结果：${error.message}`,
@@ -287,6 +327,19 @@ ipcMain.handle("pdf:process", async (_event, payload) => {
         });
       }
     });
+  });
+}
+
+ipcMain.handle("pdf:preview", async (_event, payload) => runPdfWorker({
+  mode: "preview",
+  file: payload?.file,
+  page: payload?.page,
+  options: { sourcePassword: payload?.sourcePassword || "" },
+}, "pdf-preview"));
+
+ipcMain.handle("pdf:process", async (_event, payload) => {
+  return runPdfWorker({ ...payload, streamProgress: true }, "pdf", (progress) => {
+    if (!_event.sender.isDestroyed()) _event.sender.send("pdf:progress", progress);
   });
 });
 

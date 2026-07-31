@@ -130,6 +130,120 @@ body {
   white-space: nowrap;
 }
 
+.preview-file-select {
+  flex: 1 1 360px;
+  max-width: 620px;
+}
+
+.watermark-preview {
+  display: block;
+  text-align: center;
+  min-height: 320px;
+  max-height: 58vh;
+  overflow: auto;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  background: #202226;
+  padding: 8px;
+}
+
+.watermark-preview-canvas {
+  display: block;
+  margin: 0 auto;
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  max-height: 55vh;
+  cursor: crosshair;
+}
+
+.preview-zoom-toolbar {
+  min-height: 28px;
+}
+
+.preview-zoom-value {
+  width: 48px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.range-preview {
+  min-height: 360px;
+  max-height: 62vh;
+  overflow: auto;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 8px;
+  background: #202226;
+  padding: 8px;
+  text-align: center;
+}
+
+.range-preview-page {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
+  user-select: none;
+}
+
+.range-preview-canvas {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  max-height: 59vh;
+}
+
+.range-selection-layer {
+  position: absolute;
+  inset: 0;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.range-box {
+  position: absolute;
+  border: 2px solid;
+  background: rgba(20, 184, 166, 0.2);
+  pointer-events: none;
+}
+
+.range-box-header {
+  border-color: #22d3ee;
+  background: rgba(34, 211, 238, 0.18);
+}
+
+.range-box-footer {
+  border-color: #2dd4bf;
+  background: rgba(45, 212, 191, 0.2);
+}
+
+.range-box span {
+  position: absolute;
+  top: 3px;
+  left: 4px;
+  padding: 2px 4px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.72);
+  color: #fff;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.picked-color {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  border: 1px solid rgba(255, 255, 255, 0.42);
+  border-radius: 4px;
+  color: #111;
+  cursor: pointer;
+  text-shadow: 0 0 2px #fff;
+}
+
 @media (max-width: 1050px) {
   body {
     min-width: 0;
