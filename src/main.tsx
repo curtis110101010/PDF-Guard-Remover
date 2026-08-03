@@ -137,6 +137,7 @@ function App() {
   const [pickedWatermarkColors, setPickedWatermarkColors] = useState<PickedWatermarkColor[]>([]);
   const [pickedColorTolerance, setPickedColorTolerance] = useState(24);
   const [colorPickerOpened, setColorPickerOpened] = useState(false);
+  const [colorPickerGuideOpened, setColorPickerGuideOpened] = useState(false);
   const [previewFile, setPreviewFile] = useState("");
   const [previewPage, setPreviewPage] = useState(0);
   const [preview, setPreview] = useState<PdfPreviewResponse | null>(null);
@@ -363,6 +364,7 @@ function App() {
     setColorAnalysisDraft(null);
     setColorAnalysisError("");
     setColorPickerOpened(true);
+    setColorPickerGuideOpened(true);
     void loadPreview(file, 0);
   };
 
@@ -824,7 +826,10 @@ function App() {
       </Modal>
       <Modal
         opened={colorPickerOpened}
-        onClose={() => setColorPickerOpened(false)}
+        onClose={() => {
+          setColorPickerGuideOpened(false);
+          setColorPickerOpened(false);
+        }}
         title="框选硬水印区域分析色阶"
         size="min(1200px, calc(100vw - 32px))"
         centered
@@ -929,7 +934,7 @@ function App() {
           </div>
 
           <Text size="xs" c="dimmed">
-            拖动框选完整水印，框内应只有水印和纯白背景。软件会从原 PDF 的 144 DPI 处理图像中排除白色背景，自动分析水印主体、渐变和抗锯齿边缘的全部色阶。
+            拖动框选纯白底区域内的水印（全部或部分）。软件会从原 PDF 的 144 DPI 处理图像中排除白色背景，自动分析框内水印的全部色阶。
           </Text>
           {colorAnalysisLoading && <Text size="sm" c="cyan">正在分析原 PDF 框选区域...</Text>}
           {colorAnalysisStats && (
@@ -976,6 +981,24 @@ function App() {
             />
             <Text size="xs" c="dimmed" mt={4}>容差越高，抗锯齿边缘清理越完整，但更容易影响相近颜色内容。</Text>
           </div>
+        </Stack>
+      </Modal>
+      <Modal
+        opened={colorPickerGuideOpened}
+        onClose={() => setColorPickerGuideOpened(false)}
+        title="使用提示"
+        centered
+        size="md"
+        zIndex={400}
+      >
+        <Stack gap="sm">
+          <Text size="sm">1. 在预览中框选纯白底区域上的水印，可以框选全部水印，也可以只框选其中一部分。</Text>
+          <Text size="sm">2. 框选完成后，软件会自动分析水印中的所有色阶。</Text>
+          <Text size="sm">3. 颜色容差请先使用默认值；水印去除过度时调低容差，去除不干净时调高容差。</Text>
+          <Text size="sm">4. 设置会自动保留，完成后点击右上角关闭窗口即可。</Text>
+          <Group justify="flex-end">
+            <Button onClick={() => setColorPickerGuideOpened(false)}>知道了</Button>
+          </Group>
         </Stack>
       </Modal>
       <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${updateInfo?.version || appInfo.version || "0.1.13"}`} centered>
