@@ -245,3 +245,11 @@
 - 解决方案：以预览位图原始像素作为 100%，支持 10%–3000% 缩放并增加 1:1 和适应窗口按钮；通过 callback ref 在容器挂载时绑定捕获阶段的非 passive Ctrl+滚轮监听，并围绕鼠标位置保持缩放焦点。
 - 关键代码：`src/main.tsx` 的 `COLOR_PICKER_MAX_ZOOM`、`previewFitZoom`、`bindPreviewContainer`、`drawPreviewImage`。
 - 标签：PDF、硬水印、取色、原始像素、Ctrl滚轮、画布缩放、Electron
+
+### node_modules 不完整导致开发版无法启动
+
+- 问题：双击主线启动脚本后提示 `'concurrently' is not recognized`，即使项目中已经存在 `node_modules` 文件夹。
+- 原因：依赖目录只安装了一部分或缺少 `.bin` 命令入口；旧脚本直接执行 `npm run dev`，没有检查本地 `concurrently`、`vite`、`wait-on` 和 `electron` 是否完整。系统 PATH 还可能优先命中 Python 环境附带的 `npm.exe`，而不是标准 Node.js 的 `npm.cmd`。
+- 解决方案：启动脚本将 `%ProgramFiles%\nodejs` 前置到 PATH 并优先使用其中的 `npm.cmd`，再逐项检查开发命令入口；缺少任意入口时自动执行 `npm install`，安装失败则显示明确错误并停止。
+- 关键代码：`启动软件.bat` 的 `NPM_CMD`、`dependencies_ready` 和自动依赖安装流程。
+- 标签：Node.js、npm、concurrently、node_modules、Windows、启动脚本、依赖修复
