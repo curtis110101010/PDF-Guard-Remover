@@ -75,7 +75,7 @@ const modes = [
     value: "watermark",
     label: "去软水印",
     title: "批量清理软水印",
-    description: "无损清理分层浮水印、结构化水印和疑似水印的注释对象，支持扫描全能王水印去除。",
+    description: "无损清理分层浮水印，支持扫描全能王水印去除。如果提示无法找到可去除软水印，请使用去硬水印功能。",
     icon: Wand2,
   },
   {
