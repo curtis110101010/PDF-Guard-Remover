@@ -78,6 +78,18 @@ interface PdfPreviewRegionResponse {
   dataUrl?: string;
 }
 
+interface WatermarkColorAnalysisResponse {
+  ok: boolean;
+  error?: string;
+  page?: number;
+  clip?: NormalizedPageRect;
+  colors?: PickedWatermarkColor[];
+  analyzedPixels?: number;
+  coveredPixels?: number;
+  coverage?: number;
+  truncated?: boolean;
+}
+
 interface UpdateStatusPayload {
   status: "checking" | "available" | "not-available" | "downloading" | "downloaded" | "error";
   message?: string;
@@ -119,6 +131,13 @@ interface Window {
       scale: number,
       clip: NormalizedPageRect,
     ) => Promise<PdfPreviewRegionResponse>;
+    analyzeWatermarkColors: (
+      file: string,
+      sourcePassword: string,
+      page: number,
+      clip: NormalizedPageRect,
+      tolerance: number,
+    ) => Promise<WatermarkColorAnalysisResponse>;
     process: (payload: PdfProcessPayload) => Promise<PdfProcessResponse>;
     onProcessProgress: (callback: (payload: PdfProcessProgress) => void) => () => void;
     checkForUpdates: () => Promise<{ ok: boolean; message?: string }>;

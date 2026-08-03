@@ -733,7 +733,7 @@ def hard_watermark_options(options: dict):
         "color_chroma": int(preset["color_chroma"]),
         "color_white_min_rgb": int(preset["color_white_min_rgb"]),
         "remove_colored": bool(options.get("removeColoredWatermark")),
-        "picked_colors": picked_colors[:24],
+        "picked_colors": picked_colors[:64],
         "picked_color_tolerance": max(2, min(80, int(options.get("hardWatermarkColorTolerance") or 24))),
         "dpi": 144,
     }
@@ -842,6 +842,8 @@ def clean_hard_watermark_pixels(pixmap, cleanup_options: dict) -> tuple[object, 
 PDF_PREVIEW_BASE_SCALE = 2.0
 PDF_PREVIEW_MAX_REGION_SCALE = 60.0
 PDF_PREVIEW_MAX_REGION_PIXELS = 12_000_000
+HARD_WATERMARK_MAX_ANALYZED_COLORS = 64
+HARD_WATERMARK_WHITE_BACKGROUND_MIN = 252
 
 
 def open_pdf_preview_page(input_path: str, password: str, page_number: int):
@@ -930,6 +932,91 @@ def render_pdf_preview_region(input_path: str, password: str, page_number: int, 
         document.close()
 
 
+def analyzed_color_matches(color: tuple[int, int, int], sample: tuple[int, int, int], tolerance: int) -> bool:
+    red, green, blue = color
+    sample_red, sample_green, sample_blue = sample
+    return (
+        max(abs(red - sample_red), abs(green - sample_green), abs(blue - sample_blue)) <= tolerance
+        and (
+            (red - sample_red) ** 2
+            + (green - sample_green) ** 2
+            + (blue - sample_blue) ** 2
+        ) <= (tolerance * 1.5) ** 2
+    )
+
+
+def analyze_watermark_colors(input_path: str, password: str, page_number: int, options: dict):
+    document, page, selected_page = open_pdf_preview_page(input_path, password, page_number)
+    try:
+        clip_value = options.get("clip") or {}
+        try:
+            x0 = max(0.0, min(1.0, float(clip_value.get("x0", 0))))
+            y0 = max(0.0, min(1.0, float(clip_value.get("y0", 0))))
+            x1 = max(0.0, min(1.0, float(clip_value.get("x1", 1))))
+            y1 = max(0.0, min(1.0, float(clip_value.get("y1", 1))))
+            tolerance = max(2, min(80, int(options.get("tolerance") or 24)))
+        except (TypeError, ValueError):
+            raise RuntimeError("水印区域参数无效") from None
+        if x1 - x0 < 0.0001 or y1 - y0 < 0.0001:
+            raise RuntimeError("框选的水印区域过小")
+
+        page_rect = page.rect
+        clip_rect = fitz.Rect(
+            page_rect.x0 + x0 * page_rect.width,
+            page_rect.y0 + y0 * page_rect.height,
+            page_rect.x0 + x1 * page_rect.width,
+            page_rect.y0 + y1 * page_rect.height,
+        )
+        pixmap = page.get_pixmap(
+            matrix=fitz.Matrix(PDF_PREVIEW_BASE_SCALE, PDF_PREVIEW_BASE_SCALE),
+            clip=clip_rect,
+            alpha=False,
+            colorspace=fitz.csRGB,
+        )
+        histogram = Counter()
+        for index in range(0, len(pixmap.samples), 3):
+            color = tuple(pixmap.samples[index : index + 3])
+            if min(color) >= HARD_WATERMARK_WHITE_BACKGROUND_MIN:
+                continue
+            histogram[color] += 1
+
+        analyzed_pixels = sum(histogram.values())
+        if analyzed_pixels == 0:
+            raise RuntimeError("框选区域内未发现非白色水印像素")
+
+        remaining = dict(histogram)
+        palette = []
+        covered_pixels = 0
+        while remaining and len(palette) < HARD_WATERMARK_MAX_ANALYZED_COLORS:
+            sample = max(remaining, key=remaining.get)
+            palette.append(sample)
+            covered = [color for color in remaining if analyzed_color_matches(color, sample, tolerance)]
+            for color in covered:
+                covered_pixels += remaining.pop(color)
+
+        colors = [
+            {
+                "r": red,
+                "g": green,
+                "b": blue,
+                "hex": f"#{red:02x}{green:02x}{blue:02x}",
+            }
+            for red, green, blue in palette
+        ]
+        return {
+            "ok": True,
+            "page": selected_page,
+            "clip": {"x0": x0, "y0": y0, "x1": x1, "y1": y1},
+            "colors": colors,
+            "analyzedPixels": analyzed_pixels,
+            "coveredPixels": covered_pixels,
+            "coverage": covered_pixels / analyzed_pixels,
+            "truncated": bool(remaining),
+        }
+    finally:
+        document.close()
+
+
 def remove_hard_watermark(input_path: str, output_path: str, password: str, options: dict):
     source = fitz.open(input_path)
     if source.needs_pass:
@@ -978,6 +1065,14 @@ def run(payload, progress_callback=None):
             payload.get("page", 0),
             options,
         )
+    if mode == "analyze-watermark-colors":
+        options = payload.get("options") or {}
+        return analyze_watermark_colors(
+            payload.get("file") or "",
+            options.get("sourcePassword", ""),
+            payload.get("page", 0),
+            options,
+        )
     files = payload.get("files") or []
     output_dir = payload.get("outputDir") or ""
     options = payload.get("options") or {}
@@ -1020,7 +1115,7 @@ def run(payload, progress_callback=None):
                     options,
                 )
                 if options.get("hardWatermarkColors"):
-                    message = f"已按 {len(options['hardWatermarkColors'])} 个拾取色阶清理硬水印"
+                    message = f"已按 {len(options['hardWatermarkColors'])} 个分析色阶清理硬水印"
                 else:
                     message = "已实验性清理彩色浅水印" if options.get("removeColoredWatermark") else "已实验性清理硬水印"
                 results.append(Result(file_path, True, output, message).__dict__)

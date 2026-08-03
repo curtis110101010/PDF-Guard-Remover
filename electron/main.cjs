@@ -355,6 +355,17 @@ ipcMain.handle("pdf:preview-region", async (_event, payload) => runPdfWorker({
   },
 }, "pdf-preview-region"));
 
+ipcMain.handle("pdf:analyze-watermark-colors", async (_event, payload) => runPdfWorker({
+  mode: "analyze-watermark-colors",
+  file: payload?.file,
+  page: payload?.page,
+  options: {
+    sourcePassword: payload?.sourcePassword || "",
+    clip: payload?.clip,
+    tolerance: payload?.tolerance,
+  },
+}, "pdf-analyze-watermark-colors"));
+
 ipcMain.handle("pdf:process", async (_event, payload) => {
   return runPdfWorker({ ...payload, streamProgress: true }, "pdf", (progress) => {
     if (!_event.sender.isDestroyed()) _event.sender.send("pdf:progress", progress);

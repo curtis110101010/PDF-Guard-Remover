@@ -261,3 +261,11 @@
 - 解决方案：基础整页预览按硬水印处理一致的 144 DPI 渲染并用于取色；达到 150% 后，前端根据滚动容器计算当前可见区域的归一化矩形，停止滚动后请求 worker 仅按实际缩放倍率重绘该区域，并将高清图块覆盖到整页预览对应位置。局部渲染最高 60 倍并限制为 1200 万像素，兼顾 3000% 清晰度和内存安全。
 - 关键代码：`scripts/pdf_worker.py` 的 `render_pdf_preview_region`；`electron/main.cjs` 的 `pdf:preview-region`；`src/main.tsx` 的 `renderHdPreviewViewport`、`scheduleHdPreview`、`previewHdTile`。
 - 标签：PDF、高清预览、视口渲染、局部图块、PyMuPDF、缩放、硬水印、内存控制
+
+### 纯白背景硬水印框选区域自动分析色阶
+
+- 问题：逐像素点击拾取难以覆盖硬水印主体、渐变和抗锯齿边缘的全部色阶。
+- 原因：单点取色依赖人工判断代表色，容易漏掉浅色边缘；高倍率显示图块的抗锯齿像素也不应直接作为实际处理色阶。
+- 解决方案：将取色交互改为框选纯白背景上的水印区域，由 worker 按硬水印处理一致的 144 DPI 从原 PDF 渲染该区域，排除近白背景后统计所有非白像素，并用实际清理容差聚合为最多 64 个代表色阶。
+- 关键代码：`scripts/pdf_worker.py` 的 `analyze_watermark_colors`；`electron/main.cjs` 的 `pdf:analyze-watermark-colors`；`src/main.tsx` 的水印区域框选与色阶分析状态。
+- 标签：PDF、硬水印、框选取色、纯白背景、色阶聚合、PyMuPDF、Electron

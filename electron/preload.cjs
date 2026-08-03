@@ -37,6 +37,13 @@ contextBridge.exposeInMainWorld("pdfTool", {
     scale,
     clip,
   }),
+  analyzeWatermarkColors: (file, sourcePassword, page, clip, tolerance) => ipcRenderer.invoke("pdf:analyze-watermark-colors", {
+    file,
+    sourcePassword,
+    page,
+    clip,
+    tolerance,
+  }),
   process: (payload) => ipcRenderer.invoke("pdf:process", payload),
   onProcessProgress: (callback) => {
     const listener = (_event, payload) => callback(payload);

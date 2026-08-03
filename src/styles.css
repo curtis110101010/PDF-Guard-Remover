@@ -168,6 +168,22 @@ body {
   user-select: none;
 }
 
+.watermark-color-selection-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  cursor: crosshair;
+  touch-action: none;
+}
+
+.watermark-color-selection-box {
+  position: absolute;
+  border: 2px solid #22d3ee;
+  background: rgba(34, 211, 238, 0.18);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
 .preview-zoom-toolbar {
   min-height: 28px;
 }

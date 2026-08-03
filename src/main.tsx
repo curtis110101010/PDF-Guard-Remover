@@ -108,6 +108,7 @@ const pdfTool =
     getUpdateMetadata: async () => ({ ok: false }),
     previewPdf: async () => ({ ok: false, error: "请在 Electron 应用中使用取色功能" }),
     previewPdfRegion: async () => ({ ok: false, error: "请在 Electron 应用中使用高清预览功能" }),
+    analyzeWatermarkColors: async () => ({ ok: false, error: "请在 Electron 应用中使用色阶分析功能" }),
     process: async () => ({ ok: true, items: [] }),
     onProcessProgress: () => () => undefined,
     checkForUpdates: async () => ({ ok: false }),
@@ -139,6 +140,11 @@ function App() {
   const [previewZoom, setPreviewZoom] = useState(100);
   const [previewFitZoom, setPreviewFitZoom] = useState(100);
   const [previewHdTile, setPreviewHdTile] = useState<PdfPreviewRegionResponse | null>(null);
+  const [colorAnalysisRect, setColorAnalysisRect] = useState<NormalizedPageRect | null>(null);
+  const [colorAnalysisDraft, setColorAnalysisDraft] = useState<NormalizedPageRect | null>(null);
+  const [colorAnalysisLoading, setColorAnalysisLoading] = useState(false);
+  const [colorAnalysisError, setColorAnalysisError] = useState("");
+  const [colorAnalysisStats, setColorAnalysisStats] = useState<{ pixels: number; coverage: number; truncated: boolean } | null>(null);
   const [clearHeaderText, setClearHeaderText] = useState(false);
   const [clearFooterText, setClearFooterText] = useState(false);
   const [rangePickerOpened, setRangePickerOpened] = useState(false);
@@ -161,6 +167,7 @@ function App() {
   const previewHdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previewHdRequestRef = useRef(0);
   const previewWheelCleanupRef = useRef<() => void>(() => undefined);
+  const colorAnalysisStartRef = useRef<{ x: number; y: number } | null>(null);
   const rangeCanvasRef = useRef<HTMLCanvasElement>(null);
   const rangeStartRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -269,6 +276,8 @@ function App() {
     const file = previewFile && files.includes(previewFile) ? previewFile : files[0];
     if (!file) return;
     setPreviewFile(file);
+    setColorAnalysisDraft(null);
+    setColorAnalysisError("");
     setColorPickerOpened(true);
     void loadPreview(file, 0);
   };
@@ -287,11 +296,17 @@ function App() {
     if (!file) return;
     setPreviewFile(file);
     setPreviewPage(0);
+    setColorAnalysisRect(null);
+    setColorAnalysisDraft(null);
+    setColorAnalysisError("");
     void loadPreview(file, 0);
   };
 
   const changePreviewPage = (page: number) => {
     if (!previewFile || previewLoading) return;
+    setColorAnalysisRect(null);
+    setColorAnalysisDraft(null);
+    setColorAnalysisError("");
     void loadPreview(previewFile, page);
   };
 
@@ -482,22 +497,86 @@ function App() {
     height: `${(rect.y1 - rect.y0) * 100}%`,
   });
 
-  const pickCanvasColor = (event: React.MouseEvent<HTMLDivElement>) => {
-    const canvas = previewCanvasRef.current;
+  const colorAnalysisPoint = (event: React.PointerEvent<HTMLDivElement>) => {
     const pageSurface = previewPageRef.current;
-    const context = canvas?.getContext("2d", { willReadFrequently: true });
-    if (!canvas || !context || !pageSurface) return;
+    if (!pageSurface) return null;
     const bounds = pageSurface.getBoundingClientRect();
-    const normalizedX = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
-    const normalizedY = Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height));
-    const x = Math.max(0, Math.min(canvas.width - 1, Math.floor(normalizedX * canvas.width)));
-    const y = Math.max(0, Math.min(canvas.height - 1, Math.floor(normalizedY * canvas.height)));
-    const [r, g, b] = context.getImageData(x, y, 1, 1).data;
-    const hex = `#${[r, g, b].map((channel) => channel.toString(16).padStart(2, "0")).join("")}`;
-    setPickedWatermarkColors((current) => {
-      if (current.some((color) => color.r === r && color.g === g && color.b === b) || current.length >= 24) return current;
-      return [...current, { r, g, b, hex }];
+    return {
+      x: Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)),
+      y: Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height)),
+    };
+  };
+
+  const analyzeSelectedWatermarkRegion = async (rect: NormalizedPageRect, tolerance = pickedColorTolerance) => {
+    if (!previewFile) return;
+    setColorAnalysisLoading(true);
+    setColorAnalysisError("");
+    const response = await pdfTool.analyzeWatermarkColors(
+      previewFile,
+      sourcePassword,
+      previewPage,
+      rect,
+      tolerance,
+    ).catch((): WatermarkColorAnalysisResponse => ({ ok: false, error: "水印色阶分析失败" }));
+    if (response.ok && response.colors?.length) {
+      setPickedWatermarkColors(response.colors);
+      setColorAnalysisRect(response.clip || rect);
+      setColorAnalysisStats({
+        pixels: response.analyzedPixels || 0,
+        coverage: response.coverage || 0,
+        truncated: Boolean(response.truncated),
+      });
+    } else {
+      setColorAnalysisError(response.error || "框选区域内未发现可分析的水印色阶");
+      setColorAnalysisStats(null);
+    }
+    setColorAnalysisLoading(false);
+  };
+
+  const startColorAnalysisSelection = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || colorAnalysisLoading) return;
+    const point = colorAnalysisPoint(event);
+    if (!point) return;
+    colorAnalysisStartRef.current = point;
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setColorAnalysisDraft({ x0: point.x, y0: point.y, x1: point.x, y1: point.y });
+  };
+
+  const moveColorAnalysisSelection = (event: React.PointerEvent<HTMLDivElement>) => {
+    const start = colorAnalysisStartRef.current;
+    const point = colorAnalysisPoint(event);
+    if (!start || !point) return;
+    setColorAnalysisDraft({
+      x0: Math.min(start.x, point.x),
+      y0: Math.min(start.y, point.y),
+      x1: Math.max(start.x, point.x),
+      y1: Math.max(start.y, point.y),
     });
+  };
+
+  const finishColorAnalysisSelection = (event: React.PointerEvent<HTMLDivElement>) => {
+    const start = colorAnalysisStartRef.current;
+    const point = colorAnalysisPoint(event);
+    if (!start || !point) return;
+    const rect = {
+      x0: Math.min(start.x, point.x),
+      y0: Math.min(start.y, point.y),
+      x1: Math.max(start.x, point.x),
+      y1: Math.max(start.y, point.y),
+    };
+    colorAnalysisStartRef.current = null;
+    setColorAnalysisDraft(null);
+    if (rect.x1 - rect.x0 < 0.003 || rect.y1 - rect.y0 < 0.003) return;
+    setColorAnalysisRect(rect);
+    void analyzeSelectedWatermarkRegion(rect);
+  };
+
+  const clearAnalyzedColors = () => {
+    setPickedWatermarkColors([]);
+    setColorAnalysisRect(null);
+    setColorAnalysisDraft(null);
+    setColorAnalysisError("");
+    setColorAnalysisStats(null);
   };
 
   const run = async () => {
@@ -630,7 +709,7 @@ function App() {
       <Modal
         opened={colorPickerOpened}
         onClose={() => setColorPickerOpened(false)}
-        title="拾取硬水印色阶"
+        title="框选硬水印区域分析色阶"
         size="min(1200px, calc(100vw - 32px))"
         centered
       >
@@ -687,6 +766,7 @@ function App() {
           </Group>
 
           {previewError && <Alert color="red">{previewError}</Alert>}
+          {colorAnalysisError && <Alert color="red">{colorAnalysisError}</Alert>}
           <div ref={bindPreviewContainer} className="watermark-preview" onScroll={() => scheduleHdPreview()}>
             {previewLoading && <Text c="dimmed">正在渲染预览...</Text>}
             {preview?.dataUrl && <img src={preview.dataUrl} alt="" hidden aria-hidden="true" onLoad={drawPreviewImage} />}
@@ -698,8 +778,7 @@ function App() {
                 width: `${(preview?.width || 0) * previewZoom / 100}px`,
                 height: `${(preview?.height || 0) * previewZoom / 100}px`,
               }}
-              onClick={pickCanvasColor}
-              title="点击水印像素拾取色阶"
+              title="拖动框选纯白背景上的完整水印区域"
             >
               <canvas ref={previewCanvasRef} className="watermark-preview-canvas" />
               {previewHdTile?.dataUrl && previewHdTile.clip && (
@@ -717,12 +796,36 @@ function App() {
                   />
                 </>
               )}
+              <div
+                className="watermark-color-selection-layer"
+                onPointerDown={startColorAnalysisSelection}
+                onPointerMove={moveColorAnalysisSelection}
+                onPointerUp={finishColorAnalysisSelection}
+                onPointerCancel={() => {
+                  colorAnalysisStartRef.current = null;
+                  setColorAnalysisDraft(null);
+                }}
+              >
+                {colorAnalysisRect && <div className="watermark-color-selection-box" style={rangeBoxStyle(colorAnalysisRect)} />}
+                {colorAnalysisDraft && <div className="watermark-color-selection-box" style={rangeBoxStyle(colorAnalysisDraft)} />}
+              </div>
             </div>
           </div>
 
+          <Text size="xs" c="dimmed">
+            拖动框选完整水印，框内应只有水印和纯白背景。软件会从原 PDF 的 144 DPI 处理图像中排除白色背景，自动分析水印主体、渐变和抗锯齿边缘的全部色阶。
+          </Text>
+          {colorAnalysisLoading && <Text size="sm" c="cyan">正在分析原 PDF 框选区域...</Text>}
+          {colorAnalysisStats && (
+            <Text size="xs" c={colorAnalysisStats.truncated ? "yellow" : "dimmed"}>
+              已分析 {colorAnalysisStats.pixels.toLocaleString()} 个非白像素，色阶覆盖率 {(colorAnalysisStats.coverage * 100).toFixed(1)}%
+              {colorAnalysisStats.truncated ? "；颜色种类较多，已保留覆盖率最高的 64 个代表色阶" : ""}
+            </Text>
+          )}
+
           <Group justify="space-between" align="center">
             <Group gap="xs">
-              <Text size="sm" fw={600}>已拾取 {pickedWatermarkColors.length}/24</Text>
+              <Text size="sm" fw={600}>已分析 {pickedWatermarkColors.length}/64 个代表色阶</Text>
               {pickedWatermarkColors.map((color, index) => (
                 <Tooltip key={`${color.hex}-${index}`} label={`${color.hex} · RGB(${color.r}, ${color.g}, ${color.b})`}>
                   <button
@@ -737,14 +840,24 @@ function App() {
                 </Tooltip>
               ))}
             </Group>
-            <Button size="xs" variant="subtle" color="gray" onClick={() => setPickedWatermarkColors([])} disabled={!pickedWatermarkColors.length}>
+            <Button size="xs" variant="subtle" color="gray" onClick={clearAnalyzedColors} disabled={!pickedWatermarkColors.length && !colorAnalysisRect}>
               清空色阶
             </Button>
           </Group>
 
           <div>
             <Group justify="space-between"><Text size="sm" fw={600}>颜色容差</Text><Text size="sm">{pickedColorTolerance}</Text></Group>
-            <Slider min={2} max={60} step={1} value={pickedColorTolerance} onChange={setPickedColorTolerance} />
+            <Slider
+              min={2}
+              max={60}
+              step={1}
+              value={pickedColorTolerance}
+              onChange={setPickedColorTolerance}
+              onChangeEnd={(value) => {
+                setPickedColorTolerance(value);
+                if (colorAnalysisRect) void analyzeSelectedWatermarkRegion(colorAnalysisRect, value);
+              }}
+            />
             <Text size="xs" c="dimmed" mt={4}>容差越高，抗锯齿边缘清理越完整，但更容易影响相近颜色内容。</Text>
           </div>
         </Stack>
@@ -934,14 +1047,14 @@ function App() {
                           onClick={openColorPicker}
                           disabled={!files.length}
                         >
-                          {pickedWatermarkColors.length ? `已拾取 ${pickedWatermarkColors.length} 个色阶` : "预览 PDF 并点击拾取色阶"}
+                          {pickedWatermarkColors.length ? `已分析 ${pickedWatermarkColors.length} 个色阶` : "预览 PDF 并框选水印区域"}
                         </Button>
                         <Text size="xs" c="dimmed">
-                          仅当自动模式仍有水印残留，或提高强度会误伤正文时使用；请点击水印主体及深浅边缘拾取代表性色阶。
+                          适用于纯白背景水印；框选完整水印后自动分析主体、渐变及抗锯齿边缘色阶。
                         </Text>
                         {pickedWatermarkColors.length > 0 && (
                           <Text size="xs" c="dimmed">
-                            已启用定向清理，只擦除与拾取色阶相近的像素；自动强度和彩色识别暂不参与。
+                            已启用定向清理，只擦除与分析色阶相近的像素；自动强度和彩色识别暂不参与。
                           </Text>
                         )}
                       </Stack>
