@@ -30,6 +30,13 @@ contextBridge.exposeInMainWorld("pdfTool", {
   getAppInfo: () => ipcRenderer.invoke("app:get-info"),
   getUpdateMetadata: (force = false) => ipcRenderer.invoke("update:metadata", force),
   previewPdf: (file, sourcePassword, page = 0) => ipcRenderer.invoke("pdf:preview", { file, sourcePassword, page }),
+  previewPdfRegion: (file, sourcePassword, page, scale, clip) => ipcRenderer.invoke("pdf:preview-region", {
+    file,
+    sourcePassword,
+    page,
+    scale,
+    clip,
+  }),
   process: (payload) => ipcRenderer.invoke("pdf:process", payload),
   onProcessProgress: (callback) => {
     const listener = (_event, payload) => callback(payload);

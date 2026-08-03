@@ -63,6 +63,18 @@ interface PdfPreviewResponse {
   pageCount?: number;
   width?: number;
   height?: number;
+  renderScale?: number;
+  dataUrl?: string;
+}
+
+interface PdfPreviewRegionResponse {
+  ok: boolean;
+  error?: string;
+  page?: number;
+  width?: number;
+  height?: number;
+  renderScale?: number;
+  clip?: NormalizedPageRect;
   dataUrl?: string;
 }
 
@@ -100,6 +112,13 @@ interface Window {
     getAppInfo: () => Promise<{ name: string; version: string }>;
     getUpdateMetadata: (force?: boolean) => Promise<UpdateMetadataResponse>;
     previewPdf: (file: string, sourcePassword: string, page?: number) => Promise<PdfPreviewResponse>;
+    previewPdfRegion: (
+      file: string,
+      sourcePassword: string,
+      page: number,
+      scale: number,
+      clip: NormalizedPageRect,
+    ) => Promise<PdfPreviewRegionResponse>;
     process: (payload: PdfProcessPayload) => Promise<PdfProcessResponse>;
     onProcessProgress: (callback: (payload: PdfProcessProgress) => void) => () => void;
     checkForUpdates: () => Promise<{ ok: boolean; message?: string }>;

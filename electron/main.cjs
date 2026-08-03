@@ -316,7 +316,14 @@ async function runPdfWorker(payload, scope = "pdf", onProgress) {
 
       try {
         const parsed = parseWorkerResponse(stdout);
-        appendLog(`${scope}:result`, scope === "pdf-preview" ? { ok: parsed.ok, page: parsed.page, pageCount: parsed.pageCount } : parsed);
+        appendLog(`${scope}:result`, scope.startsWith("pdf-preview") ? {
+          ok: parsed.ok,
+          page: parsed.page,
+          pageCount: parsed.pageCount,
+          width: parsed.width,
+          height: parsed.height,
+          renderScale: parsed.renderScale,
+        } : parsed);
         resolve(parsed);
       } catch (error) {
         appendLog(`${scope}:parse-error`, { message: error.message, stdout: stdout.trim(), stderr: stderr.trim() });
@@ -336,6 +343,17 @@ ipcMain.handle("pdf:preview", async (_event, payload) => runPdfWorker({
   page: payload?.page,
   options: { sourcePassword: payload?.sourcePassword || "" },
 }, "pdf-preview"));
+
+ipcMain.handle("pdf:preview-region", async (_event, payload) => runPdfWorker({
+  mode: "preview-region",
+  file: payload?.file,
+  page: payload?.page,
+  options: {
+    sourcePassword: payload?.sourcePassword || "",
+    scale: payload?.scale,
+    clip: payload?.clip,
+  },
+}, "pdf-preview-region"));
 
 ipcMain.handle("pdf:process", async (_event, payload) => {
   return runPdfWorker({ ...payload, streamProgress: true }, "pdf", (progress) => {

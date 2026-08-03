@@ -107,6 +107,7 @@ const pdfTool =
     getAppInfo: async () => ({ name: "PDF Guard Remover", version: "" }),
     getUpdateMetadata: async () => ({ ok: false }),
     previewPdf: async () => ({ ok: false, error: "请在 Electron 应用中使用取色功能" }),
+    previewPdfRegion: async () => ({ ok: false, error: "请在 Electron 应用中使用高清预览功能" }),
     process: async () => ({ ok: true, items: [] }),
     onProcessProgress: () => () => undefined,
     checkForUpdates: async () => ({ ok: false }),
@@ -137,6 +138,7 @@ function App() {
   const [previewError, setPreviewError] = useState("");
   const [previewZoom, setPreviewZoom] = useState(100);
   const [previewFitZoom, setPreviewFitZoom] = useState(100);
+  const [previewHdTile, setPreviewHdTile] = useState<PdfPreviewRegionResponse | null>(null);
   const [clearHeaderText, setClearHeaderText] = useState(false);
   const [clearFooterText, setClearFooterText] = useState(false);
   const [rangePickerOpened, setRangePickerOpened] = useState(false);
@@ -155,6 +157,9 @@ function App() {
   const [updateCheckResult, setUpdateCheckResult] = useState<{ message: string; color: "teal" | "red" } | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
+  const previewPageRef = useRef<HTMLDivElement>(null);
+  const previewHdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const previewHdRequestRef = useRef(0);
   const previewWheelCleanupRef = useRef<() => void>(() => undefined);
   const rangeCanvasRef = useRef<HTMLCanvasElement>(null);
   const rangeStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -243,6 +248,8 @@ function App() {
 
   const loadPreview = async (file: string, page: number) => {
     if (!file || previewLoading) return;
+    previewHdRequestRef.current += 1;
+    setPreviewHdTile(null);
     setPreviewLoading(true);
     setPreviewError("");
     const response = await pdfTool.previewPdf(file, sourcePassword, page).catch(
@@ -344,6 +351,73 @@ function App() {
     });
   };
 
+  const renderHdPreviewViewport = async () => {
+    const container = previewContainerRef.current;
+    const pageSurface = previewPageRef.current;
+    if (
+      !colorPickerOpened
+      || previewZoom < 150
+      || !preview?.dataUrl
+      || !preview.width
+      || !preview.height
+      || !previewFile
+      || !container
+      || !pageSurface
+    ) {
+      previewHdRequestRef.current += 1;
+      setPreviewHdTile(null);
+      return;
+    }
+
+    const containerBounds = container.getBoundingClientRect();
+    const pageBounds = pageSurface.getBoundingClientRect();
+    const margin = 160;
+    const left = Math.max(0, containerBounds.left - pageBounds.left - margin);
+    const top = Math.max(0, containerBounds.top - pageBounds.top - margin);
+    const right = Math.min(pageBounds.width, containerBounds.right - pageBounds.left + margin);
+    const bottom = Math.min(pageBounds.height, containerBounds.bottom - pageBounds.top + margin);
+    if (right <= left || bottom <= top) return;
+
+    const clip: NormalizedPageRect = {
+      x0: left / pageBounds.width,
+      y0: top / pageBounds.height,
+      x1: right / pageBounds.width,
+      y1: bottom / pageBounds.height,
+    };
+    const renderScale = (preview.renderScale || 2) * previewZoom / 100 * Math.max(1, window.devicePixelRatio || 1);
+    const requestId = previewHdRequestRef.current + 1;
+    previewHdRequestRef.current = requestId;
+    const response = await pdfTool.previewPdfRegion(
+      previewFile,
+      sourcePassword,
+      previewPage,
+      renderScale,
+      clip,
+    ).catch((): PdfPreviewRegionResponse => ({ ok: false, error: "高清预览渲染失败" }));
+    if (requestId !== previewHdRequestRef.current) return;
+    setPreviewHdTile(response.ok ? response : null);
+  };
+
+  const scheduleHdPreview = (delay = 180) => {
+    previewHdRequestRef.current += 1;
+    if (previewHdTimerRef.current) clearTimeout(previewHdTimerRef.current);
+    previewHdTimerRef.current = setTimeout(() => void renderHdPreviewViewport(), delay);
+  };
+
+  useEffect(() => {
+    if (!colorPickerOpened) return;
+    scheduleHdPreview();
+    return () => {
+      previewHdRequestRef.current += 1;
+      if (previewHdTimerRef.current) clearTimeout(previewHdTimerRef.current);
+    };
+  }, [colorPickerOpened, previewZoom, previewFile, previewPage, preview?.dataUrl]);
+
+  useEffect(() => () => {
+    previewHdRequestRef.current += 1;
+    if (previewHdTimerRef.current) clearTimeout(previewHdTimerRef.current);
+  }, []);
+
   const drawRangePreviewImage = (event: React.SyntheticEvent<HTMLImageElement>) => {
     const canvas = rangeCanvasRef.current;
     if (!canvas || !preview?.width || !preview.height) return;
@@ -408,13 +482,16 @@ function App() {
     height: `${(rect.y1 - rect.y0) * 100}%`,
   });
 
-  const pickCanvasColor = (event: React.MouseEvent<HTMLCanvasElement>) => {
+  const pickCanvasColor = (event: React.MouseEvent<HTMLDivElement>) => {
     const canvas = previewCanvasRef.current;
+    const pageSurface = previewPageRef.current;
     const context = canvas?.getContext("2d", { willReadFrequently: true });
-    if (!canvas || !context) return;
-    const bounds = canvas.getBoundingClientRect();
-    const x = Math.max(0, Math.min(canvas.width - 1, Math.floor((event.clientX - bounds.left) * canvas.width / bounds.width)));
-    const y = Math.max(0, Math.min(canvas.height - 1, Math.floor((event.clientY - bounds.top) * canvas.height / bounds.height)));
+    if (!canvas || !context || !pageSurface) return;
+    const bounds = pageSurface.getBoundingClientRect();
+    const normalizedX = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
+    const normalizedY = Math.max(0, Math.min(1, (event.clientY - bounds.top) / bounds.height));
+    const x = Math.max(0, Math.min(canvas.width - 1, Math.floor(normalizedX * canvas.width)));
+    const y = Math.max(0, Math.min(canvas.height - 1, Math.floor(normalizedY * canvas.height)));
     const [r, g, b] = context.getImageData(x, y, 1, 1).data;
     const hex = `#${[r, g, b].map((channel) => channel.toString(16).padStart(2, "0")).join("")}`;
     setPickedWatermarkColors((current) => {
@@ -610,21 +687,37 @@ function App() {
           </Group>
 
           {previewError && <Alert color="red">{previewError}</Alert>}
-          <div ref={bindPreviewContainer} className="watermark-preview">
+          <div ref={bindPreviewContainer} className="watermark-preview" onScroll={() => scheduleHdPreview()}>
             {previewLoading && <Text c="dimmed">正在渲染预览...</Text>}
             {preview?.dataUrl && <img src={preview.dataUrl} alt="" hidden aria-hidden="true" onLoad={drawPreviewImage} />}
-            <canvas
-              ref={previewCanvasRef}
-              className="watermark-preview-canvas"
+            <div
+              ref={previewPageRef}
+              className="watermark-preview-page"
               hidden={previewLoading || !preview?.dataUrl}
               style={{
                 width: `${(preview?.width || 0) * previewZoom / 100}px`,
-                maxWidth: "none",
-                maxHeight: "none",
+                height: `${(preview?.height || 0) * previewZoom / 100}px`,
               }}
               onClick={pickCanvasColor}
               title="点击水印像素拾取色阶"
-            />
+            >
+              <canvas ref={previewCanvasRef} className="watermark-preview-canvas" />
+              {previewHdTile?.dataUrl && previewHdTile.clip && (
+                <>
+                  <img
+                    src={previewHdTile.dataUrl}
+                    alt=""
+                    className="watermark-preview-hd-tile"
+                    style={{
+                      left: `${previewHdTile.clip.x0 * 100}%`,
+                      top: `${previewHdTile.clip.y0 * 100}%`,
+                      width: `${(previewHdTile.clip.x1 - previewHdTile.clip.x0) * 100}%`,
+                      height: `${(previewHdTile.clip.y1 - previewHdTile.clip.y0) * 100}%`,
+                    }}
+                  />
+                </>
+              )}
+            </div>
           </div>
 
           <Group justify="space-between" align="center">

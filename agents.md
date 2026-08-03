@@ -253,3 +253,11 @@
 - 解决方案：启动脚本将 `%ProgramFiles%\nodejs` 前置到 PATH 并优先使用其中的 `npm.cmd`，再逐项检查开发命令入口；缺少任意入口时自动执行 `npm install`，安装失败则显示明确错误并停止。
 - 关键代码：`启动软件.bat` 的 `NPM_CMD`、`dependencies_ready` 和自动依赖安装流程。
 - 标签：Node.js、npm、concurrently、node_modules、Windows、启动脚本、依赖修复
+
+### PDF 高倍取色预览按视口高清重绘
+
+- 问题：拾取硬水印色阶窗口放大到 1300%–3000% 后明显模糊，而 PDF 阅读器在相同倍率下仍较清晰。
+- 原因：旧预览只按固定倍率将整页 PDF 光栅化一次，前端高倍缩放只是放大同一张低分辨率位图；PDF 阅读器会随缩放重新渲染矢量内容或高分辨率扫描图。直接按 2400% 渲染整页会产生数亿像素并占用大量内存。
+- 解决方案：基础整页预览按硬水印处理一致的 144 DPI 渲染并用于取色；达到 150% 后，前端根据滚动容器计算当前可见区域的归一化矩形，停止滚动后请求 worker 仅按实际缩放倍率重绘该区域，并将高清图块覆盖到整页预览对应位置。局部渲染最高 60 倍并限制为 1200 万像素，兼顾 3000% 清晰度和内存安全。
+- 关键代码：`scripts/pdf_worker.py` 的 `render_pdf_preview_region`；`electron/main.cjs` 的 `pdf:preview-region`；`src/main.tsx` 的 `renderHdPreviewViewport`、`scheduleHdPreview`、`previewHdTile`。
+- 标签：PDF、高清预览、视口渲染、局部图块、PyMuPDF、缩放、硬水印、内存控制

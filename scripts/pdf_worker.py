@@ -839,17 +839,33 @@ def clean_hard_watermark_pixels(pixmap, cleanup_options: dict) -> tuple[object, 
     return cleaned, removed
 
 
-def render_pdf_preview(input_path: str, password: str, page_number: int):
+PDF_PREVIEW_BASE_SCALE = 2.0
+PDF_PREVIEW_MAX_REGION_SCALE = 60.0
+PDF_PREVIEW_MAX_REGION_PIXELS = 12_000_000
+
+
+def open_pdf_preview_page(input_path: str, password: str, page_number: int):
     if not os.path.isfile(input_path):
         raise RuntimeError("文件不存在")
     document = fitz.open(input_path)
+    if document.needs_pass and not document.authenticate(password or ""):
+        document.close()
+        raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+    if document.page_count == 0:
+        document.close()
+        raise RuntimeError("PDF 没有可预览页面")
+    selected_page = max(0, min(int(page_number or 0), document.page_count - 1))
+    return document, document[selected_page], selected_page
+
+
+def render_pdf_preview(input_path: str, password: str, page_number: int):
+    document, page, selected_page = open_pdf_preview_page(input_path, password, page_number)
     try:
-        if document.needs_pass and not document.authenticate(password or ""):
-            raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
-        if document.page_count == 0:
-            raise RuntimeError("PDF 没有可预览页面")
-        selected_page = max(0, min(int(page_number or 0), document.page_count - 1))
-        pixmap = document[selected_page].get_pixmap(matrix=fitz.Matrix(1.5, 1.5), alpha=False, colorspace=fitz.csRGB)
+        pixmap = page.get_pixmap(
+            matrix=fitz.Matrix(PDF_PREVIEW_BASE_SCALE, PDF_PREVIEW_BASE_SCALE),
+            alpha=False,
+            colorspace=fitz.csRGB,
+        )
         png = pixmap.tobytes("png")
         return {
             "ok": True,
@@ -857,6 +873,57 @@ def render_pdf_preview(input_path: str, password: str, page_number: int):
             "pageCount": document.page_count,
             "width": pixmap.width,
             "height": pixmap.height,
+            "renderScale": PDF_PREVIEW_BASE_SCALE,
+            "dataUrl": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
+        }
+    finally:
+        document.close()
+
+
+def render_pdf_preview_region(input_path: str, password: str, page_number: int, options: dict):
+    document, page, selected_page = open_pdf_preview_page(input_path, password, page_number)
+    try:
+        clip_value = options.get("clip") or {}
+        try:
+            x0 = max(0.0, min(1.0, float(clip_value.get("x0", 0))))
+            y0 = max(0.0, min(1.0, float(clip_value.get("y0", 0))))
+            x1 = max(0.0, min(1.0, float(clip_value.get("x1", 1))))
+            y1 = max(0.0, min(1.0, float(clip_value.get("y1", 1))))
+            requested_scale = max(
+                PDF_PREVIEW_BASE_SCALE,
+                min(PDF_PREVIEW_MAX_REGION_SCALE, float(options.get("scale") or PDF_PREVIEW_BASE_SCALE)),
+            )
+        except (TypeError, ValueError):
+            raise RuntimeError("高清预览区域参数无效") from None
+        if x1 - x0 < 0.0001 or y1 - y0 < 0.0001:
+            raise RuntimeError("高清预览区域过小")
+
+        page_rect = page.rect
+        clip_rect = fitz.Rect(
+            page_rect.x0 + x0 * page_rect.width,
+            page_rect.y0 + y0 * page_rect.height,
+            page_rect.x0 + x1 * page_rect.width,
+            page_rect.y0 + y1 * page_rect.height,
+        )
+        estimated_pixels = clip_rect.width * clip_rect.height * requested_scale * requested_scale
+        render_scale = requested_scale
+        if estimated_pixels > PDF_PREVIEW_MAX_REGION_PIXELS:
+            render_scale *= (PDF_PREVIEW_MAX_REGION_PIXELS / estimated_pixels) ** 0.5
+
+        pixmap = page.get_pixmap(
+            matrix=fitz.Matrix(render_scale, render_scale),
+            clip=clip_rect,
+            alpha=False,
+            colorspace=fitz.csRGB,
+        )
+        png = pixmap.tobytes("png")
+        return {
+            "ok": True,
+            "page": selected_page,
+            "width": pixmap.width,
+            "height": pixmap.height,
+            "renderScale": render_scale,
+            "clip": {"x0": x0, "y0": y0, "x1": x1, "y1": y1},
             "dataUrl": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
         }
     finally:
@@ -902,6 +969,14 @@ def run(payload, progress_callback=None):
             payload.get("file") or "",
             (payload.get("options") or {}).get("sourcePassword", ""),
             payload.get("page", 0),
+        )
+    if mode == "preview-region":
+        options = payload.get("options") or {}
+        return render_pdf_preview_region(
+            payload.get("file") or "",
+            options.get("sourcePassword", ""),
+            payload.get("page", 0),
+            options,
         )
     files = payload.get("files") or []
     output_dir = payload.get("outputDir") or ""
