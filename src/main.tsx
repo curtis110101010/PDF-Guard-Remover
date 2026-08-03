@@ -106,6 +106,7 @@ const pdfTool =
     getLogPath: async () => "",
     getAppInfo: async () => ({ name: "PDF Guard Remover", version: "" }),
     getUpdateMetadata: async () => ({ ok: false }),
+    checkPdfPassword: async () => ({ ok: false, error: "请在 Electron 应用中检测 PDF 密码" }),
     previewPdf: async () => ({ ok: false, error: "请在 Electron 应用中使用取色功能" }),
     previewPdfRegion: async () => ({ ok: false, error: "请在 Electron 应用中使用高清预览功能" }),
     analyzeWatermarkColors: async () => ({ ok: false, error: "请在 Electron 应用中使用色阶分析功能" }),
@@ -126,7 +127,12 @@ function App() {
   const [mode, setMode] = useState<ProcessMode>("unlock");
   const [files, setFiles] = useState<string[]>([]);
   const [outputDir, setOutputDir] = useState("");
-  const [sourcePassword, setSourcePassword] = useState("");
+  const [sourcePasswords, setSourcePasswords] = useState<Record<string, string>>({});
+  const [pendingPasswordFiles, setPendingPasswordFiles] = useState<string[]>([]);
+  const [passwordPromptOpened, setPasswordPromptOpened] = useState(false);
+  const [passwordInput, setPasswordInput] = useState("");
+  const [passwordError, setPasswordError] = useState("");
+  const [passwordChecking, setPasswordChecking] = useState(false);
   const [hardWatermarkPreset, setHardWatermarkPreset] = useState<HardWatermarkPreset>("standard");
   const [removeColoredWatermark, setRemoveColoredWatermark] = useState(false);
   const [pickedWatermarkColors, setPickedWatermarkColors] = useState<PickedWatermarkColor[]>([]);
@@ -170,12 +176,14 @@ function App() {
   const colorAnalysisStartRef = useRef<{ x: number; y: number } | null>(null);
   const rangeCanvasRef = useRef<HTMLCanvasElement>(null);
   const rangeStartRef = useRef<{ x: number; y: number } | null>(null);
+  const sourcePasswordsRef = useRef<Record<string, string>>({});
 
   const activeMode = useMemo(() => modes.find((item) => item.value === mode)!, [mode]);
   const successCount = results.filter((item) => item.ok).length;
   const failedCount = results.filter((item) => !item.ok).length;
   const processedCount = Object.values(taskProgress).filter((item) => item.status === "completed" || item.status === "failed").length;
   const progressPercent = files.length ? processedCount / files.length * 100 : 0;
+  const pendingPasswordFile = pendingPasswordFiles[0] || "";
   const canRun = files.length > 0 && outputDir.length > 0;
   const runBlockedMessage = !files.length
     ? "请先选择至少一个 PDF 文件"
@@ -183,7 +191,7 @@ function App() {
       ? "还差一步：请选择输出目录"
       : "";
 
-  useEffect(() => pdfTool.onFilesDropped(addFiles), []);
+  useEffect(() => pdfTool.onFilesDropped((paths) => { void addFiles(paths); }), []);
   useEffect(() => pdfTool.onProcessProgress((progress) => {
     setTaskProgress((current) => ({ ...current, [progress.file]: progress }));
     if (progress.item) {
@@ -232,13 +240,84 @@ function App() {
     await pdfTool.openExternal(url);
   };
 
-  const addFiles = (paths: string[]) => {
-    setFiles((current) => Array.from(new Set([...current, ...paths.filter((item) => item.toLowerCase().endsWith(".pdf"))])));
+  const appendFiles = (paths: string[]) => {
+    setFiles((current) => Array.from(new Set([...current, ...paths])));
+  };
+
+  const addFiles = async (paths: string[]) => {
+    const candidates = Array.from(new Set(paths.filter((item) => item.toLowerCase().endsWith(".pdf"))));
+    if (!candidates.length) return;
+    const ready: string[] = [];
+    const protectedFiles: string[] = [];
+    const unreadable: string[] = [];
+    await Promise.all(candidates.map(async (file) => {
+      const knownPassword = sourcePasswordsRef.current[file] || "";
+      const response = await pdfTool.checkPdfPassword(file, knownPassword).catch(
+        (): PdfPasswordCheckResponse => ({ ok: false, error: "无法检测 PDF 密码" }),
+      );
+      if (!response.ok) {
+        unreadable.push(file);
+      } else if (response.requiresPassword && !response.authenticated) {
+        protectedFiles.push(file);
+      } else {
+        ready.push(file);
+      }
+    }));
+    appendFiles(ready);
+    if (unreadable.length) {
+      setError(`无法读取 ${unreadable.length} 个 PDF 文件，请确认文件完整且可访问。`);
+    }
+    if (protectedFiles.length) {
+      setPendingPasswordFiles((current) => Array.from(new Set([...current, ...protectedFiles])));
+      setPasswordInput("");
+      setPasswordError("");
+      setPasswordPromptOpened(true);
+    }
   };
 
   const selectPdfs = async () => {
     const selected = await pdfTool.selectPdfs();
-    addFiles(selected);
+    await addFiles(selected);
+  };
+
+  const cancelPasswordPrompt = () => {
+    if (passwordChecking) return;
+    setPasswordPromptOpened(false);
+    setPendingPasswordFiles([]);
+    setPasswordInput("");
+    setPasswordError("");
+  };
+
+  const submitSourcePassword = async () => {
+    const file = pendingPasswordFiles[0];
+    if (!file || passwordChecking) return;
+    if (!passwordInput) {
+      setPasswordError("请输入 PDF 打开密码");
+      return;
+    }
+    setPasswordChecking(true);
+    setPasswordError("");
+    const response = await pdfTool.checkPdfPassword(file, passwordInput).catch(
+      (): PdfPasswordCheckResponse => ({ ok: false, error: "密码验证失败" }),
+    );
+    setPasswordChecking(false);
+    if (!response.ok) {
+      setPasswordError(response.error || "无法验证 PDF 打开密码");
+      return;
+    }
+    if (!response.authenticated) {
+      setPasswordError("打开密码不正确，请重新输入");
+      return;
+    }
+    const nextPasswords = { ...sourcePasswordsRef.current, [file]: passwordInput };
+    sourcePasswordsRef.current = nextPasswords;
+    setSourcePasswords(nextPasswords);
+    appendFiles([file]);
+    const remaining = pendingPasswordFiles.slice(1);
+    setPendingPasswordFiles(remaining);
+    setPasswordInput("");
+    setPasswordError("");
+    setPasswordPromptOpened(remaining.length > 0);
   };
 
   const selectOutput = async () => {
@@ -248,10 +327,16 @@ function App() {
 
   const clearTasks = () => {
     setFiles([]);
+    sourcePasswordsRef.current = {};
+    setSourcePasswords({});
+    setPendingPasswordFiles([]);
+    setPasswordPromptOpened(false);
     setResults([]);
     setTaskProgress({});
     setError("");
   };
+
+  const sourcePasswordForFile = (file: string) => sourcePasswordsRef.current[file] || "";
 
   const loadPreview = async (file: string, page: number) => {
     if (!file || previewLoading) return;
@@ -259,7 +344,7 @@ function App() {
     setPreviewHdTile(null);
     setPreviewLoading(true);
     setPreviewError("");
-    const response = await pdfTool.previewPdf(file, sourcePassword, page).catch(
+    const response = await pdfTool.previewPdf(file, sourcePasswordForFile(file), page).catch(
       (): PdfPreviewResponse => ({ ok: false, error: "无法加载 PDF 预览" }),
     );
     if (response.ok) {
@@ -404,7 +489,7 @@ function App() {
     previewHdRequestRef.current = requestId;
     const response = await pdfTool.previewPdfRegion(
       previewFile,
-      sourcePassword,
+      sourcePasswordForFile(previewFile),
       previewPage,
       renderScale,
       clip,
@@ -513,7 +598,7 @@ function App() {
     setColorAnalysisError("");
     const response = await pdfTool.analyzeWatermarkColors(
       previewFile,
-      sourcePassword,
+      sourcePasswordForFile(previewFile),
       previewPage,
       rect,
       tolerance,
@@ -596,7 +681,7 @@ function App() {
       files,
       outputDir,
       options: {
-        sourcePassword,
+        sourcePasswords,
         hardWatermarkPreset,
         removeColoredWatermark,
         hardWatermarkColors: pickedWatermarkColors,
@@ -636,6 +721,38 @@ function App() {
 
   return (
     <MantineProvider defaultColorScheme="dark" theme={{ primaryColor: "teal", radius: { md: "8px", lg: "8px" } }}>
+      <Modal
+        opened={passwordPromptOpened}
+        onClose={cancelPasswordPrompt}
+        title="PDF 需要打开密码"
+        centered
+        closeOnClickOutside={!passwordChecking}
+        closeOnEscape={!passwordChecking}
+      >
+        <form onSubmit={(event) => { event.preventDefault(); void submitSourcePassword(); }}>
+          <Stack gap="sm">
+            <Text size="sm">
+              文件“{fileName(pendingPasswordFile)}”已加密，请输入打开密码后继续加载。
+            </Text>
+            {pendingPasswordFiles.length > 1 && (
+              <Text size="xs" c="dimmed">还有 {pendingPasswordFiles.length - 1} 个加密 PDF 等待验证。</Text>
+            )}
+            <PasswordInput
+              label="PDF 打开密码"
+              value={passwordInput}
+              onChange={(event) => setPasswordInput(event.currentTarget.value)}
+              error={passwordError || undefined}
+              leftSection={<KeyRound size={16} />}
+              autoFocus
+              disabled={passwordChecking}
+            />
+            <Group justify="flex-end">
+              <Button variant="subtle" color="gray" onClick={cancelPasswordPrompt} disabled={passwordChecking}>取消加载</Button>
+              <Button type="submit" loading={passwordChecking}>验证并加载</Button>
+            </Group>
+          </Stack>
+        </form>
+      </Modal>
       <Modal
         opened={rangePickerOpened}
         onClose={() => setRangePickerOpened(false)}
@@ -1014,14 +1131,6 @@ function App() {
                   <Divider />
 
                   <Stack gap="sm">
-                    <PasswordInput
-                      label="源文件打开密码"
-                      description="仅当原 PDF 需要打开密码时填写"
-                      value={sourcePassword}
-                      onChange={(event) => setSourcePassword(event.currentTarget.value)}
-                      leftSection={<KeyRound size={16} />}
-                    />
-
                     {mode === "hardWatermark" && (
                       <Stack gap="sm">
                         <SegmentedControl

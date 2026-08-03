@@ -269,3 +269,11 @@
 - 解决方案：将取色交互改为框选纯白背景上的水印区域，由 worker 按硬水印处理一致的 144 DPI 从原 PDF 渲染该区域，排除近白背景后统计所有非白像素，并用实际清理容差聚合为最多 64 个代表色阶。
 - 关键代码：`scripts/pdf_worker.py` 的 `analyze_watermark_colors`；`electron/main.cjs` 的 `pdf:analyze-watermark-colors`；`src/main.tsx` 的水印区域框选与色阶分析状态。
 - 标签：PDF、硬水印、框选取色、纯白背景、色阶聚合、PyMuPDF、Electron
+
+### 加密 PDF 按需弹出打开密码
+
+- 问题：所有处理模式始终显示源文件打开密码输入框，即使绝大多数 PDF 不需要密码。
+- 原因：原界面使用一个全局密码字段，文件导入时没有检测 PDF 是否需要打开密码，也无法为批量文件分别保存密码。
+- 解决方案：导入 PDF 时由 worker 检测 `needs_pass`；普通文件直接加入，只有需要打开密码的文件才弹窗验证。验证后的密码按文件路径保存在当前会话中，预览、色阶分析和批处理自动使用对应密码，并支持批量文件使用不同密码。
+- 关键代码：`scripts/pdf_worker.py` 的 `check_pdf_password`、`source_password_for_file`；`electron/main.cjs` 的 `pdf:check-password`；`src/main.tsx` 的加密文件队列和密码弹窗。
+- 标签：PDF、打开密码、按需弹窗、批处理、Electron、PyMuPDF

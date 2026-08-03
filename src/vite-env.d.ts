@@ -23,6 +23,7 @@ interface PdfProcessPayload {
   outputDir: string;
   options: {
     sourcePassword?: string;
+    sourcePasswords?: Record<string, string>;
     hardWatermarkPreset?: HardWatermarkPreset;
     removeColoredWatermark?: boolean;
     hardWatermarkColors?: PickedWatermarkColor[];
@@ -65,6 +66,13 @@ interface PdfPreviewResponse {
   height?: number;
   renderScale?: number;
   dataUrl?: string;
+}
+
+interface PdfPasswordCheckResponse {
+  ok: boolean;
+  error?: string;
+  requiresPassword?: boolean;
+  authenticated?: boolean;
 }
 
 interface PdfPreviewRegionResponse {
@@ -123,6 +131,7 @@ interface Window {
     getLogPath: () => Promise<string>;
     getAppInfo: () => Promise<{ name: string; version: string }>;
     getUpdateMetadata: (force?: boolean) => Promise<UpdateMetadataResponse>;
+    checkPdfPassword: (file: string, sourcePassword?: string) => Promise<PdfPasswordCheckResponse>;
     previewPdf: (file: string, sourcePassword: string, page?: number) => Promise<PdfPreviewResponse>;
     previewPdfRegion: (
       file: string,

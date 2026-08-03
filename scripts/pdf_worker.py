@@ -860,6 +860,29 @@ def open_pdf_preview_page(input_path: str, password: str, page_number: int):
     return document, document[selected_page], selected_page
 
 
+def check_pdf_password(input_path: str, password: str):
+    if not os.path.isfile(input_path):
+        raise RuntimeError("文件不存在")
+    document = fitz.open(input_path)
+    try:
+        requires_password = bool(document.needs_pass)
+        authenticated = not requires_password or bool(document.authenticate(password or ""))
+        return {
+            "ok": True,
+            "requiresPassword": requires_password,
+            "authenticated": authenticated,
+        }
+    finally:
+        document.close()
+
+
+def source_password_for_file(options: dict, file_path: str) -> str:
+    passwords = options.get("sourcePasswords") or {}
+    if isinstance(passwords, dict) and passwords.get(file_path):
+        return str(passwords[file_path])
+    return str(options.get("sourcePassword") or "")
+
+
 def render_pdf_preview(input_path: str, password: str, page_number: int):
     document, page, selected_page = open_pdf_preview_page(input_path, password, page_number)
     try:
@@ -1051,6 +1074,12 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
 
 def run(payload, progress_callback=None):
     mode = payload.get("mode")
+    if mode == "check-password":
+        options = payload.get("options") or {}
+        return check_pdf_password(
+            payload.get("file") or "",
+            options.get("sourcePassword", ""),
+        )
     if mode == "preview":
         return render_pdf_preview(
             payload.get("file") or "",
@@ -1094,16 +1123,17 @@ def run(payload, progress_callback=None):
         try:
             if not os.path.isfile(file_path):
                 raise RuntimeError("文件不存在")
+            source_password = source_password_for_file(options, file_path)
             if mode == "unlock":
                 output = safe_output_path(file_path, output_dir, "-unlocked")
-                remove_edit_lock(file_path, output, options.get("sourcePassword", ""))
+                remove_edit_lock(file_path, output, source_password)
                 results.append(Result(file_path, True, output, "已移除编辑限制").__dict__)
             elif mode == "watermark":
                 output = safe_output_path(file_path, output_dir, "-watermark-removed")
                 remove_soft_watermark(
                     file_path,
                     output,
-                    options.get("sourcePassword", ""),
+                    source_password,
                 )
                 results.append(Result(file_path, True, output, "已清理浮水印").__dict__)
             elif mode == "hardWatermark":
@@ -1111,7 +1141,7 @@ def run(payload, progress_callback=None):
                 remove_hard_watermark(
                     file_path,
                     output,
-                    options.get("sourcePassword", ""),
+                    source_password,
                     options,
                 )
                 if options.get("hardWatermarkColors"):
@@ -1121,7 +1151,7 @@ def run(payload, progress_callback=None):
                 results.append(Result(file_path, True, output, message).__dict__)
             elif mode == "annotations":
                 output = safe_output_path(file_path, output_dir, "-annotations-removed")
-                removed_annotations, removed_header_footer_text = remove_all_annotations(file_path, output, options.get("sourcePassword", ""), options)
+                removed_annotations, removed_header_footer_text = remove_all_annotations(file_path, output, source_password, options)
                 if removed_header_footer_text:
                     clear_header = bool(options.get("clearHeaderText") or options.get("clearHeaderFooterText"))
                     clear_footer = bool(options.get("clearFooterText") or options.get("clearHeaderFooterText"))

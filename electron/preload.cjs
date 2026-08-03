@@ -29,6 +29,7 @@ contextBridge.exposeInMainWorld("pdfTool", {
   getLogPath: () => ipcRenderer.invoke("logs:path"),
   getAppInfo: () => ipcRenderer.invoke("app:get-info"),
   getUpdateMetadata: (force = false) => ipcRenderer.invoke("update:metadata", force),
+  checkPdfPassword: (file, sourcePassword = "") => ipcRenderer.invoke("pdf:check-password", { file, sourcePassword }),
   previewPdf: (file, sourcePassword, page = 0) => ipcRenderer.invoke("pdf:preview", { file, sourcePassword, page }),
   previewPdfRegion: (file, sourcePassword, page, scale, clip) => ipcRenderer.invoke("pdf:preview-region", {
     file,

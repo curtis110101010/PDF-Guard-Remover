@@ -28,11 +28,13 @@ function appendLog(scope, data) {
 }
 
 function maskPayload(payload) {
+  const sourcePasswords = payload.options?.sourcePasswords || {};
   return {
     ...payload,
     options: {
       ...(payload.options || {}),
       sourcePassword: payload.options?.sourcePassword ? "***" : "",
+      sourcePasswords: Object.fromEntries(Object.keys(sourcePasswords).map((file) => [file, "***"])),
     },
   };
 }
@@ -343,6 +345,12 @@ ipcMain.handle("pdf:preview", async (_event, payload) => runPdfWorker({
   page: payload?.page,
   options: { sourcePassword: payload?.sourcePassword || "" },
 }, "pdf-preview"));
+
+ipcMain.handle("pdf:check-password", async (_event, payload) => runPdfWorker({
+  mode: "check-password",
+  file: payload?.file,
+  options: { sourcePassword: payload?.sourcePassword || "" },
+}, "pdf-check-password"));
 
 ipcMain.handle("pdf:preview-region", async (_event, payload) => runPdfWorker({
   mode: "preview-region",
