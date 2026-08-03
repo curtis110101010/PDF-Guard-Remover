@@ -1158,7 +1158,7 @@ function App() {
                           {pickedWatermarkColors.length ? `已分析 ${pickedWatermarkColors.length} 个色阶` : "预览 PDF 并框选水印区域"}
                         </Button>
                         <Text size="xs" c="dimmed">
-                          适用于纯白背景水印；框选完整水印后自动分析主体、渐变及抗锯齿边缘色阶。
+                          此功能为上面三种自动擦除力度无法清理干净时使用，仅适用于黑白扫描文档。
                         </Text>
                         {pickedWatermarkColors.length > 0 && (
                           <Text size="xs" c="dimmed">
