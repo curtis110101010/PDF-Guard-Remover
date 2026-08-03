@@ -83,7 +83,7 @@ const modes = [
     value: "hardWatermark",
     label: "去硬水印",
     title: "实验性清理文字、图案硬水印",
-    description: "有损擦除浅灰水印，可选清理彩色浅水印并生成图片版 PDF；当去软水印无法去除时使用。",
+    description: "有损擦除黑白扫描文档纯色浅浅的半透明水印，并生成图片版 PDF，水印去除后文字可能会变不清晰。",
     icon: ImageOff,
   },
   {
