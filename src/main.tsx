@@ -1145,7 +1145,7 @@ function App() {
                   )}
                   {mode === "watermark" && (
                     <Alert color="yellow" variant="light" icon={<Sparkles size={18} />}>
-                      无损清理分层软水印、结构化水印和疑似水印的注释对象，支持扫描全能王水印去除。不会按正文文本搜索删除内容，避免误伤原文档。
+                      无损清理分层软水印、结构化水印和疑似水印的注释对象，支持扫描全能王水印去除。当检测无可安全移除浮水印时，请使用去硬水印功能去除水印。
                     </Alert>
                   )}
                   {mode === "hardWatermark" && (
