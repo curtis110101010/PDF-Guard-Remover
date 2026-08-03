@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactDOM from "react-dom/client";
 import {
   ActionIcon,
@@ -50,6 +50,7 @@ import {
   ChevronRight,
   Crop,
   Maximize2,
+  Scan,
   X,
   ZoomIn,
   ZoomOut,
@@ -58,6 +59,10 @@ import "@mantine/core/styles.css";
 import "@mantine/dropzone/styles.css";
 import "./styles.css";
 import { manualUpdateLinks } from "./update-links";
+
+const COLOR_PICKER_MIN_ZOOM = 10;
+const COLOR_PICKER_MAX_ZOOM = 3000;
+const COLOR_PICKER_ZOOM_STEP = 25;
 
 const modes = [
   {
@@ -131,7 +136,7 @@ function App() {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState("");
   const [previewZoom, setPreviewZoom] = useState(100);
-  const [previewFitWidth, setPreviewFitWidth] = useState(0);
+  const [previewFitZoom, setPreviewFitZoom] = useState(100);
   const [clearHeaderText, setClearHeaderText] = useState(false);
   const [clearFooterText, setClearFooterText] = useState(false);
   const [rangePickerOpened, setRangePickerOpened] = useState(false);
@@ -150,6 +155,7 @@ function App() {
   const [updateCheckResult, setUpdateCheckResult] = useState<{ message: string; color: "teal" | "red" } | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
+  const previewWheelCleanupRef = useRef<() => void>(() => undefined);
   const rangeCanvasRef = useRef<HTMLCanvasElement>(null);
   const rangeStartRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -282,37 +288,60 @@ function App() {
     void loadPreview(previewFile, page);
   };
 
+  const clampColorPickerZoom = (zoom: number) => Math.max(COLOR_PICKER_MIN_ZOOM, Math.min(COLOR_PICKER_MAX_ZOOM, zoom));
+
   const changePreviewZoom = (nextZoom: number) => {
-    const canvas = previewCanvasRef.current;
-    if (!previewFitWidth && canvas) setPreviewFitWidth(canvas.getBoundingClientRect().width);
-    setPreviewZoom(Math.max(50, Math.min(600, nextZoom)));
+    setPreviewZoom(clampColorPickerZoom(nextZoom));
   };
 
-  useEffect(() => {
-    const container = previewContainerRef.current;
-    if (!colorPickerOpened || !container) return;
+  const bindPreviewContainer = useCallback((container: HTMLDivElement | null) => {
+    previewWheelCleanupRef.current();
+    previewContainerRef.current = container;
+    if (!container) return;
     const handleWheel = (event: WheelEvent) => {
       if (!event.ctrlKey) return;
       event.preventDefault();
-      const canvas = previewCanvasRef.current;
-      if (!previewFitWidth && canvas) setPreviewFitWidth(canvas.getBoundingClientRect().width);
-      setPreviewZoom((current) => Math.max(50, Math.min(600, current + (event.deltaY < 0 ? 25 : -25))));
+      event.stopPropagation();
+      const containerBounds = container.getBoundingClientRect();
+      const pointerX = event.clientX - containerBounds.left;
+      const pointerY = event.clientY - containerBounds.top;
+      setPreviewZoom((current) => {
+        const next = clampColorPickerZoom(current + (event.deltaY < 0 ? COLOR_PICKER_ZOOM_STEP : -COLOR_PICKER_ZOOM_STEP));
+        if (next === current) return current;
+        const ratio = next / current;
+        const contentX = container.scrollLeft + pointerX;
+        const contentY = container.scrollTop + pointerY;
+        requestAnimationFrame(() => {
+          container.scrollLeft = contentX * ratio - pointerX;
+          container.scrollTop = contentY * ratio - pointerY;
+        });
+        return next;
+      });
     };
-    container.addEventListener("wheel", handleWheel, { passive: false });
-    return () => container.removeEventListener("wheel", handleWheel);
-  }, [colorPickerOpened, previewFitWidth]);
+    container.addEventListener("wheel", handleWheel, { passive: false, capture: true });
+    previewWheelCleanupRef.current = () => container.removeEventListener("wheel", handleWheel, { capture: true });
+  }, []);
+
+  useEffect(() => () => previewWheelCleanupRef.current(), []);
 
   const drawPreviewImage = (event: React.SyntheticEvent<HTMLImageElement>) => {
     const canvas = previewCanvasRef.current;
     if (!canvas || !preview?.width || !preview.height) return;
-    canvas.style.width = "";
-    canvas.style.maxWidth = "";
-    canvas.style.maxHeight = "";
-    canvas.width = preview.width;
-    canvas.height = preview.height;
+    const previewWidth = preview.width;
+    const previewHeight = preview.height;
+    canvas.width = previewWidth;
+    canvas.height = previewHeight;
     canvas.getContext("2d", { willReadFrequently: true })?.drawImage(event.currentTarget, 0, 0);
-    setPreviewZoom(100);
-    requestAnimationFrame(() => setPreviewFitWidth(canvas.getBoundingClientRect().width));
+    requestAnimationFrame(() => {
+      const container = previewContainerRef.current;
+      if (!container) return;
+      const availableWidth = Math.max(1, container.clientWidth - 16);
+      const availableHeight = Math.max(1, container.clientHeight - 16);
+      const fitZoom = clampColorPickerZoom(Math.min(100, availableWidth / previewWidth * 100, availableHeight / previewHeight * 100));
+      setPreviewFitZoom(fitZoom);
+      setPreviewZoom(fitZoom);
+      container.scrollTo({ left: 0, top: 0 });
+    });
   };
 
   const drawRangePreviewImage = (event: React.SyntheticEvent<HTMLImageElement>) => {
@@ -558,33 +587,38 @@ function App() {
 
           <Group justify="flex-end" gap="xs" className="preview-zoom-toolbar">
             <Tooltip label="缩小（Ctrl + 滚轮）">
-              <ActionIcon variant="light" aria-label="缩小预览" disabled={previewZoom <= 50} onClick={() => changePreviewZoom(previewZoom - 25)}>
+              <ActionIcon variant="light" aria-label="缩小预览" disabled={previewZoom <= COLOR_PICKER_MIN_ZOOM} onClick={() => changePreviewZoom(previewZoom - COLOR_PICKER_ZOOM_STEP)}>
                 <ZoomOut size={18} />
               </ActionIcon>
             </Tooltip>
-            <Text size="sm" className="preview-zoom-value">{previewZoom}%</Text>
+            <Text size="sm" className="preview-zoom-value">{Math.round(previewZoom)}%</Text>
             <Tooltip label="放大（Ctrl + 滚轮）">
-              <ActionIcon variant="light" aria-label="放大预览" disabled={previewZoom >= 600} onClick={() => changePreviewZoom(previewZoom + 25)}>
+              <ActionIcon variant="light" aria-label="放大预览" disabled={previewZoom >= COLOR_PICKER_MAX_ZOOM} onClick={() => changePreviewZoom(previewZoom + COLOR_PICKER_ZOOM_STEP)}>
                 <ZoomIn size={18} />
               </ActionIcon>
             </Tooltip>
+            <Tooltip label="原始像素（1:1）">
+              <ActionIcon variant="subtle" color="gray" aria-label="原始像素预览" onClick={() => changePreviewZoom(100)}>
+                <Scan size={17} />
+              </ActionIcon>
+            </Tooltip>
             <Tooltip label="适应窗口">
-              <ActionIcon variant="subtle" color="gray" aria-label="适应窗口" onClick={() => changePreviewZoom(100)}>
+              <ActionIcon variant="subtle" color="gray" aria-label="适应窗口" onClick={() => changePreviewZoom(previewFitZoom)}>
                 <Maximize2 size={17} />
               </ActionIcon>
             </Tooltip>
           </Group>
 
           {previewError && <Alert color="red">{previewError}</Alert>}
-          <div ref={previewContainerRef} className="watermark-preview">
+          <div ref={bindPreviewContainer} className="watermark-preview">
             {previewLoading && <Text c="dimmed">正在渲染预览...</Text>}
             {preview?.dataUrl && <img src={preview.dataUrl} alt="" hidden aria-hidden="true" onLoad={drawPreviewImage} />}
             <canvas
               ref={previewCanvasRef}
               className="watermark-preview-canvas"
               hidden={previewLoading || !preview?.dataUrl}
-              style={previewZoom === 100 ? undefined : {
-                width: `${previewFitWidth * previewZoom / 100}px`,
+              style={{
+                width: `${(preview?.width || 0) * previewZoom / 100}px`,
                 maxWidth: "none",
                 maxHeight: "none",
               }}

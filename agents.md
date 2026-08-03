@@ -237,3 +237,11 @@
 - 解决方案：在已选择文件但尚未选择输出目录时，给输出目录输入框显示校验提示，并在禁用的开始处理按钮下显示当前缺少的操作条件。
 - 关键代码：`src/main.tsx` 的 `runBlockedMessage`、输出目录 `TextInput` 和开始处理区域。
 - 标签：Electron、React、Mantine、表单校验、UX、输出目录
+
+### 硬水印取色预览原始像素与高倍缩放
+
+- 问题：拾取硬水印色阶窗口的 100% 实际以适应窗口宽度为基准，Ctrl+滚轮缩放数值可能变化但画布尺寸不变。
+- 原因：画布宽度基于适应窗口尺寸计算，图片加载回调又清空内联缩放样式；Mantine Modal 延迟挂载时，依赖弹窗状态的 effect 可能在容器出现前执行，导致滚轮监听没有绑定。
+- 解决方案：以预览位图原始像素作为 100%，支持 10%–3000% 缩放并增加 1:1 和适应窗口按钮；通过 callback ref 在容器挂载时绑定捕获阶段的非 passive Ctrl+滚轮监听，并围绕鼠标位置保持缩放焦点。
+- 关键代码：`src/main.tsx` 的 `COLOR_PICKER_MAX_ZOOM`、`previewFitZoom`、`bindPreviewContainer`、`drawPreviewImage`。
+- 标签：PDF、硬水印、取色、原始像素、Ctrl滚轮、画布缩放、Electron
