@@ -36,7 +36,6 @@ import {
   MessageSquareOff,
   Play,
   ShieldCheck,
-  Sparkles,
   Info,
   Trash2,
   UnlockKeyhole,
@@ -1245,24 +1244,6 @@ function App() {
                       {error}
                     </Alert>
                   )}
-                  {mode === "annotations" && (
-                    <Alert color="cyan" variant="light" icon={<MessageSquareOff size={18} />}>
-                      {headerRange || footerRange
-                        ? "已框选的页眉页脚区域会清除框内文字、图片和线条；未框选的勾选项仍使用重复文字和页码识别。"
-                        : "默认只删除 PDF 注释层对象；可自动清理顶部或底部重复文字，也可预览 PDF 后框选范围精准清理。"}
-                    </Alert>
-                  )}
-                  {mode === "watermark" && (
-                    <Alert color="yellow" variant="light" icon={<Sparkles size={18} />}>
-                      无损清理分层软水印、结构化水印和疑似水印的注释对象，支持扫描全能王水印去除。当检测无可安全移除浮水印时，请使用去硬水印功能去除水印。
-                    </Alert>
-                  )}
-                  {mode === "hardWatermark" && (
-                    <Alert color="orange" variant="light" icon={<ImageOff size={18} />}>
-                      有损擦除浅灰文字或图案水印并生成图片版 PDF。彩色浅水印清理默认关闭，仅建议用于黑白扫描件。
-                    </Alert>
-                  )}
-
                   <div className="table-wrap">
                     <Table highlightOnHover verticalSpacing="sm">
                       <Table.Thead>
