@@ -277,3 +277,11 @@
 - 解决方案：导入 PDF 时由 worker 检测 `needs_pass`；普通文件直接加入，只有需要打开密码的文件才弹窗验证。验证后的密码按文件路径保存在当前会话中，预览、色阶分析和批处理自动使用对应密码，并支持批量文件使用不同密码。
 - 关键代码：`scripts/pdf_worker.py` 的 `check_pdf_password`、`source_password_for_file`；`electron/main.cjs` 的 `pdf:check-password`；`src/main.tsx` 的加密文件队列和密码弹窗。
 - 标签：PDF、打开密码、按需弹窗、批处理、Electron、PyMuPDF
+
+### 硬水印色阶分析弹窗默认完整显示控件
+
+- 问题：色阶分析弹窗的 PDF 预览使用固定视口高度，导致色阶列表和颜色容差控件被挤到窗口下方，需要滚动整个弹窗才能操作。
+- 原因：弹窗内容没有使用受视口约束的弹性布局，预览区的 `min-height` 和 `max-height` 与其余控件高度叠加后超过可用窗口高度。
+- 解决方案：弹窗高度限制为视口内接近全高，正文改为无外层滚动的纵向弹性布局；PDF 预览占用剩余空间并内部滚动，色阶列表在颜色较多时独立滚动，确保文件、缩放、预览、色阶和容差控件默认一次性可见。
+- 关键代码：`src/main.tsx` 的 `watermark-color-picker-modal` 布局类；`src/styles.css` 的弹窗、预览和色阶列表弹性尺寸规则。
+- 标签：Electron、React、Mantine、弹窗布局、PDF 预览、响应式高度、UX

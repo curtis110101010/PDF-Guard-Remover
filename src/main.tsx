@@ -833,8 +833,12 @@ function App() {
         title="框选硬水印区域分析色阶"
         size="min(1200px, calc(100vw - 32px))"
         centered
+        classNames={{
+          content: "watermark-color-picker-modal",
+          body: "watermark-color-picker-modal-body",
+        }}
       >
-        <Stack gap="sm">
+        <Stack gap="sm" className="watermark-color-picker-layout">
           <Group justify="space-between" align="flex-end">
             <Select
               label="预览文件"
@@ -944,8 +948,8 @@ function App() {
             </Text>
           )}
 
-          <Group justify="space-between" align="center">
-            <Group gap="xs">
+          <Group justify="space-between" align="center" wrap="nowrap" className="watermark-color-palette-row">
+            <Group gap="xs" className="watermark-color-palette">
               <Text size="sm" fw={600}>已分析 {pickedWatermarkColors.length}/64 个代表色阶</Text>
               {pickedWatermarkColors.map((color, index) => (
                 <Tooltip key={`${color.hex}-${index}`} label={`${color.hex} · RGB(${color.r}, ${color.g}, ${color.b})`}>
@@ -995,7 +999,7 @@ function App() {
           <Text size="sm">1. 在预览中框选纯白底区域上的水印，可以框选全部水印，也可以只框选其中一部分。</Text>
           <Text size="sm">2. 框选完成后，软件会自动分析水印中的所有色阶。</Text>
           <Text size="sm">3. 颜色容差请先使用默认值；水印去除过度时调低容差，去除不干净时调高容差。</Text>
-          <Text size="sm">4. 设置会自动保留，完成后点击右上角关闭窗口即可。</Text>
+          <Text size="sm">4. 设置会自动保存，框选完成后关闭分析窗口即可。</Text>
           <Group justify="flex-end">
             <Button onClick={() => setColorPickerGuideOpened(false)}>知道了</Button>
           </Group>

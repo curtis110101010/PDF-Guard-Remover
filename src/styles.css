@@ -135,11 +135,30 @@ body {
   max-width: 620px;
 }
 
+.watermark-color-picker-modal {
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - 24px);
+  max-height: calc(100dvh - 24px);
+}
+
+.watermark-color-picker-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.watermark-color-picker-layout {
+  height: 100%;
+  min-height: 0;
+}
+
 .watermark-preview {
   display: block;
+  flex: 1 1 0;
   text-align: center;
-  min-height: 320px;
-  max-height: 58vh;
+  min-height: 200px;
+  max-height: none;
   overflow: auto;
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 8px;
@@ -192,6 +211,19 @@ body {
   width: 56px;
   text-align: center;
   font-variant-numeric: tabular-nums;
+}
+
+.watermark-color-palette-row {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.watermark-color-palette {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-height: 68px;
+  overflow-y: auto;
+  align-content: flex-start;
 }
 
 .range-preview {
