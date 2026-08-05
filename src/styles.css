@@ -72,7 +72,8 @@ body {
 }
 
 .main-mode-tab {
-  flex: 1 1 0;
+  flex: 1 1 0 !important;
+  width: 0;
   min-width: 0;
   justify-content: center;
   white-space: nowrap;
