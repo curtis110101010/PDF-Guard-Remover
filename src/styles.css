@@ -67,6 +67,17 @@ body {
   display: none;
 }
 
+.main-mode-tabs-list {
+  width: 100%;
+}
+
+.main-mode-tab {
+  flex: 1 1 0;
+  min-width: 0;
+  justify-content: center;
+  white-space: nowrap;
+}
+
 .list-panel {
   display: flex;
   flex-direction: column;

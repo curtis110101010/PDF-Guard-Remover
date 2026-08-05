@@ -1099,9 +1099,9 @@ function App() {
                   </Stack>
 
                   <Tabs value={mode} onChange={(value) => setMode(value as ProcessMode)}>
-                    <Tabs.List grow>
+                    <Tabs.List className="main-mode-tabs-list" grow>
                       {modes.map((item) => (
-                        <Tabs.Tab key={item.value} value={item.value} leftSection={<item.icon size={16} />}>
+                        <Tabs.Tab className="main-mode-tab" key={item.value} value={item.value} leftSection={<item.icon size={16} />}>
                           {item.label}
                         </Tabs.Tab>
                       ))}
