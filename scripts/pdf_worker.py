@@ -76,14 +76,18 @@ def open_reader(input_path: str, password: str):
 
 
 def remove_edit_lock(input_path: str, output_path: str, password: str):
-    reader = open_reader(input_path, password)
-    writer = PdfWriter()
-    for page in reader.pages:
-        writer.add_page(page)
-    if reader.metadata:
-        writer.add_metadata(dict(reader.metadata))
-    with open(output_path, "wb") as file:
-        writer.write(file)
+    document = fitz.open(input_path)
+    try:
+        if document.needs_pass and not document.authenticate(password or ""):
+            raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+        document.save(
+            output_path,
+            encryption=fitz.PDF_ENCRYPT_NONE,
+            garbage=0,
+            deflate=False,
+        )
+    finally:
+        document.close()
 
 
 WATERMARK_HINTS = (

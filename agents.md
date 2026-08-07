@@ -285,3 +285,11 @@
 - 解决方案：弹窗高度限制为视口内接近全高，正文改为无外层滚动的纵向弹性布局；PDF 预览占用剩余空间并内部滚动，色阶列表在颜色较多时独立滚动，确保文件、缩放、预览、色阶和容差控件默认一次性可见。
 - 关键代码：`src/main.tsx` 的 `watermark-color-picker-modal` 布局类；`src/styles.css` 的弹窗、预览和色阶列表弹性尺寸规则。
 - 标签：Electron、React、Mantine、弹窗布局、PDF 预览、响应式高度、UX
+
+### 老式多页权限 PDF 去锁时 pypdf 写出卡死
+
+- 问题：部分老式、大页数权限加密 PDF 在去编辑锁时长期停留在处理中，CPU 持续占用且输出文件保持 0 字节。
+- 原因：`pypdf.PdfWriter.write()` 在特定复杂对象结构上会出现极端序列化性能问题；文件解析、解密和逐页复制本身并未卡住。
+- 解决方案：去编辑锁改用 PyMuPDF 打开源文件并以 `PDF_ENCRYPT_NONE` 重写，保留页面和文档结构，同时移除权限加密；需要打开密码时仍先执行认证。
+- 关键代码：`scripts/pdf_worker.py` 的 `remove_edit_lock`。
+- 标签：PDF、权限密码、pypdf、PyMuPDF、性能、卡死、RC4
