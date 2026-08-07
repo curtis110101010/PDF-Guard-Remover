@@ -293,3 +293,27 @@
 - 解决方案：去编辑锁改用 PyMuPDF 打开源文件并以 `PDF_ENCRYPT_NONE` 重写，保留页面和文档结构，同时移除权限加密；需要打开密码时仍先执行认证。
 - 关键代码：`scripts/pdf_worker.py` 的 `remove_edit_lock`。
 - 标签：PDF、权限密码、pypdf、PyMuPDF、性能、卡死、RC4
+
+### 图片型 PDF 去硬水印保持原始分辨率
+
+- 问题：去硬水印固定按 144 DPI 光栅化，多页扫描 PDF 中高分辨率页面处理后清晰度下降。
+- 原因：旧逻辑没有识别每页扫描图片的原始像素密度，所有页面统一使用固定渲染矩阵；PDF 页数本身与能否保持原始分辨率无关。
+- 解决方案：逐页检测单张图片是否覆盖主要页面区域，并根据图片原始像素尺寸、显示边界和页面旋转计算原始有效缩放矩阵；符合条件的扫描页按原图分辨率处理，含多图或复杂结构的页面保守回退到 144 DPI。
+- 关键代码：`scripts/pdf_worker.py` 的 `native_scan_page_matrix`、`remove_hard_watermark`。
+- 标签：PDF、硬水印、扫描图片、原始分辨率、多页、PyMuPDF、逐页回退
+
+### PDF 导入阶段密码预检导致任务列表延迟显示
+
+- 问题：拖入 PDF 后需要等待数秒才出现在任务列表，批量文件导入时尤其明显。
+- 原因：前端导入时为每个文件单独启动 worker 检测打开密码，所有检测完成后才调用 `appendFiles`；安装版 PyInstaller worker 每次启动还要加载和解包 PDF 依赖。
+- 解决方案：导入时立即加入任务列表，处理批次内逐文件打开时再检测密码；worker 通过 NDJSON 请求密码，界面可输入密码或跳过当前文件，批次继续处理其他文件。
+- 关键代码：`src/main.tsx` 的 `addFiles`、处理密码弹窗；`electron/main.cjs` 的 `pdf:password-required` IPC；`electron/preload.cjs` 的 `onProcessPasswordRequired`；`scripts/pdf_worker.py` 的 `resolve_source_password`。
+- 标签：Electron、PDF、打开密码、导入速度、NDJSON、IPC、跳过文件
+
+### 损坏 PDF 去权限锁前的修复性写出
+
+- 问题：部分存在交叉引用、对象索引或内容流异常的 PDF，直接去权限锁可能无法写出。
+- 原因：旧去锁保存参数保守，未启用对象回收、内容清理和压缩；写出失败后没有临时修复回退。
+- 解决方案：去编辑锁使用 PyMuPDF 的 `garbage=4`、`clean=True` 和无加密保存；写出异常时重新打开源文件，保存到输出目录临时修复文件，成功后原子替换最终输出，失败时清理临时文件且不修改源文件。
+- 关键代码：`scripts/pdf_worker.py` 的 `remove_edit_lock`。
+- 标签：PDF、损坏修复、权限密码、PyMuPDF、临时文件、原子替换

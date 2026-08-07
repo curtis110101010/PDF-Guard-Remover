@@ -57,6 +57,12 @@ interface PdfProcessProgress {
   item?: PdfProcessItem;
 }
 
+interface PdfProcessPasswordRequest {
+  token: string;
+  file: string;
+  error?: string;
+}
+
 interface PdfPreviewResponse {
   ok: boolean;
   error?: string;
@@ -148,7 +154,9 @@ interface Window {
       tolerance: number,
     ) => Promise<WatermarkColorAnalysisResponse>;
     process: (payload: PdfProcessPayload) => Promise<PdfProcessResponse>;
+    respondProcessPassword: (token: string, password?: string, skip?: boolean) => Promise<{ ok: boolean; error?: string }>;
     onProcessProgress: (callback: (payload: PdfProcessProgress) => void) => () => void;
+    onProcessPasswordRequired: (callback: (payload: PdfProcessPasswordRequest) => void) => () => void;
     checkForUpdates: () => Promise<{ ok: boolean; message?: string }>;
     downloadUpdate: () => Promise<{ ok: boolean; message?: string }>;
     installUpdate: () => Promise<void>;

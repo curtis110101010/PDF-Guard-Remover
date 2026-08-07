@@ -46,10 +46,20 @@ contextBridge.exposeInMainWorld("pdfTool", {
     tolerance,
   }),
   process: (payload) => ipcRenderer.invoke("pdf:process", payload),
+  respondProcessPassword: (token, password = "", skip = false) => ipcRenderer.invoke("pdf:process-password-response", {
+    token,
+    password,
+    skip,
+  }),
   onProcessProgress: (callback) => {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on("pdf:progress", listener);
     return () => ipcRenderer.removeListener("pdf:progress", listener);
+  },
+  onProcessPasswordRequired: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("pdf:password-required", listener);
+    return () => ipcRenderer.removeListener("pdf:password-required", listener);
   },
   checkForUpdates: () => ipcRenderer.invoke("update:check"),
   downloadUpdate: () => ipcRenderer.invoke("update:download"),

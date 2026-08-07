@@ -3,6 +3,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,11 +84,48 @@ def remove_edit_lock(input_path: str, output_path: str, password: str):
         document.save(
             output_path,
             encryption=fitz.PDF_ENCRYPT_NONE,
-            garbage=0,
-            deflate=False,
+            garbage=4,
+            deflate=True,
+            clean=True,
         )
+    except Exception:
+        repaired_path = None
+        try:
+            document.close()
+            document = None
+            output_path_obj = Path(output_path)
+            with tempfile.NamedTemporaryFile(
+                prefix=f".{output_path_obj.stem}-repair-",
+                suffix=".pdf",
+                dir=output_path_obj.parent,
+                delete=False,
+            ) as temporary:
+                repaired_path = temporary.name
+            os.unlink(repaired_path)
+            repaired = fitz.open(input_path)
+            try:
+                if repaired.needs_pass and not repaired.authenticate(password or ""):
+                    raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+                repaired.save(
+                    repaired_path,
+                    encryption=fitz.PDF_ENCRYPT_NONE,
+                    garbage=4,
+                    deflate=True,
+                    clean=True,
+                )
+            finally:
+                repaired.close()
+            os.replace(repaired_path, output_path)
+            repaired_path = None
+        finally:
+            if repaired_path:
+                try:
+                    os.unlink(repaired_path)
+                except FileNotFoundError:
+                    pass
     finally:
-        document.close()
+        if document is not None:
+            document.close()
 
 
 WATERMARK_HINTS = (
@@ -848,6 +886,8 @@ PDF_PREVIEW_MAX_REGION_SCALE = 60.0
 PDF_PREVIEW_MAX_REGION_PIXELS = 12_000_000
 HARD_WATERMARK_MAX_ANALYZED_COLORS = 64
 HARD_WATERMARK_WHITE_BACKGROUND_MIN = 252
+HARD_WATERMARK_NATIVE_IMAGE_MIN_COVERAGE = 0.9
+HARD_WATERMARK_NATIVE_SCALE_TOLERANCE = 0.08
 
 
 def open_pdf_preview_page(input_path: str, password: str, page_number: int):
@@ -885,6 +925,32 @@ def source_password_for_file(options: dict, file_path: str) -> str:
     if isinstance(passwords, dict) and passwords.get(file_path):
         return str(passwords[file_path])
     return str(options.get("sourcePassword") or "")
+
+
+def source_file_requires_password(file_path: str, password: str) -> tuple[bool, bool]:
+    document = fitz.open(file_path)
+    try:
+        if not document.needs_pass:
+            return False, True
+        return True, bool(password and document.authenticate(password))
+    finally:
+        document.close()
+
+
+def resolve_source_password(file_path: str, password: str, input_callback=None) -> tuple[str, bool]:
+    current_password = password or ""
+    password_error = ""
+    while True:
+        requires_password, authenticated = source_file_requires_password(file_path, current_password)
+        if not requires_password or authenticated:
+            return current_password, False
+        if input_callback is None:
+            raise RuntimeError("PDF 需要打开密码")
+        response = input_callback({"file": file_path, "error": password_error}) or {}
+        if response.get("action") == "skip":
+            return "", True
+        current_password = str(response.get("password") or "")
+        password_error = "打开密码不正确，请重新输入" if current_password else "请输入 PDF 打开密码"
 
 
 def render_pdf_preview(input_path: str, password: str, page_number: int):
@@ -1044,6 +1110,48 @@ def analyze_watermark_colors(input_path: str, password: str, page_number: int, o
         document.close()
 
 
+def relative_difference(first: float, second: float) -> float:
+    return abs(first - second) / max(abs(first), abs(second), 1e-9)
+
+
+def native_scan_page_matrix(page):
+    images = page.get_image_info(xrefs=True)
+    if len(images) != 1:
+        return None
+
+    image = images[0]
+    image_width = int(image.get("width") or 0)
+    image_height = int(image.get("height") or 0)
+    image_rect = fitz.Rect(image.get("bbox"))
+    if page.rotation:
+        image_rect = image_rect * page.rotation_matrix
+    page_rect = page.rect
+    if image_width <= 0 or image_height <= 0 or image_rect.is_empty or page_rect.is_empty:
+        return None
+
+    visible_rect = image_rect & page_rect
+    coverage = visible_rect.get_area() / max(page_rect.get_area(), 1e-9)
+    if coverage < HARD_WATERMARK_NATIVE_IMAGE_MIN_COVERAGE:
+        return None
+
+    raw_aspect = image_width / image_height
+    displayed_aspect = image_rect.width / image_rect.height
+    normal_difference = relative_difference(raw_aspect, displayed_aspect)
+    rotated_difference = relative_difference(1 / raw_aspect, displayed_aspect)
+    if normal_difference <= rotated_difference and normal_difference <= HARD_WATERMARK_NATIVE_SCALE_TOLERANCE:
+        displayed_width, displayed_height = image_width, image_height
+    elif rotated_difference < normal_difference and rotated_difference <= HARD_WATERMARK_NATIVE_SCALE_TOLERANCE:
+        displayed_width, displayed_height = image_height, image_width
+    else:
+        return None
+
+    scale_x = displayed_width / image_rect.width
+    scale_y = displayed_height / image_rect.height
+    if relative_difference(scale_x, scale_y) > HARD_WATERMARK_NATIVE_SCALE_TOLERANCE:
+        return None
+    return fitz.Matrix(scale_x, scale_y)
+
+
 def remove_hard_watermark(input_path: str, output_path: str, password: str, options: dict):
     source = fitz.open(input_path)
     if source.needs_pass:
@@ -1052,11 +1160,18 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
 
     cleanup_options = hard_watermark_options(options)
     scale = cleanup_options["dpi"] / 72
-    matrix = fitz.Matrix(scale, scale)
+    fallback_matrix = fitz.Matrix(scale, scale)
     output = fitz.open()
     removed_pixels = 0
+    native_resolution_pages = 0
+    total_pages = source.page_count
 
     for page in source:
+        matrix = native_scan_page_matrix(page)
+        if matrix is None:
+            matrix = fallback_matrix
+        else:
+            native_resolution_pages += 1
         pixmap = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
         cleaned, page_removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options)
         removed_pixels += page_removed_pixels
@@ -1074,9 +1189,10 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
     output.save(output_path, garbage=4, deflate=True)
     output.close()
     source.close()
+    return native_resolution_pages, total_pages - native_resolution_pages
 
 
-def run(payload, progress_callback=None):
+def run(payload, progress_callback=None, input_callback=None):
     mode = payload.get("mode")
     if mode == "check-password":
         options = payload.get("options") or {}
@@ -1127,7 +1243,23 @@ def run(payload, progress_callback=None):
         try:
             if not os.path.isfile(file_path):
                 raise RuntimeError("文件不存在")
-            source_password = source_password_for_file(options, file_path)
+            source_password, skipped = resolve_source_password(
+                file_path,
+                source_password_for_file(options, file_path),
+                input_callback,
+            )
+            if skipped:
+                item = Result(file_path, False, "", "已跳过：需要打开密码").__dict__
+                results.append(item)
+                if progress_callback:
+                    progress_callback({
+                        "file": file_path,
+                        "status": "completed",
+                        "index": index,
+                        "total": total_files,
+                        "item": item,
+                    })
+                continue
             if mode == "unlock":
                 output = safe_output_path(file_path, output_dir, "-unlocked")
                 remove_edit_lock(file_path, output, source_password)
@@ -1142,7 +1274,7 @@ def run(payload, progress_callback=None):
                 results.append(Result(file_path, True, output, "已清理浮水印").__dict__)
             elif mode == "hardWatermark":
                 output = safe_output_path(file_path, output_dir, "-hard-watermark-removed")
-                remove_hard_watermark(
+                native_resolution_pages, fallback_pages = remove_hard_watermark(
                     file_path,
                     output,
                     source_password,
@@ -1152,6 +1284,10 @@ def run(payload, progress_callback=None):
                     message = f"已按 {len(options['hardWatermarkColors'])} 个分析色阶清理硬水印"
                 else:
                     message = "已实验性清理彩色浅水印" if options.get("removeColoredWatermark") else "已实验性清理硬水印"
+                if native_resolution_pages:
+                    message += f"，{native_resolution_pages} 页保持原图分辨率"
+                if fallback_pages:
+                    message += f"，{fallback_pages} 页按 144 DPI 处理"
                 results.append(Result(file_path, True, output, message).__dict__)
             elif mode == "annotations":
                 output = safe_output_path(file_path, output_dir, "-annotations-removed")
@@ -1187,13 +1323,23 @@ def run(payload, progress_callback=None):
 
 
 def main():
-    payload = json.loads(sys.stdin.read() or "{}")
+    payload = json.loads(sys.stdin.readline() or "{}")
     try:
         if payload.get("streamProgress"):
             def emit_progress(progress):
                 print(json.dumps({"type": "progress", "payload": progress}, ensure_ascii=True), flush=True)
 
-            result = run(payload, emit_progress)
+            def request_password(request):
+                print(json.dumps({"type": "password-required", "payload": request}, ensure_ascii=True), flush=True)
+                response_line = sys.stdin.readline()
+                if not response_line:
+                    return {"action": "skip"}
+                try:
+                    return json.loads(response_line)
+                except json.JSONDecodeError:
+                    return {"action": "skip"}
+
+            result = run(payload, emit_progress, request_password)
             print(json.dumps({"type": "result", "payload": result}, ensure_ascii=True), flush=True)
         else:
             print(json.dumps(run(payload), ensure_ascii=True))

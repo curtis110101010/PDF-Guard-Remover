@@ -247,7 +247,33 @@ function loggedWorkerStdout(stdout, scope) {
   return `${stdout.slice(0, 2000).trim()}\n...[省略 ${stdout.length - 6000} 字节诊断输出]...\n${stdout.slice(-4000).trim()}`;
 }
 
-async function runPdfWorker(payload, scope = "pdf", onProgress) {
+const processPasswordWaiters = new Map();
+
+function requestProcessPassword(sender, payload) {
+  const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  sender.send("pdf:password-required", {
+    token,
+    file: payload.file,
+    error: payload.error || "",
+  });
+  return new Promise((resolve) => {
+    processPasswordWaiters.set(token, { resolve, sender });
+  });
+}
+
+ipcMain.handle("pdf:process-password-response", async (_event, payload) => {
+  const token = payload?.token;
+  const waiter = token ? processPasswordWaiters.get(token) : null;
+  if (!waiter) return { ok: false, error: "密码请求已失效" };
+  processPasswordWaiters.delete(token);
+  waiter.resolve({
+    action: payload?.skip ? "skip" : "password",
+    password: payload?.password || "",
+  });
+  return { ok: true };
+});
+
+async function runPdfWorker(payload, scope = "pdf", onProgress, onPasswordRequired) {
   const packagedWorkerName = process.platform === "win32" ? "pdf-worker.exe" : "pdf-worker";
   const workerPath = isDev
     ? { command: "python", args: [path.join(__dirname, "../scripts/pdf_worker.py")] }
@@ -272,7 +298,7 @@ async function runPdfWorker(payload, scope = "pdf", onProgress) {
   let progressBuffer = "";
   child.stdout.on("data", (data) => {
     stdoutChunks.push(data);
-    if (onProgress) {
+    if (onProgress || onPasswordRequired) {
       progressBuffer += data.toString("utf8");
       const lines = progressBuffer.split(/\r?\n/);
       progressBuffer = lines.pop() || "";
@@ -280,7 +306,12 @@ async function runPdfWorker(payload, scope = "pdf", onProgress) {
         if (!line.trim()) continue;
         try {
           const message = JSON.parse(line);
-          if (message.type === "progress" && message.payload) onProgress(message.payload);
+          if (message.type === "progress" && message.payload && onProgress) onProgress(message.payload);
+          if (message.type === "password-required" && message.payload && onPasswordRequired) {
+            void onPasswordRequired(message.payload).then((response) => {
+              if (!child.stdin.destroyed) child.stdin.write(`${JSON.stringify(response)}\n`);
+            });
+          }
         } catch (error) {
           if (line.trim().startsWith("{")) {
             appendLog(`${scope}:progress-parse-error`, { message: error.message, line });
@@ -295,8 +326,9 @@ async function runPdfWorker(payload, scope = "pdf", onProgress) {
   child.on("error", (error) => {
     appendLog(`${scope}:spawn-error`, { message: error.message, stack: error.stack });
   });
-  child.stdin.write(JSON.stringify(payload));
-  child.stdin.end();
+  const interactive = Boolean(onPasswordRequired);
+  child.stdin.write(`${JSON.stringify(payload)}\n`);
+  if (!interactive) child.stdin.end();
 
   return await new Promise((resolve) => {
     child.on("close", (code) => {
@@ -375,9 +407,14 @@ ipcMain.handle("pdf:analyze-watermark-colors", async (_event, payload) => runPdf
 }, "pdf-analyze-watermark-colors"));
 
 ipcMain.handle("pdf:process", async (_event, payload) => {
-  return runPdfWorker({ ...payload, streamProgress: true }, "pdf", (progress) => {
-    if (!_event.sender.isDestroyed()) _event.sender.send("pdf:progress", progress);
-  });
+  return runPdfWorker(
+    { ...payload, streamProgress: true },
+    "pdf",
+    (progress) => {
+      if (!_event.sender.isDestroyed()) _event.sender.send("pdf:progress", progress);
+    },
+    (request) => requestProcessPassword(_event.sender, request),
+  );
 });
 
 ipcMain.handle("update:check", async () => {
