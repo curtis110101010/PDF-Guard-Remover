@@ -59,9 +59,6 @@
       "target": [
         {
           "target": "nsis"
-        },
-        {
-          "target": "portable"
         }
       ]
     },
@@ -79,9 +76,6 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true
-    },
-    "portable": {
-      "artifactName": "${name}-portable-${version}-${arch}.${ext}"
     },
     "publish": [
       {

@@ -317,3 +317,10 @@
 - 解决方案：去编辑锁使用 PyMuPDF 的 `garbage=4`、`clean=True` 和无加密保存；写出异常时重新打开源文件，保存到输出目录临时修复文件，成功后原子替换最终输出，失败时清理临时文件且不修改源文件。
 - 关键代码：`scripts/pdf_worker.py` 的 `remove_edit_lock`。
 - 标签：PDF、损坏修复、权限密码、PyMuPDF、临时文件、原子替换
+### Windows Release 不再生成免安装包
+
+- 问题：发布版本不需要 Windows portable 免安装包，只保留可安装版本。
+- 原因：electron-builder 的 Windows target 同时配置了 `nsis` 和 `portable`，会额外生成免安装 EXE；workflow 的通配符也会上传所有 EXE。
+- 解决方案：Windows 构建目标仅保留 `nsis`，删除 portable 专用 artifact 配置；x64/x86 Release 继续上传对应安装包及校验文件。
+- 关键代码：`package.json` 的 `build.win.target`、`.github/workflows/release.yml` 的 Windows 发布步骤。
+- 标签：Electron、electron-builder、Windows、NSIS、portable、GitHub Actions
