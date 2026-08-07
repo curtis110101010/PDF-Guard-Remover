@@ -11,3 +11,5 @@ output/playwright/
 .playwright-cli/
 *.log
 .env
+tools/hashcat/
+tmp/hashcat-*.7z
