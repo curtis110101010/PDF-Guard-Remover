@@ -777,7 +777,7 @@ def hard_watermark_options(options: dict):
         "remove_colored": bool(options.get("removeColoredWatermark")),
         "picked_colors": picked_colors[:64],
         "picked_color_tolerance": max(2, min(80, int(options.get("hardWatermarkColorTolerance") or 24))),
-        "dpi": 144,
+        "dpi": 300,
     }
 
 
@@ -1287,7 +1287,7 @@ def run(payload, progress_callback=None, input_callback=None):
                 if native_resolution_pages:
                     message += f"，{native_resolution_pages} 页保持原图分辨率"
                 if fallback_pages:
-                    message += f"，{fallback_pages} 页按 144 DPI 处理"
+                    message += f"，{fallback_pages} 页按 300 DPI 处理"
                 results.append(Result(file_path, True, output, message).__dict__)
             elif mode == "annotations":
                 output = safe_output_path(file_path, output_dir, "-annotations-removed")
