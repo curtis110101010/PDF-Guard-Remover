@@ -158,19 +158,20 @@ body {
 }
 
 .task-file-cell {
-  width: 49%;
+  width: calc((100% - 152px) * 0.66);
   min-width: 0;
 }
 
 .task-status-cell {
-  width: 25%;
+  width: calc((100% - 152px) * 0.34);
   min-width: 140px;
   text-align: center;
 }
 
 .task-output-cell {
-  width: 26%;
+  width: 152px;
   min-width: 0;
+  text-align: center;
 }
 
 .task-file-name {
