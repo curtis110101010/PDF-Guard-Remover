@@ -23,6 +23,7 @@ import {
   Tabs,
   Text,
   TextInput,
+  Textarea,
   ThemeIcon,
   Title,
   Tooltip,
@@ -34,6 +35,7 @@ import {
   FolderOpen,
   KeyRound,
   MessageSquareOff,
+  Megaphone,
   Play,
   ShieldCheck,
   Info,
@@ -66,9 +68,9 @@ const COLOR_PICKER_ZOOM_STEP = 25;
 const modes = [
   {
     value: "unlock",
-    label: "去编辑锁",
-    title: "批量去除 PDF 编辑限制",
-    description: "无损去除文档编辑修改、打印限制；签章 PDF 会保留可见签章外观，并移除原数字签名验证。若文件有打开密码，处理时会提示输入。",
+    label: "去权限锁",
+    title: "批量去除 PDF 权限限制",
+    description: "无损去除文档编辑修改、打印限制。若文件有打开密码，处理时会提示输入。",
     icon: UnlockKeyhole,
   },
   {
@@ -82,7 +84,7 @@ const modes = [
     value: "hardWatermark",
     label: "去硬水印",
     title: "实验性清理文字、图案硬水印",
-    description: "有损擦除黑白扫描文档纯色浅浅的半透明水印，并生成图片版 PDF，水印去除后文字可能会变不清晰。",
+    description: "只支持黑白扫描文档纯色浅浅的半透明硬水印并生成图片版 PDF，水印去除后文字内容可能会褪色。彩色扫描图片PDF硬水印无法去除。",
     icon: ImageOff,
   },
   {
@@ -103,8 +105,34 @@ const pdfTool =
     openExternal: async () => ({ ok: false }),
     openLog: async () => "",
     getLogPath: async () => "",
-    getAppInfo: async () => ({ name: "PDF Guard Remover", version: "" }),
+    getAppInfo: async () => ({ name: "PDF去权限批量处理工具", version: "" }),
+    getActivationState: async () => ({
+      activated: false,
+      permanent: false,
+      machineCode: "",
+      hardwareComplete: false,
+      trialLimit: 3,
+      trialUsed: 0,
+      trialRemaining: 3,
+    }),
+    activateLicense: async () => ({
+      ok: false,
+      error: "请在 Electron 应用中激活",
+      state: {
+        activated: false,
+        permanent: false,
+        machineCode: "",
+        hardwareComplete: false,
+        trialLimit: 3,
+        trialUsed: 0,
+        trialRemaining: 3,
+      },
+    }),
+    onActivationStateChanged: () => () => undefined,
     getUpdateMetadata: async () => ({ ok: false }),
+    getAnnouncement: async () => ({ ok: false, message: "请在 Electron 应用中查看公告" }),
+    getAnnouncementDismissal: async () => ({ ok: true, dismissedUntil: "" }),
+    setAnnouncementDismissal: async () => ({ ok: true }),
     checkPdfPassword: async () => ({ ok: false, error: "密码检测将在处理时进行" }),
     previewPdf: async () => ({ ok: false, error: "请在 Electron 应用中使用取色功能" }),
     previewPdfRegion: async () => ({ ok: false, error: "请在 Electron 应用中使用高清预览功能" }),
@@ -165,10 +193,22 @@ function App() {
   const [taskProgress, setTaskProgress] = useState<Record<string, PdfProcessProgress>>({});
   const [error, setError] = useState("");
   const [changelogOpened, setChangelogOpened] = useState(false);
-  const [appInfo, setAppInfo] = useState<{ name: string; version: string }>({ name: "PDF Guard Remover", version: "" });
+  const [appInfo, setAppInfo] = useState<{ name: string; version: string }>({ name: "PDF去权限批量处理工具", version: "" });
   const [updateInfo, setUpdateInfo] = useState<UpdateMetadataResponse | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateCheckResult, setUpdateCheckResult] = useState<{ message: string; color: "teal" | "red" } | null>(null);
+  const [activationState, setActivationState] = useState<ActivationState | null>(null);
+  const [activationOpened, setActivationOpened] = useState(false);
+  const [activationKey, setActivationKey] = useState("");
+  const [activationError, setActivationError] = useState("");
+  const [activating, setActivating] = useState(false);
+  const [machineCodeCopied, setMachineCodeCopied] = useState(false);
+  const [announcementOpened, setAnnouncementOpened] = useState(false);
+  const [announcement, setAnnouncement] = useState<AnnouncementResponse | null>(null);
+  const [announcementLoading, setAnnouncementLoading] = useState(false);
+  const [announcementError, setAnnouncementError] = useState("");
+  const [announcementDismissedChecked, setAnnouncementDismissedChecked] = useState(false);
+  const [taskContextMenu, setTaskContextMenu] = useState<{ x: number; y: number; file: string } | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
   const previewPageRef = useRef<HTMLDivElement>(null);
@@ -185,11 +225,20 @@ function App() {
   const failedCount = results.filter((item) => !item.ok).length;
   const processedCount = Object.values(taskProgress).filter((item) => item.status === "completed" || item.status === "failed").length;
   const progressPercent = files.length ? processedCount / files.length * 100 : 0;
-  const canRun = files.length > 0 && outputDir.length > 0;
-  const runBlockedMessage = !files.length
+  const trialRemaining = activationState?.trialRemaining ?? 3;
+  const isBlacklisted = Boolean(activationState?.blacklisted);
+  const licenseAllowsRun = !isBlacklisted && (Boolean(activationState?.activated) || files.length <= trialRemaining);
+  const canRun = files.length > 0 && outputDir.length > 0 && licenseAllowsRun;
+  const runBlockedMessage = isBlacklisted
+    ? activationState?.blacklistReason || "当前设备已被封禁，无法继续处理 PDF"
+    : !files.length
     ? "请先选择至少一个 PDF 文件"
     : !outputDir
       ? "还差一步：请选择输出目录"
+      : !licenseAllowsRun
+        ? trialRemaining > 0
+          ? `未激活版本还可导出 ${trialRemaining} 个文件，请减少任务数量或先激活软件`
+          : "未激活版本的 3 个文件导出额度已用完，请先激活软件"
       : "";
 
   useEffect(() => pdfTool.onFilesDropped((paths) => { addFiles(paths); }), []);
@@ -207,11 +256,32 @@ function App() {
   }), []);
   useEffect(() => {
     pdfTool.getAppInfo().then(setAppInfo).catch(() => undefined);
+    pdfTool.getActivationState().then(setActivationState).catch(() => undefined);
   }, []);
+  useEffect(() => pdfTool.onActivationStateChanged(setActivationState), []);
   useEffect(() => {
     pdfTool.getUpdateMetadata().then((response) => {
       if (response.ok) setUpdateInfo(response);
     }).catch(() => undefined);
+  }, []);
+  useEffect(() => {
+    let cancelled = false;
+    const loadAnnouncementOnStartup = async () => {
+      const dismissal = await pdfTool.getAnnouncementDismissal().catch((): AnnouncementDismissalResponse => ({ ok: false }));
+      if (cancelled) return;
+      const dismissedUntil = dismissal.ok ? dismissal.dismissedUntil || "" : "";
+      if (dismissedUntil && Date.parse(dismissedUntil) > Date.now()) return;
+      const response = await pdfTool.getAnnouncement().catch((): AnnouncementResponse => ({ ok: false, message: "暂时无法获取公告" }));
+      if (cancelled) return;
+      if (response.ok) {
+        setAnnouncement(response);
+        setAnnouncementOpened(true);
+      }
+    };
+    void loadAnnouncementOnStartup();
+    return () => {
+      cancelled = true;
+    };
   }, []);
   const checkUpdateMetadata = async () => {
     if (checkingUpdate) return;
@@ -232,6 +302,30 @@ function App() {
     setCheckingUpdate(false);
   };
 
+  const openAnnouncement = async () => {
+    setAnnouncementOpened(true);
+    setAnnouncementLoading(true);
+    setAnnouncementError("");
+    setAnnouncementDismissedChecked(false);
+    const response: AnnouncementResponse = await pdfTool
+      .getAnnouncement()
+      .catch((): AnnouncementResponse => ({ ok: false, message: "暂时无法获取公告" }));
+    if (response.ok) {
+      setAnnouncement(response);
+    } else {
+      setAnnouncementError(response.message || "暂时无法获取公告");
+    }
+    setAnnouncementLoading(false);
+  };
+
+  const closeAnnouncement = () => {
+    setAnnouncementOpened(false);
+    if (announcementDismissedChecked) {
+      const dismissedUntil = new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toISOString();
+      void pdfTool.setAnnouncementDismissal(dismissedUntil);
+    }
+  };
+
   const displayedChangelog = updateInfo?.releaseNotes?.length
     ? updateInfo.releaseNotes
     : [
@@ -245,6 +339,32 @@ function App() {
       return;
     }
     await pdfTool.openExternal(url);
+  };
+
+  const copyMachineCode = async () => {
+    if (!activationState?.machineCode) return;
+    await navigator.clipboard.writeText(activationState.machineCode);
+    setMachineCodeCopied(true);
+    window.setTimeout(() => setMachineCodeCopied(false), 1600);
+  };
+
+  const submitActivation = async () => {
+    if (!activationKey.trim() || activating) return;
+    setActivating(true);
+    setActivationError("");
+    const response = await pdfTool.activateLicense(activationKey.trim()).catch((): ActivationResponse => ({
+      ok: false,
+      error: "激活校验失败，请稍后重试",
+      state: activationState!,
+    }));
+    if (response.state) setActivationState(response.state);
+    if (response.ok) {
+      setActivationKey("");
+      setActivationOpened(false);
+    } else {
+      setActivationError(response.error || "激活密钥无效");
+    }
+    setActivating(false);
   };
 
   const appendFiles = (paths: string[]) => {
@@ -313,6 +433,26 @@ function App() {
     setPasswordPromptOpened(false);
     setResults([]);
     setTaskProgress({});
+    setError("");
+  };
+
+  const removeTask = (file: string) => {
+    if (busy) return;
+    setFiles((current) => current.filter((item) => item !== file));
+    setResults((current) => current.filter((item) => item.file !== file));
+    setTaskProgress((current) => {
+      const next = { ...current };
+      delete next[file];
+      return next;
+    });
+    const nextPasswords = { ...sourcePasswordsRef.current };
+    delete nextPasswords[file];
+    sourcePasswordsRef.current = nextPasswords;
+    setSourcePasswords(nextPasswords);
+    if (processPasswordRequest?.file === file) {
+      setProcessPasswordRequest(null);
+      setPasswordPromptOpened(false);
+    }
     setError("");
   };
 
@@ -674,6 +814,8 @@ function App() {
       },
     });
 
+    if (response.activationState) setActivationState(response.activationState);
+
     if (!response.ok) {
       setError(response.error || "处理失败");
       setTaskProgress((current) => Object.fromEntries(Object.entries(current).map(([file, progress]) => [
@@ -702,6 +844,79 @@ function App() {
 
   return (
     <MantineProvider defaultColorScheme="dark" theme={{ primaryColor: "teal", radius: { md: "8px", lg: "8px" } }}>
+      <Modal
+        opened={activationOpened}
+        onClose={() => !activating && setActivationOpened(false)}
+        title="软件激活"
+        centered
+        closeOnClickOutside={!activating}
+        closeOnEscape={!activating}
+      >
+        <Stack gap="sm">
+          <Text size="sm" c="dimmed">
+            将机器码提供给店家，将店家提供的永久激活密钥后粘贴到下方进行激活，激活过程无需联网(一个订单只支持激活一台电脑，一机一码)。
+          </Text>
+          <TextInput
+            label="本机机器码"
+            value={activationState?.machineCode || "正在读取硬件信息..."}
+            readOnly
+            rightSectionWidth={92}
+            rightSection={
+              <Button size="compact-xs" variant="subtle" onClick={() => void copyMachineCode()} disabled={!activationState?.machineCode}>
+                {machineCodeCopied ? "已复制" : "复制机器码"}
+              </Button>
+            }
+          />
+          <Textarea
+            label="永久激活密钥"
+            placeholder="粘贴卖家提供的激活密钥"
+            value={activationKey}
+            onChange={(event) => setActivationKey(event.currentTarget.value)}
+            autosize
+            minRows={3}
+            maxRows={6}
+            error={activationError || undefined}
+            disabled={activating}
+          />
+          <Text size="xs" c="dimmed">
+            未激活可导出 {activationState?.trialLimit ?? 3} 个文件，当前剩余 {trialRemaining} 个；永久激活后不再限制。
+          </Text>
+          <Group justify="flex-end">
+            <Button variant="subtle" color="gray" onClick={() => setActivationOpened(false)} disabled={activating}>取消</Button>
+            <Button leftSection={<KeyRound size={16} />} onClick={() => void submitActivation()} loading={activating} disabled={!activationKey.trim()}>
+              验证并永久激活
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
+      <Modal
+        opened={announcementOpened}
+        onClose={closeAnnouncement}
+        title={announcement?.title || "公告发布"}
+        centered
+        size="min(640px, calc(100vw - 32px))"
+      >
+        <Stack gap="sm">
+          {announcement?.publishedAt && (
+            <Text size="xs" c="dimmed">发布于 {announcement.publishedAt}</Text>
+          )}
+          {announcementLoading ? (
+            <Text size="sm" c="dimmed">正在加载公告...</Text>
+          ) : announcementError ? (
+            <Text size="sm" c="red">{announcementError}</Text>
+          ) : announcement ? (
+            <Text size="sm" style={{ whiteSpace: "pre-line" }}>{announcement.content}</Text>
+          ) : (
+            <Text size="sm" c="dimmed">暂无公告</Text>
+          )}
+          <Checkbox
+            label="不再显示（15天）"
+            checked={announcementDismissedChecked}
+            onChange={(event) => setAnnouncementDismissedChecked(event.currentTarget.checked)}
+            disabled={announcementLoading || Boolean(announcementError)}
+          />
+        </Stack>
+      </Modal>
       <Modal
         opened={passwordPromptOpened}
         onClose={cancelPasswordPrompt}
@@ -988,6 +1203,38 @@ function App() {
           {updateInfo?.publishedAt && <Text size="xs" c="dimmed">发布时间：{updateInfo.publishedAt}</Text>}
         </Stack>
       </Modal>
+      <Menu
+        opened={Boolean(taskContextMenu)}
+        onClose={() => setTaskContextMenu(null)}
+        position="bottom-start"
+        width={160}
+        withinPortal
+      >
+        <Menu.Target>
+          <div
+            style={{
+              position: "fixed",
+              left: taskContextMenu?.x ?? 0,
+              top: taskContextMenu?.y ?? 0,
+              width: 0,
+              height: 0,
+            }}
+          />
+        </Menu.Target>
+        <Menu.Dropdown>
+          <Menu.Item
+            color="red"
+            leftSection={<Trash2 size={14} />}
+            disabled={busy}
+            onClick={() => {
+              if (taskContextMenu) removeTask(taskContextMenu.file);
+              setTaskContextMenu(null);
+            }}
+          >
+            删除此任务
+          </Menu.Item>
+        </Menu.Dropdown>
+      </Menu>
       <AppShell header={{ height: 64 }} padding="sm">
         <AppShell.Header className="app-header">
           <Group h="100%" px="lg" justify="space-between">
@@ -997,7 +1244,7 @@ function App() {
               </ThemeIcon>
               <div>
                 <Group gap={8} align="center">
-                  <Title order={3}>{appInfo.name || "PDF Guard Remover"}</Title>
+                  <Title order={3}>{appInfo.name || "PDF去权限批量处理工具"}</Title>
                   {appInfo.version && (
                     <Badge size="sm" variant="light" color="gray">
                       v{appInfo.version}
@@ -1034,7 +1281,7 @@ function App() {
                     leftSection={<DownloadCloud size={14} />}
                     rightSection={<ChevronDown size={13} />}
                   >
-                    网盘更新下载
+                    更新下载
                   </Button>
                 </Menu.Target>
                 <Menu.Dropdown>
@@ -1045,12 +1292,42 @@ function App() {
                   ))}
                 </Menu.Dropdown>
               </Menu>
-              <Button size="xs" variant="subtle" color="gray" leftSection={<FileText size={14} />} onClick={() => pdfTool.openLog()}>
-                打开日志
+              <Button
+                size="xs"
+                variant="subtle"
+                color="gray"
+                leftSection={<Megaphone size={14} />}
+                onClick={() => void openAnnouncement()}
+              >
+                公告发布
               </Button>
-              <Button size="xs" variant="subtle" color="gray" leftSection={<Info size={14} />} onClick={() => setChangelogOpened(true)}>
-                更新日志
+              <Button
+                size="xs"
+                variant="subtle"
+                color={isBlacklisted ? "red" : "gray"}
+                leftSection={activationState?.activated && !isBlacklisted ? <ShieldCheck size={14} className="rainbow-icon" /> : <KeyRound size={14} />}
+                onClick={() => setActivationOpened(true)}
+                disabled={Boolean(activationState?.activated) || isBlacklisted}
+                className={activationState?.activated && !isBlacklisted ? "rainbow-active-button" : undefined}
+              >
+                {activationState
+                  ? isBlacklisted
+                    ? "设备已封禁"
+                    : activationState.activated
+                      ? <span className="rainbow-text">已永久激活</span>
+                      : "软件激活"
+                  : "读取中..."}
               </Button>
+              {isBlacklisted && (
+                <Badge size="sm" variant="light" color="red">
+                  禁止使用
+                </Badge>
+              )}
+              {!isBlacklisted && !activationState?.activated && activationState && (
+                <Badge size="sm" variant="light" color={trialRemaining ? "yellow" : "red"}>
+                  试用剩余 {trialRemaining} 个
+                </Badge>
+              )}
               <Badge variant="light" color="teal" leftSection={<ShieldCheck size={14} />}>
                 本地处理
               </Badge>
@@ -1197,10 +1474,20 @@ function App() {
                   </Stack>
 
                   <Stack gap={4} align="center">
-                    <Button leftSection={<Play size={17} />} onClick={run} disabled={!canRun} loading={busy}>
-                      开始处理
+                    <Button
+                      leftSection={<Play size={17} />}
+                      onClick={run}
+                      disabled={!canRun}
+                      loading={busy}
+                      style={{ minWidth: 184 }}
+                    >
+                      {busy ? `开始处理 ${Math.round(progressPercent)}%` : "开始处理"}
                     </Button>
-                    {!canRun && <Text size="xs" c="dimmed">{runBlockedMessage}</Text>}
+                    {!canRun && (
+                      <Text size="xs" c={runBlockedMessage === "未激活版本的 3 个文件导出额度已用完，请先激活软件" ? "red" : "dimmed"}>
+                        {runBlockedMessage}
+                      </Text>
+                    )}
                   </Stack>
                 </Stack>
               </section>
@@ -1249,12 +1536,12 @@ function App() {
                     </Alert>
                   )}
                   <div className="table-wrap">
-                    <Table highlightOnHover verticalSpacing="sm">
+                    <Table highlightOnHover verticalSpacing="sm" layout="fixed" className="task-table">
                       <Table.Thead>
                         <Table.Tr>
-                          <Table.Th>文件</Table.Th>
-                          <Table.Th>状态</Table.Th>
-                          <Table.Th>输出</Table.Th>
+                          <Table.Th className="task-file-cell">文件</Table.Th>
+                          <Table.Th className="task-status-cell">状态</Table.Th>
+                          <Table.Th className="task-output-cell">输出</Table.Th>
                         </Table.Tr>
                       </Table.Thead>
                       <Table.Tbody>
@@ -1271,17 +1558,29 @@ function App() {
                           const result = results.find((item) => item.file === file);
                           const progress = taskProgress[file];
                           return (
-                            <Table.Tr key={file}>
-                              <Table.Td>
-                                <Text fw={600}>{fileName(file)}</Text>
+                            <Table.Tr
+                              key={file}
+                              onContextMenu={(event) => {
+                                event.preventDefault();
+                                setTaskContextMenu({
+                                  x: Math.min(event.clientX, Math.max(0, window.innerWidth - 180)),
+                                  y: Math.min(event.clientY, Math.max(0, window.innerHeight - 130)),
+                                  file,
+                                });
+                              }}
+                            >
+                              <Table.Td className="task-file-cell">
+                                <Tooltip label={file} openDelay={350}>
+                                  <Text fw={600} className="task-file-name">{fileName(file)}</Text>
+                                </Tooltip>
                                 <Text size="xs" c="dimmed" className="path-text">
                                   {file}
                                 </Text>
                               </Table.Td>
-                              <Table.Td>
+                              <Table.Td className="task-status-cell">
                                 {result ? (
                                   <Badge color={result.ok ? "teal" : "red"} variant="light">
-                                    {result.message}
+                                    {result.ok ? "成功" : result.message}
                                   </Badge>
                                 ) : progress?.status === "processing" ? (
                                   <Badge color="cyan" variant="light">
@@ -1297,7 +1596,7 @@ function App() {
                                   </Badge>
                                 )}
                               </Table.Td>
-                              <Table.Td>
+                              <Table.Td className="task-output-cell">
                                 {result?.ok ? (
                                   <Button size="compact-sm" variant="subtle" onClick={() => pdfTool.openPath(result.output)}>
                                     打开文件

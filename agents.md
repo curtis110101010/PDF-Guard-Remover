@@ -340,3 +340,91 @@
 - 解决方案：先用 PyMuPDF 无加密修复写出，再用 pypdf 识别标准及自定义签名字段；优先把 `/AP /N` 外观压入页面内容，失败时转换为普通 Stamp Annotation；随后移除签名字段、`/SigFlags` 和 `/Perms`，保留非签名表单字段。
 - 关键代码：`scripts/pdf_worker.py` 的 `remove_signature_lock`、`remove_signature_certification`、`signature_appearance_stream`、`convert_signature_to_stamp`、`remove_edit_lock`。
 - 标签：PDF、数字签名、签章外观、SM2、Widget、Appearance Stream、DocMDP、pypdf、PyMuPDF
+
+### Electron 离线永久激活与三文件试用限制
+
+- 问题：软件需要离线销售激活，买家提供机器码后由卖家生成永久密钥；未激活用户只能累计导出 3 个文件。
+- 原因：把对称密钥或生成算法直接放入客户端会使激活码容易伪造；仅在前端禁用按钮也可以绕过，试用额度必须由主进程持久化并强制检查。
+- 解决方案：机器码由主板 SN、CPU ProcessorId 和物理有线网卡 MAC 归一化后进行 SHA-256 摘要；卖家侧使用独立保存的 Ed25519 私钥签名永久许可证，客户端只内置公钥验证。主进程在调用 PDF worker 前检查累计额度，只按成功输出计数；激活后永久解除限制。私钥保存在项目外，不进入 Git 和安装包。
+- 关键代码：`electron/activation.cjs` 的 `machineIdentity`、`verifyLicenseKey`、`createActivationManager`；`electron/main.cjs` 的激活 IPC 和 `pdf:process` 限额；`tools/activation-key-generator.cjs`；`src/main.tsx` 的激活弹窗与状态按钮。
+- 标签：Electron、离线激活、机器码、Ed25519、试用限制、主板序列号、CPU、MAC、许可证
+
+### 注册机打包为独立 Windows EXE
+
+- 问题：卖家侧激活密钥生成器只有 Node 脚本和 bat 包装，换机器使用时依赖本地 Node 环境。
+- 原因：`pkg` 远程基础运行时缓存不稳定，失败后会尝试本地源码构建并依赖额外的 `patch` 工具；注册机只需要内置 Node 运行时和本地私钥读取能力。
+- 解决方案：改用 Node SEA 生成单文件 exe：先创建 SEA blob，再复制当前 `node.exe`，最后用 `postject` 注入 `NODE_SEA_BLOB`；中文 bat 优先调用 `build/activation-key-generator.exe`，不存在时回退到 Node 脚本。
+- 关键代码：`tools/build-activation-keygen-exe.cjs`；`package.json` 的 `build:activation-keygen`；`生成激活密钥.bat`。
+- 标签：Node.js、SEA、postject、注册机、离线激活、Windows、EXE
+
+### 注册机增加独立 UI 窗口
+
+- 问题：命令行注册机不方便日常给买家生成激活码，需要一个可双击、有输入框和复制能力的界面程序。
+- 原因：卖家侧生成密钥仍要读取项目外私钥，不能把私钥打入客户端；electron-builder portable 在当前环境卡在 Electron 解压组装阶段。
+- 解决方案：新增轻量 Electron 注册机 UI，复用 `activation-key-generator.cjs` 的签名逻辑；构建脚本手工复制 Electron runtime 到 `build/activation-keygen-ui`，写入 `resources/app` 并把 `electron.exe` 改名为 `PDF Guard Remover 注册机.exe`；bat 无参数时优先打开 UI，有机器码参数时继续走命令行生成。
+- 关键代码：`tools/activation-keygen-ui/main.cjs`、`preload.cjs`、`index.html`、`renderer.js`；`tools/build-activation-keygen-ui.cjs`；`package.json` 的 `build:activation-keygen-ui`；`生成激活密钥.bat`。
+- 标签：Electron、注册机、UI、离线激活、私钥、Windows、EXE
+
+### Windows BAT 使用 LF 换行导致命令拆坏
+
+- 问题：运行 `生成激活密钥.bat` 时提示 `'al' is not recognized`、`'KEYGEN_UI_EXE' is not recognized`，无法打开注册机 UI。
+- 原因：bat 文件被保存为仅 LF 换行，`cmd.exe` 未按预期逐行解析；同时 UI exe 文件名含中文，增加批处理路径解析的不确定性。
+- 解决方案：将 bat 文件保存为 UTF-8 无 BOM + CRLF 换行；UI 注册机 exe 改为纯英文文件名 `PDF-Guard-Remover-Keygen.exe`，bat 无参数时启动 UI，有机器码参数时继续调用命令行注册机。
+- 关键代码：`生成激活密钥.bat`；`tools/build-activation-keygen-ui.cjs` 的 `appExeName`。
+- 标签：Windows、BAT、CRLF、cmd、Electron、注册机、路径
+
+### 激活文件双位置互相恢复备份
+
+- 问题：激活文件或试用计数只存一份时，应用数据目录被清理、迁移或损坏后会丢失激活状态或试用状态。
+- 原因：Electron `userData` 目录是单点持久化位置；Windows/macOS 上用户清理软件数据时可能只清掉其中一个目录。
+- 解决方案：主位置继续使用 Electron `userData`；Windows 备份到 `%LOCALAPPDATA%\\PDF Guard Remover\\activation-backup`，macOS 备份到 `~/Library/Preferences/PDF Guard Remover Activation`；读取 license 时任一位置有效就同步恢复到全部位置，读取 trial 时选择已使用次数更大的有效记录并回写两边，避免用旧备份重置试用额度。
+- 关键代码：`electron/activation.cjs` 的 `activationBackupDir`、`activationPaths`、`readLicense`、`readTrial`、`syncJsonToPaths`。
+- 标签：Electron、离线激活、持久化、备份恢复、Windows、macOS、试用限制
+
+### GitHub 远程机器码黑名单
+
+- 问题：需要在软件启动时静默检查某台电脑是否被封禁，并在命中后阻止继续处理 PDF。
+- 原因：离线永久激活只能验证密钥签名，无法撤销已经发出的某台机器授权；必须增加远程吊销列表作为启动时的补充校验。
+- 解决方案：主进程启动后用 `net.fetch` 访问 GitHub raw 黑名单文件，默认地址为 `https://curtis110101010.github.io/PDF-Guard-Remover-Update/machine-codes.txt`；支持一行一个机器码的 txt 或 JSON 列表，统一规范化后匹配当前机器码；网络失败只写日志不打扰用户，命中黑名单时通过 IPC 更新前端状态并在 `pdf:process` 主进程入口强制拦截。
+- 关键代码：`electron/main.cjs` 的 `MACHINE_BLACKLIST_URL`、`fetchMachineBlacklist`、`normalizeBlacklistMachineCodes`、`getActivationStateWithBlacklist`；`electron/preload.cjs` 的 `onActivationStateChanged`；`src/main.tsx` 的封禁状态禁用；`docs/machine-codes-blacklist.example.txt`。
+- 标签：Electron、GitHub、机器码、黑名单、远程封禁、离线激活、吊销列表
+
+### 导出未定义函数导致 Electron 主进程启动崩溃
+
+- 问题：软件启动时报 `ReferenceError: normalizeMachineCode is not defined`，主进程弹出 JavaScript error。
+- 原因：黑名单逻辑在 `electron/main.cjs` 中从 `activation.cjs` 引入 `normalizeMachineCode`，但 `activation.cjs` 只在 `module.exports` 中导出了该名字，没有实际定义函数；`node --check` 只能检查语法，不能发现 CommonJS 导出未定义变量。
+- 解决方案：在 `electron/activation.cjs` 中补充 `normalizeMachineCode` 实现，并用 `require('./electron/activation.cjs')` 做模块加载验证；Electron 主进程类文件需要用 Electron 运行时启动验证，不能用普通 Node 直接 require。
+- 关键代码：`electron/activation.cjs` 的 `normalizeMachineCode` 和 `module.exports`。
+- 标签：Electron、CommonJS、ReferenceError、主进程、启动崩溃、黑名单
+
+### 启动时黑名单网络请求阻塞激活状态显示
+
+- 问题：已永久激活的软件启动后顶部先显示“软件激活”，等几秒才变“已永久激活”。
+- 原因：`activation:get-state` 会先等待远程黑名单请求完成（最多 8 秒），期间界面还没有拿到激活状态，按钮按未激活渲染。
+- 解决方案：激活状态改为立即返回本地 license/trial；黑名单改为主进程后台异步刷新，完成后通过 `activation:state-changed` 推送；`pdf:process` 处理前仍等待黑名单检查完成，封禁拦截不失效；前端在状态未加载完成时显示“读取中...”。
+- 关键代码：`electron/main.cjs` 的 `getActivationStateWithBlacklist`、`refreshMachineBlacklist`、`pdf:process`；`src/main.tsx` 顶部激活按钮文案。
+- 标签：Electron、黑名单、激活状态、启动延迟、异步、IPC
+
+### 黑名单机器码误以 # 注释导致不封禁
+
+- 问题：用户把机器码加到 `machine-codes.txt` 后软件仍显示未封禁。
+- 原因：机器码行以 `#` 开头，被解析器当注释忽略；`raw.githubusercontent.com` 对旧版本有边缘缓存，GitHub Pages/jsDelivr 返回新内容更快。
+- 解决方案：黑名单文件取消机器码行的 `#`；软件默认黑名单地址改用 GitHub Pages URL，并保留 query 时间戳防缓存。
+- 关键代码：`electron/main.cjs` 的 `MACHINE_BLACKLIST_URL`；`PDF-Guard-Remover-Update/machine-codes.txt`。
+- 标签：GitHub、黑名单、机器码、注释、缓存、GitHub Pages
+
+### 黑名单断网重启绕过
+
+- 问题：被封禁用户断网后重新打开软件，可能恢复为未封禁状态。
+- 原因：黑名单状态只存在内存，启动时网络请求失败会按 `blacklisted: false` 处理，属于 fail-open。
+- 解决方案：联网确认命中封禁后，把 `machine-code + checkedAt` 写入多位置缓存并互相镜像；Windows 写用户数据目录和 `%ProgramData%\\PDF Guard Remover`，macOS 写用户数据目录、`/Library/Application Support/PDF Guard Remover` 和用户 `Library/Application Support`，另尝试软件所在目录；读取时按最新 `checkedAt` 裁决并恢复到全部位置；联网成功且未命中时写入更新的“未封禁”标记，避免旧封禁缓存误判；`pdf:process` 处理前仍等待黑名单刷新完成。
+- 关键代码：`electron/main.cjs` 的 `machineBlacklistCachePaths`、`readMachineBlacklistCache`、`writeMachineBlacklistCache`、`applyCachedMachineBlacklist`、`fetchMachineBlacklist`、`getActivationStateWithBlacklist`。
+- 标签：Electron、黑名单、断网、本地缓存、封禁绕过、fail-closed
+
+### Edge One 明文注册机
+
+- 问题：注册机要部署到 Edge One，不能加载本地私钥，且不需要签名，直接由机器码生成可激活的永久密钥。
+- 原因：原激活使用 Ed25519 签名，私钥无法安全放在公开静态页面；用户最终选择明文方案，接受可被网页源码复刻的风险。
+- 解决方案：`activation-keygen-standalone.html` 生成 `PLAIN1.<base64url(payload)>` 明文密钥，payload 为 `{v:2, product, machineCode, license:"permanent"}`；软件端 `verifyLicenseKey` 同时兼容旧签名密钥和 `PLAIN1` 明文密钥。明文密钥可被公开网页逻辑复刻，防伪能力弱于签名密钥。
+- 关键代码：`tools/activation-keygen-standalone.html`；`electron/activation.cjs` 的 `PLAIN_LICENSE_PREFIX`、`verifyLicenseKey`。
+- 标签：注册机、明文密钥、Edge One、HTML、激活校验

@@ -1,0 +1,8 @@
+# GitHub 黑名单文件示例：一行一个机器码，支持 # 注释。
+# 默认软件会读取：
+# https://curtis110101010.github.io/PDF-Guard-Remover-Update/machine-codes.txt
+#
+# 机器码大小写和横杠不敏感，下面两种写法等价。
+
+0123-4567-89AB-CDEF-0123-4567-89AB-CDEF
+0123456789abcdef0123456789abcdef

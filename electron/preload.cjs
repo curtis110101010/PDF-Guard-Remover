@@ -28,7 +28,17 @@ contextBridge.exposeInMainWorld("pdfTool", {
   openLog: () => ipcRenderer.invoke("logs:open"),
   getLogPath: () => ipcRenderer.invoke("logs:path"),
   getAppInfo: () => ipcRenderer.invoke("app:get-info"),
+  getActivationState: () => ipcRenderer.invoke("activation:get-state"),
+  activateLicense: (licenseKey) => ipcRenderer.invoke("activation:activate", licenseKey),
+  onActivationStateChanged: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("activation:state-changed", listener);
+    return () => ipcRenderer.removeListener("activation:state-changed", listener);
+  },
   getUpdateMetadata: (force = false) => ipcRenderer.invoke("update:metadata", force),
+  getAnnouncement: () => ipcRenderer.invoke("announcement:get"),
+  getAnnouncementDismissal: () => ipcRenderer.invoke("announcement:dismissal:get"),
+  setAnnouncementDismissal: (dismissedUntil) => ipcRenderer.invoke("announcement:dismissal:set", dismissedUntil),
   checkPdfPassword: (file, sourcePassword = "") => ipcRenderer.invoke("pdf:check-password", { file, sourcePassword }),
   previewPdf: (file, sourcePassword, page = 0) => ipcRenderer.invoke("pdf:preview", { file, sourcePassword, page }),
   previewPdfRegion: (file, sourcePassword, page, scale, clip) => ipcRenderer.invoke("pdf:preview-region", {

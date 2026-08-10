@@ -1,13 +1,19 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell, net } = require("electron");
+const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
 const fs = require("fs");
+const { createActivationManager, normalizeMachineCode } = require("./activation.cjs");
 
 const isDev = !app.isPackaged;
 let mainWindow;
 let logPath;
 const UPDATE_METADATA_URL = "https://curtis110101010.github.io/PDF-Guard-Remover-Update/update.json";
 const UPDATE_METADATA_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+const ANNOUNCEMENT_URL = "https://curtis110101010.github.io/PDF-Guard-Remover-Update/announcement.json";
+const MACHINE_BLACKLIST_URL = process.env.PDF_GUARD_MACHINE_BLACKLIST_URL
+  || "https://curtis110101010.github.io/PDF-Guard-Remover-Update/machine-codes.txt";
 
 function getLogPath() {
   if (!logPath) {
@@ -27,6 +33,98 @@ function appendLog(scope, data) {
   fs.appendFileSync(getLogPath(), `${line}\n`, "utf8");
 }
 
+const activationManager = createActivationManager({
+  getUserDataPath: () => app.getPath("userData"),
+  log: appendLog,
+});
+let reservedTrialExports = 0;
+let machineBlacklistState = {
+  checkedAt: 0,
+  source: "none",
+  blacklisted: false,
+  reason: "",
+};
+
+function uniqueFilePaths(paths) {
+  const seen = new Set();
+  return paths.filter((filePath) => {
+    const normalized = path.normalize(filePath).toLowerCase();
+    if (seen.has(normalized)) return false;
+    seen.add(normalized);
+    return true;
+  });
+}
+
+function machineBlacklistCachePaths() {
+  const fileName = "machine-blacklist-cache.json";
+  const paths = [path.join(app.getPath("userData"), fileName)];
+  if (process.platform === "win32") {
+    const programData = process.env.ProgramData || path.join(process.env.SystemDrive || "C:", "ProgramData");
+    paths.push(path.join(programData, "PDF Guard Remover", fileName));
+  } else if (process.platform === "darwin") {
+    paths.push(path.join("/", "Library", "Application Support", "PDF Guard Remover", fileName));
+    paths.push(path.join(os.homedir(), "Library", "Application Support", "PDF Guard Remover", fileName));
+  } else {
+    paths.push(path.join("/", "var", "lib", "pdf-guard-remover", fileName));
+  }
+  paths.push(path.join(path.dirname(process.execPath), fileName));
+  return uniqueFilePaths(paths);
+}
+
+function readMachineBlacklistCache() {
+  const paths = machineBlacklistCachePaths();
+  let bestValue = null;
+  for (const filePath of paths) {
+    try {
+      const value = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (!value || typeof value.blacklisted !== "boolean") continue;
+      if (!bestValue || Number(value.checkedAt || 0) > Number(bestValue.checkedAt || 0)) {
+        bestValue = value;
+      }
+    } catch {
+      // Try the paired cache locations before treating the blacklist cache as absent.
+    }
+  }
+  if (!bestValue) return null;
+  for (const targetPath of paths) {
+    try {
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      fs.writeFileSync(targetPath, JSON.stringify(bestValue), "utf8");
+    } catch {
+      // Mirroring to a read-only location is optional; reads continue from any valid copy.
+    }
+  }
+  return bestValue.blacklisted ? bestValue : null;
+}
+
+function writeMachineBlacklistCache(machineCode, checkedAt, blacklisted = true) {
+  const value = { machineCode, checkedAt, blacklisted: Boolean(blacklisted) };
+  let wroteAny = false;
+  for (const filePath of machineBlacklistCachePaths()) {
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, JSON.stringify(value), "utf8");
+      wroteAny = true;
+    } catch (error) {
+      appendLog("activation:blacklist-cache-write-error", { path: filePath, message: error.message });
+    }
+  }
+  return wroteAny;
+}
+
+
+function applyCachedMachineBlacklist(machineCode) {
+  const cached = readMachineBlacklistCache();
+  if (cached && cached.machineCode === machineCode && cached.blacklisted) {
+    machineBlacklistState = {
+      checkedAt: Number(cached.checkedAt) || Date.now(),
+      source: "cache",
+      blacklisted: true,
+      reason: "当前机器码已被远程封禁",
+    };
+  }
+  return machineBlacklistState;
+}
 function maskPayload(payload) {
   const sourcePasswords = payload.options?.sourcePasswords || {};
   return {
@@ -37,6 +135,110 @@ function maskPayload(payload) {
       sourcePasswords: Object.fromEntries(Object.keys(sourcePasswords).map((file) => [file, "***"])),
     },
   };
+}
+
+function normalizeBlacklistMachineCodes(value) {
+  const codes = [];
+  const addCode = (candidate) => {
+    const normalized = normalizeMachineCode(candidate);
+    if (/^(?:[0-9A-F]{4}-){7}[0-9A-F]{4}$/.test(normalized)) codes.push(normalized);
+  };
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string") addCode(item);
+      else if (item && typeof item === "object") addCode(item.machineCode || item.code || item.id);
+    }
+    return new Set(codes);
+  }
+  if (value && typeof value === "object") {
+    const list = value.machineCodes || value.blacklist || value.blocked || value.codes;
+    if (Array.isArray(list)) return normalizeBlacklistMachineCodes(list);
+  }
+  if (typeof value === "string") {
+    for (const line of value.split(/\r?\n/)) {
+      const trimmed = line.replace(/#.*/, "").trim();
+      if (trimmed) addCode(trimmed);
+    }
+  }
+  return new Set(codes);
+}
+
+async function fetchMachineBlacklist(machineCode) {
+  const now = Date.now();
+  try {
+    const response = await net.fetch(`${MACHINE_BLACKLIST_URL}?t=${now}`, {
+      headers: { Accept: "text/plain, application/json", "Cache-Control": "no-cache" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) throw new Error(`黑名单服务返回 ${response.status}`);
+    const contentType = response.headers.get("content-type") || "";
+    const body = await response.text();
+    let parsed = body;
+    if (contentType.includes("json") || body.trim().startsWith("{") || body.trim().startsWith("[")) {
+      parsed = JSON.parse(body);
+    }
+    const blacklist = normalizeBlacklistMachineCodes(parsed);
+    machineBlacklistState = {
+      checkedAt: now,
+      source: "network",
+      blacklisted: blacklist.has(machineCode),
+      reason: blacklist.has(machineCode) ? "当前机器码已被远程封禁" : "",
+    };
+    if (machineBlacklistState.blacklisted) {
+      writeMachineBlacklistCache(machineCode, now);
+    } else {
+      writeMachineBlacklistCache(machineCode, now, false);
+    }
+    appendLog("activation:blacklist", {
+      source: "network",
+      blacklisted: machineBlacklistState.blacklisted,
+      count: blacklist.size,
+    });
+  } catch (error) {
+    machineBlacklistState = {
+      checkedAt: now,
+      source: "error",
+      blacklisted: applyCachedMachineBlacklist(machineCode).blacklisted,
+      reason: applyCachedMachineBlacklist(machineCode).blacklisted ? "当前机器码已被远程封禁" : "",
+    };
+    appendLog("activation:blacklist-error", { message: error.message });
+  }
+  return machineBlacklistState;
+}
+
+let blacklistRefreshPromise = null;
+
+async function getActivationStateWithBlacklist({ refreshBlacklist = false } = {}) {
+  const state = await activationManager.getState();
+  if (!machineBlacklistState.checkedAt) {
+    applyCachedMachineBlacklist(state.machineCode);
+  }
+  if (refreshBlacklist || !machineBlacklistState.checkedAt) {
+    void refreshMachineBlacklist();
+  }
+  return {
+    ...state,
+    blacklisted: machineBlacklistState.blacklisted,
+    blacklistCheckedAt: machineBlacklistState.checkedAt,
+    blacklistSource: machineBlacklistState.source,
+    blacklistReason: machineBlacklistState.reason,
+  };
+}
+
+function refreshMachineBlacklist() {
+  if (blacklistRefreshPromise) return blacklistRefreshPromise;
+  blacklistRefreshPromise = (async () => {
+    const state = await activationManager.getState();
+    await fetchMachineBlacklist(state.machineCode);
+    const refreshed = await getActivationStateWithBlacklist();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("activation:state-changed", refreshed);
+    }
+  })().finally(() => {
+    blacklistRefreshPromise = null;
+  });
+  return blacklistRefreshPromise;
 }
 
 function getUpdateMetadataCachePath() {
@@ -133,6 +335,67 @@ async function getUpdateMetadata(force = false) {
   }
 }
 
+function normalizeAnnouncement(value) {
+  if (!value || typeof value !== "object") throw new Error("公告格式无效");
+  const title = typeof value.title === "string" ? value.title.trim() : "";
+  const content = typeof value.content === "string" ? value.content.trim() : "";
+  if (!title || !content) throw new Error("公告内容不完整");
+  return {
+    title,
+    content,
+    publishedAt: typeof value.publishedAt === "string" ? value.publishedAt : "",
+    updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : "",
+  };
+}
+
+async function getAnnouncement() {
+  try {
+    const response = await net.fetch(`${ANNOUNCEMENT_URL}?t=${Date.now()}`, {
+      headers: { Accept: "application/json", "Cache-Control": "no-cache" },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) throw new Error(`公告服务返回 ${response.status}`);
+    const announcement = normalizeAnnouncement(await response.json());
+    appendLog("announcement:fetch", { title: announcement.title });
+    return { ok: true, ...announcement };
+  } catch (error) {
+    appendLog("announcement:fetch-error", { message: error.message });
+    return { ok: false, message: "暂时无法获取公告" };
+  }
+}
+
+function announcementDismissPath() {
+  return path.join(app.getPath("userData"), "announcement-dismiss.json");
+}
+
+function getAnnouncementDismissal() {
+  try {
+    const value = JSON.parse(fs.readFileSync(announcementDismissPath(), "utf8"));
+    if (value && typeof value.dismissedUntil === "string") {
+      return { ok: true, dismissedUntil: value.dismissedUntil };
+    }
+  } catch {
+    // Missing or invalid dismissal data means auto-show is allowed.
+  }
+  return { ok: true, dismissedUntil: "" };
+}
+
+function setAnnouncementDismissal(_event, dismissedUntil) {
+  const normalized = typeof dismissedUntil === "string" ? dismissedUntil : "";
+  try {
+    const targetPath = announcementDismissPath();
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    fs.writeFileSync(
+      targetPath,
+      JSON.stringify({ dismissedUntil: normalized, updatedAt: new Date().toISOString() }, null, 2),
+      "utf8",
+    );
+    return { ok: true, dismissedUntil: normalized };
+  } catch (error) {
+    appendLog("announcement:dismiss-write-error", { message: error.message });
+    return { ok: false, message: "保存公告显示设置失败" };
+  }
+}
 function createWindow() {
   const win = new BrowserWindow({
     width: 1280,
@@ -140,7 +403,7 @@ function createWindow() {
     useContentSize: true,
     minWidth: 960,
     minHeight: 720,
-    title: "PDF Guard Remover",
+    title: "PDF去权限批量处理工具",
     backgroundColor: "#101113",
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -161,6 +424,7 @@ function createWindow() {
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
   createWindow();
+  void refreshMachineBlacklist();
 });
 
 app.on("window-all-closed", () => {
@@ -218,11 +482,25 @@ ipcMain.handle("logs:open", async () => {
 ipcMain.handle("logs:path", () => getLogPath());
 
 ipcMain.handle("app:get-info", () => ({
-  name: app.getName(),
+  name: "PDF去权限批量处理工具",
   version: app.getVersion(),
 }));
 
+ipcMain.handle("activation:get-state", async () => getActivationStateWithBlacklist());
+
+ipcMain.handle("activation:activate", async (_event, licenseKey) => {
+  const response = await activationManager.activate(licenseKey);
+  return {
+    ...response,
+    state: response.state ? await getActivationStateWithBlacklist() : response.state,
+  };
+});
+
 ipcMain.handle("update:metadata", async (_event, force) => getUpdateMetadata(Boolean(force)));
+
+ipcMain.handle("announcement:get", getAnnouncement);
+ipcMain.handle("announcement:dismissal:get", getAnnouncementDismissal);
+ipcMain.handle("announcement:dismissal:set", setAnnouncementDismissal);
 
 function parseWorkerResponse(stdout) {
   const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -407,24 +685,61 @@ ipcMain.handle("pdf:analyze-watermark-colors", async (_event, payload) => runPdf
 }, "pdf-analyze-watermark-colors"));
 
 ipcMain.handle("pdf:process", async (_event, payload) => {
-  return runPdfWorker(
-    { ...payload, streamProgress: true },
-    "pdf",
-    (progress) => {
-      if (!_event.sender.isDestroyed()) _event.sender.send("pdf:progress", progress);
-    },
-    (request) => requestProcessPassword(_event.sender, request),
-  );
+  const requestedFiles = Array.isArray(payload?.files) ? payload.files : [];
+  await refreshMachineBlacklist();
+  const activationState = await getActivationStateWithBlacklist();
+  if (activationState.blacklisted) {
+    return {
+      ok: false,
+      error: activationState.blacklistReason || "当前设备已被封禁，无法继续处理 PDF",
+      items: [],
+      activationState,
+    };
+  }
+  let reservation = 0;
+  if (!activationState.activated) {
+    const available = Math.max(0, activationState.trialRemaining - reservedTrialExports);
+    if (requestedFiles.length > available) {
+      return {
+        ok: false,
+        error: available > 0
+          ? `未激活版本还可导出 ${available} 个文件，请减少本次任务数量或先激活软件`
+          : "未激活版本的 3 个文件导出额度已用完，请先激活软件",
+        items: [],
+        activationState,
+      };
+    }
+    reservation = requestedFiles.length;
+    reservedTrialExports += reservation;
+  }
+
+  try {
+    const result = await runPdfWorker(
+      { ...payload, streamProgress: true },
+      "pdf",
+      (progress) => {
+        if (!_event.sender.isDestroyed()) _event.sender.send("pdf:progress", progress);
+      },
+      (request) => requestProcessPassword(_event.sender, request),
+    );
+    const successfulExports = (result.items || []).filter((item) => item.ok && item.output).length;
+    const nextActivationState = activationState.activated
+      ? activationState
+      : await activationManager.recordExports(successfulExports).then(() => getActivationStateWithBlacklist());
+    return { ...result, activationState: nextActivationState };
+  } finally {
+    reservedTrialExports = Math.max(0, reservedTrialExports - reservation);
+  }
 });
 
 ipcMain.handle("update:check", async () => {
-  return { ok: false, message: "已关闭在线更新，请使用网盘更新下载" };
+  return { ok: false, message: "已关闭在线更新，请使用更新下载" };
 });
 
 ipcMain.handle("update:download", async () => {
-  return { ok: false, message: "已关闭在线下载更新，请使用网盘更新下载" };
+  return { ok: false, message: "已关闭在线下载更新，请使用更新下载" };
 });
 
 ipcMain.handle("update:install", () => {
-  return { ok: false, message: "已关闭在线安装更新，请使用网盘更新下载" };
+  return { ok: false, message: "已关闭在线安装更新，请使用更新下载" };
 });

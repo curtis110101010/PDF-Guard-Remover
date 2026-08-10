@@ -12,4 +12,5 @@ output/playwright/
 *.log
 .env
 tools/hashcat/
+tools/activation-private.pem
 tmp/hashcat-*.7z

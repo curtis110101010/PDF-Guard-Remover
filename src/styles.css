@@ -22,6 +22,40 @@ body {
     linear-gradient(135deg, #101113 0%, #17191d 58%, #111717 100%);
 }
 
+.rainbow-text {
+  background: linear-gradient(90deg, #ff4d4d, #ff8c1a, #f2d600, #36c65b, #19c6c6, #4d8cff, #a64dff, #ff4d4d);
+  background-size: 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  color: transparent;
+  animation: rainbow-marquee 2.6s linear infinite;
+}
+
+@keyframes rainbow-marquee {
+  to {
+    background-position: 200% center;
+  }
+}
+
+.rainbow-icon {
+  color: #ff4d4d;
+  animation: rainbow-hue 2.6s linear infinite;
+}
+
+@keyframes rainbow-hue {
+  to {
+    filter: hue-rotate(360deg);
+  }
+}
+
+.rainbow-active-button:disabled {
+  opacity: 1;
+  background-color: transparent !important;
+  --button-bg: transparent !important;
+  --button-hover: transparent !important;
+}
+
 .mantine-AppShell-main {
   height: calc(100vh - 64px);
   overflow: hidden;
@@ -118,6 +152,42 @@ body {
   border-radius: 8px;
 }
 
+.task-table {
+  width: 100%;
+  table-layout: fixed;
+}
+
+.task-file-cell {
+  width: 49%;
+  min-width: 0;
+}
+
+.task-status-cell {
+  width: 25%;
+  min-width: 140px;
+  text-align: center;
+}
+
+.task-output-cell {
+  width: 26%;
+  min-width: 0;
+}
+
+.task-file-name {
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.task-status-cell .mantine-Badge-root,
+.task-output-cell .mantine-Button-root {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .info-panel {
   flex: 0 0 auto;
   min-height: 0;
@@ -136,7 +206,7 @@ body {
 }
 
 .path-text {
-  max-width: 460px;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

@@ -47,6 +47,27 @@ interface PdfProcessResponse {
   ok: boolean;
   error?: string;
   items: PdfProcessItem[];
+  activationState?: ActivationState;
+}
+
+interface ActivationState {
+  activated: boolean;
+  permanent: boolean;
+  machineCode: string;
+  hardwareComplete: boolean;
+  trialLimit: number;
+  trialUsed: number;
+  trialRemaining: number;
+  blacklisted?: boolean;
+  blacklistCheckedAt?: number;
+  blacklistSource?: "none" | "network" | "error";
+  blacklistReason?: string;
+}
+
+interface ActivationResponse {
+  ok: boolean;
+  error?: string;
+  state: ActivationState;
 }
 
 interface PdfProcessProgress {
@@ -116,6 +137,21 @@ interface UpdateStatusPayload {
   };
 }
 
+interface AnnouncementResponse {
+  ok: boolean;
+  title?: string;
+  content?: string;
+  publishedAt?: string;
+  updatedAt?: string;
+  message?: string;
+}
+
+interface AnnouncementDismissalResponse {
+  ok: boolean;
+  dismissedUntil?: string;
+  message?: string;
+}
+
 interface UpdateMetadataResponse {
   ok: boolean;
   source?: "network" | "cache" | "stale-cache";
@@ -136,7 +172,13 @@ interface Window {
     openLog: () => Promise<string>;
     getLogPath: () => Promise<string>;
     getAppInfo: () => Promise<{ name: string; version: string }>;
+    getActivationState: () => Promise<ActivationState>;
+    activateLicense: (licenseKey: string) => Promise<ActivationResponse>;
+    onActivationStateChanged: (callback: (payload: ActivationState) => void) => () => void;
     getUpdateMetadata: (force?: boolean) => Promise<UpdateMetadataResponse>;
+    getAnnouncement: () => Promise<AnnouncementResponse>;
+    getAnnouncementDismissal: () => Promise<AnnouncementDismissalResponse>;
+    setAnnouncementDismissal: (dismissedUntil: string) => Promise<AnnouncementDismissalResponse>;
     checkPdfPassword: (file: string, sourcePassword?: string) => Promise<PdfPasswordCheckResponse>;
     previewPdf: (file: string, sourcePassword: string, page?: number) => Promise<PdfPreviewResponse>;
     previewPdfRegion: (

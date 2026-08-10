@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PDF Guard Remover 注册机</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+        background: #f6f7fb;
+        color: #1c2230;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+      }
+
+      .app {
+        display: grid;
+        gap: 18px;
+        max-width: 760px;
+        margin: 0 auto;
+        padding: 28px;
+      }
+
+      .header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      h1 {
+        margin: 0 0 6px;
+        font-size: 24px;
+        line-height: 1.25;
+      }
+
+      .muted {
+        color: #687083;
+        font-size: 13px;
+        line-height: 1.6;
+      }
+
+      .status {
+        min-width: 112px;
+        padding: 7px 10px;
+        border-radius: 6px;
+        background: #eaf7ef;
+        color: #126b37;
+        font-size: 13px;
+        text-align: center;
+        white-space: nowrap;
+      }
+
+      .status.missing {
+        background: #fff1e6;
+        color: #a44800;
+      }
+
+      .panel {
+        display: grid;
+        gap: 14px;
+        padding: 18px;
+        border: 1px solid #dde2ea;
+        border-radius: 8px;
+        background: #ffffff;
+        box-shadow: 0 10px 28px rgba(30, 42, 70, 0.07);
+      }
+
+      label {
+        display: grid;
+        gap: 8px;
+        font-size: 14px;
+        font-weight: 700;
+      }
+
+      input,
+      textarea {
+        width: 100%;
+        border: 1px solid #cfd6e3;
+        border-radius: 6px;
+        padding: 11px 12px;
+        font: inherit;
+        color: #161b26;
+        background: #fbfcff;
+        outline: none;
+      }
+
+      textarea {
+        min-height: 150px;
+        resize: vertical;
+        font-family: Consolas, "Cascadia Mono", monospace;
+        font-size: 13px;
+        line-height: 1.5;
+      }
+
+      input:focus,
+      textarea:focus {
+        border-color: #2878d8;
+        box-shadow: 0 0 0 3px rgba(40, 120, 216, 0.14);
+      }
+
+      .private-key-row {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 10px;
+        align-items: end;
+      }
+
+      .actions {
+        display: flex;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+
+      button {
+        min-height: 40px;
+        border: 0;
+        border-radius: 6px;
+        padding: 0 16px;
+        font: inherit;
+        font-weight: 700;
+        cursor: pointer;
+      }
+
+      button.primary {
+        background: #2878d8;
+        color: white;
+      }
+
+      button.secondary {
+        background: #e8eef7;
+        color: #22324a;
+      }
+
+      button:disabled {
+        cursor: not-allowed;
+        opacity: 0.55;
+      }
+
+      .message {
+        min-height: 22px;
+        color: #126b37;
+        font-size: 14px;
+      }
+
+      .message.error {
+        color: #b42318;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="app">
+      <section class="header">
+        <div>
+          <h1>PDF Guard Remover 注册机</h1>
+          <div class="muted">输入买家的机器码，生成永久激活密钥。生成成功后会自动复制到剪贴板。</div>
+        </div>
+        <div id="private-key-status" class="status">检查私钥中</div>
+      </section>
+
+      <section class="panel">
+        <div class="private-key-row">
+          <label>
+            激活私钥
+            <input id="private-key-path" spellcheck="false" />
+          </label>
+          <button id="select-private-key" class="secondary" type="button">选择私钥</button>
+        </div>
+
+        <label>
+          买家机器码
+          <input id="machine-code" placeholder="例如：0123-4567-89AB-CDEF-0123-4567-89AB-CDEF" spellcheck="false" />
+        </label>
+
+        <div class="actions">
+          <button id="generate" class="primary" type="button">生成并复制激活密钥</button>
+          <button id="clear" class="secondary" type="button">清空</button>
+        </div>
+
+        <label>
+          永久激活密钥
+          <textarea id="license-key" readonly spellcheck="false"></textarea>
+        </label>
+
+        <div id="message" class="message"></div>
+      </section>
+    </main>
+
+    <script src="renderer.js"></script>
+  </body>
+</html>

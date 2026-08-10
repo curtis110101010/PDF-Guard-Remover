@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>激活密钥生成器</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: "Microsoft YaHei", "Segoe UI", sans-serif;
+        background: #f4f6fb;
+        color: #1d2534;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: linear-gradient(180deg, #f8fafd 0%, #eef2f8 100%);
+      }
+
+      .app {
+        display: grid;
+        gap: 18px;
+        width: min(720px, calc(100vw - 32px));
+        margin: 0 auto;
+        padding: 28px 0 40px;
+      }
+
+      .header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 16px;
+      }
+
+      h1 {
+        margin: 0 0 6px;
+        font-size: 24px;
+        line-height: 1.25;
+      }
+
+      .muted {
+        margin: 0;
+        color: #667085;
+        font-size: 13px;
+        line-height: 1.7;
+      }
+
+      .status {
+        flex: none;
+        min-width: 96px;
+        padding: 7px 10px;
+        border-radius: 6px;
+        background: #e9f7ef;
+        color: #137a3f;
+        font-size: 13px;
+        text-align: center;
+        white-space: nowrap;
+      }
+
+      .panel {
+        display: grid;
+        gap: 14px;
+        padding: 18px;
+        border: 1px solid #dce2ec;
+        border-radius: 8px;
+        background: #ffffff;
+        box-shadow: 0 12px 32px rgba(29, 42, 70, 0.08);
+      }
+
+      label {
+        display: grid;
+        gap: 8px;
+        font-size: 14px;
+        font-weight: 700;
+      }
+
+      input,
+      textarea {
+        width: 100%;
+        border: 1px solid #cfd6e3;
+        border-radius: 6px;
+        padding: 11px 12px;
+        font: inherit;
+        color: #161b26;
+        background: #fbfcff;
+        outline: none;
+      }
+
+      textarea {
+        min-height: 120px;
+        resize: vertical;
+        font-family: Consolas, "Cascadia Mono", monospace;
+        font-size: 13px;
+        line-height: 1.5;
+      }
+
+      input:focus,
+      textarea:focus {
+        border-color: #2d7fe0;
+        box-shadow: 0 0 0 3px rgba(45, 127, 224, 0.14);
+      }
+
+      .actions {
+        display: flex;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+
+      button {
+        min-height: 40px;
+        border: 0;
+        border-radius: 6px;
+        padding: 0 16px;
+        font: inherit;
+        font-weight: 700;
+        cursor: pointer;
+      }
+
+      button.primary {
+        background: #2d7fe0;
+        color: #ffffff;
+      }
+
+      button.secondary {
+        background: #e7edf7;
+        color: #22324a;
+      }
+
+      button:disabled {
+        cursor: not-allowed;
+        opacity: 0.55;
+      }
+
+      .message {
+        min-height: 22px;
+        color: #137a3f;
+        font-size: 14px;
+      }
+
+      .message.error {
+        color: #b42318;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="app">
+      <section class="header">
+        <div>
+          <h1>激活密钥生成器</h1>
+          <p class="muted">输入买家机器码，直接生成永久激活密钥。明文模式无需私钥，所有内容只在浏览器本地处理。</p>
+        </div>
+        <div class="status">明文模式</div>
+      </section>
+
+      <section class="panel">
+        <label>
+          买家机器码
+          <input id="machine-code" placeholder="例如：0123-4567-89AB-CDEF-0123-4567-89AB-CDEF" spellcheck="false" />
+        </label>
+
+        <div class="actions">
+          <button id="generate" class="primary" type="button">生成并复制激活密钥</button>
+          <button id="clear" class="secondary" type="button">清空</button>
+        </div>
+
+        <label>
+          永久激活密钥
+          <textarea id="license" readonly spellcheck="false"></textarea>
+        </label>
+
+        <div id="message" class="message"></div>
+      </section>
+    </main>
+
+    <script>
+      (() => {
+        const PRODUCT_ID = atob("cGRmLWd1YXJkLXJlbW92ZXI=");
+        const LICENSE_PREFIX = "PLAIN1";
+        const MACHINE_CODE_PATTERN = /^(?:[0-9A-F]{4}-){7}[0-9A-F]{4}$/;
+        const machineCodeInput = document.querySelector("#machine-code");
+        const generateButton = document.querySelector("#generate");
+        const clearButton = document.querySelector("#clear");
+        const licenseOutput = document.querySelector("#license");
+        const message = document.querySelector("#message");
+
+        function setMessage(text, isError = false) {
+          message.textContent = text;
+          message.classList.toggle("error", isError);
+        }
+
+        function normalizeMachineCode(value) {
+          const normalized = String(value || "").trim().toUpperCase().replace(/[^0-9A-F]/g, "");
+          return normalized.match(/.{1,4}/g)?.join("-") || "";
+        }
+
+        function bytesToBase64Url(bytes) {
+          let binary = "";
+          for (const byte of bytes) binary += String.fromCharCode(byte);
+          return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+        }
+
+        function generateLicense(machineCode) {
+          const normalized = normalizeMachineCode(machineCode);
+          if (!MACHINE_CODE_PATTERN.test(normalized)) {
+            throw new Error("机器码格式不正确，应为 32 位十六进制字符");
+          }
+          const payloadBytes = new TextEncoder().encode(JSON.stringify({
+            v: 2,
+            product: PRODUCT_ID,
+            machineCode: normalized,
+            license: "permanent",
+            issuedAt: new Date().toISOString(),
+          }));
+          return `${LICENSE_PREFIX}.${bytesToBase64Url(payloadBytes)}`;
+        }
+
+        async function copyToClipboard(text) {
+          try {
+            await navigator.clipboard.writeText(text);
+            return true;
+          } catch {
+            licenseOutput.focus();
+            licenseOutput.select();
+            return document.execCommand("copy");
+          }
+        }
+
+        function updateMachineCodeFormat() {
+          const formatted = normalizeMachineCode(machineCodeInput.value);
+          if (formatted !== machineCodeInput.value) machineCodeInput.value = formatted;
+        }
+
+        async function generate() {
+          updateMachineCodeFormat();
+          setMessage("");
+          licenseOutput.value = "";
+          try {
+            const licenseKey = generateLicense(machineCodeInput.value);
+            machineCodeInput.value = normalizeMachineCode(machineCodeInput.value);
+            licenseOutput.value = licenseKey;
+            const copied = await copyToClipboard(licenseKey);
+            setMessage(copied ? "已生成永久激活密钥，并复制到剪贴板。" : "已生成永久激活密钥，请手动复制。");
+          } catch (error) {
+            setMessage(error.message || "生成失败", true);
+          }
+        }
+
+        machineCodeInput.addEventListener("blur", updateMachineCodeFormat);
+        machineCodeInput.addEventListener("keydown", (event) => {
+          if (event.key === "Enter") generate();
+        });
+        generateButton.addEventListener("click", generate);
+        clearButton.addEventListener("click", () => {
+          machineCodeInput.value = "";
+          licenseOutput.value = "";
+          setMessage("");
+          machineCodeInput.focus();
+        });
+      })();
+    </script>
+  </body>
+</html>

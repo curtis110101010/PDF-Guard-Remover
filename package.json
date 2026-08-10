@@ -1,6 +1,6 @@
 {
   "name": "pdf-guard-remover",
-  "version": "0.1.18",
+  "version": "0.1.20",
   "private": true,
   "description": "Batch PDF guard removal and cleanup utility",
   "author": "大希软件服务",
@@ -14,6 +14,9 @@
     "dist:win": "npm run build && npm run build:worker && electron-builder --win --x64",
     "dist:win:x86": "npm run build && npm run build:worker && electron-builder --win --ia32",
     "dist:mac": "npm run build && npm run build:worker && electron-builder --mac",
+    "activation:key": "node tools/activation-key-generator.cjs",
+    "build:activation-keygen": "node tools/build-activation-keygen-exe.cjs",
+    "build:activation-keygen-ui": "node tools/build-activation-keygen-ui.cjs",
     "start": "electron .",
     "lint": "tsc --noEmit"
   },
@@ -36,7 +39,8 @@
     "@types/react-dom": "^19.2.3",
     "electron": "^43.1.0",
     "electron-builder": "^26.0.12",
-    "playwright": "^1.61.1"
+    "playwright": "^1.61.1",
+    "postject": "^1.0.0-alpha.6"
   },
   "build": {
     "appId": "com.pdftool.guardremover",
