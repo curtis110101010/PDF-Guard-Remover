@@ -105,7 +105,7 @@ const pdfTool =
     openExternal: async () => ({ ok: false }),
     openLog: async () => "",
     getLogPath: async () => "",
-    getAppInfo: async () => ({ name: "PDF去权限批量处理工具", version: "" }),
+    getAppInfo: async () => ({ name: "PDF Guard Remover", version: "" }),
     getActivationState: async () => ({
       activated: false,
       permanent: false,
@@ -193,7 +193,7 @@ function App() {
   const [taskProgress, setTaskProgress] = useState<Record<string, PdfProcessProgress>>({});
   const [error, setError] = useState("");
   const [changelogOpened, setChangelogOpened] = useState(false);
-  const [appInfo, setAppInfo] = useState<{ name: string; version: string }>({ name: "PDF去权限批量处理工具", version: "" });
+  const [appInfo, setAppInfo] = useState<{ name: string; version: string }>({ name: "PDF Guard Remover", version: "" });
   const [updateInfo, setUpdateInfo] = useState<UpdateMetadataResponse | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateCheckResult, setUpdateCheckResult] = useState<{ message: string; color: "teal" | "red" } | null>(null);
@@ -1244,7 +1244,7 @@ function App() {
               </ThemeIcon>
               <div>
                 <Group gap={8} align="center">
-                  <Title order={3}>{appInfo.name || "PDF去权限批量处理工具"}</Title>
+                  <Title order={3}>{appInfo.name || "PDF Guard Remover"}</Title>
                   {appInfo.version && (
                     <Badge size="sm" variant="light" color="gray">
                       v{appInfo.version}

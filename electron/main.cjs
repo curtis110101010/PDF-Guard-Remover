@@ -403,7 +403,7 @@ function createWindow() {
     useContentSize: true,
     minWidth: 960,
     minHeight: 720,
-    title: "PDF去权限批量处理工具",
+    title: "PDF Guard Remover",
     backgroundColor: "#101113",
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
@@ -482,7 +482,7 @@ ipcMain.handle("logs:open", async () => {
 ipcMain.handle("logs:path", () => getLogPath());
 
 ipcMain.handle("app:get-info", () => ({
-  name: "PDF去权限批量处理工具",
+  name: "PDF Guard Remover",
   version: app.getVersion(),
 }));
 
