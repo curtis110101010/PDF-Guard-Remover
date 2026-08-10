@@ -332,3 +332,11 @@
 - 解决方案：仅为去权限锁模式增加固定并发数 3 的进程池，滚动提交任务并由父 worker 统一发送 NDJSON 进度；打开密码交互和输出路径分配仍在父进程串行完成，避免 stdin 竞争与同名输出覆盖；PyInstaller 入口增加 `freeze_support()`。
 - 关键代码：`scripts/pdf_worker.py` 的 `UNLOCK_CONCURRENCY`、`run_unlock_batch`、`remove_edit_lock_job`。
 - 标签：PDF、权限密码、并发、进程池、PyMuPDF、PyInstaller、NDJSON
+
+### 去权限密码保留签章外观并解除签名锁
+
+- 问题：带 CA 数字签章的 PDF 去除编辑限制后，阅读器仍可能因签名字段或 DocMDP 认证而锁定编辑，同时可见红章和手写签名不能丢失。
+- 原因：签章既可能位于标准 `/Widget` 签名字段，也可能使用 `/SM2:Annot` 等自定义注释；可见外观通常保存在 `/AP` 流中，直接删除字段会连同签章外观一起删除。
+- 解决方案：先用 PyMuPDF 无加密修复写出，再用 pypdf 识别标准及自定义签名字段；优先把 `/AP /N` 外观压入页面内容，失败时转换为普通 Stamp Annotation；随后移除签名字段、`/SigFlags` 和 `/Perms`，保留非签名表单字段。
+- 关键代码：`scripts/pdf_worker.py` 的 `remove_signature_lock`、`remove_signature_certification`、`signature_appearance_stream`、`convert_signature_to_stamp`、`remove_edit_lock`。
+- 标签：PDF、数字签名、签章外观、SM2、Widget、Appearance Stream、DocMDP、pypdf、PyMuPDF

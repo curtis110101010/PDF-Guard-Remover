@@ -68,7 +68,7 @@ const modes = [
     value: "unlock",
     label: "去编辑锁",
     title: "批量去除 PDF 编辑限制",
-    description: "无损去除文档编辑修改、打印限制。若文件有打开密码，请填写源文件密码。",
+    description: "无损去除文档编辑修改、打印限制；签章 PDF 会保留可见签章外观，并移除原数字签名验证。若文件有打开密码，处理时会提示输入。",
     icon: UnlockKeyhole,
   },
   {

@@ -41,7 +41,14 @@ ensure_deps()
 
 import fitz
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import ContentStream, DecodedStreamObject, NameObject
+from pypdf.generic import (
+    ArrayObject,
+    ContentStream,
+    DecodedStreamObject,
+    DictionaryObject,
+    NameObject,
+    StreamObject,
+)
 
 fitz.TOOLS.mupdf_display_errors(False)
 fitz.TOOLS.mupdf_display_warnings(False)
@@ -80,6 +87,153 @@ def open_reader(input_path: str, password: str):
         if result == 0:
             raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
     return reader
+
+
+def inherited_field_value(annotation, key: str):
+    current = annotation
+    visited = set()
+    while current is not None:
+        marker = id(current)
+        if marker in visited:
+            break
+        visited.add(marker)
+        if key in current:
+            return current.get(key)
+        parent = current.get("/Parent")
+        current = parent.get_object() if parent is not None else None
+    return None
+
+
+def signature_appearance_stream(annotation):
+    appearance = annotation.get("/AP")
+    if appearance is None:
+        return None
+    appearance = appearance.get_object()
+    normal = appearance.get("/N")
+    if normal is None:
+        return None
+    normal = normal.get_object()
+    if isinstance(normal, StreamObject):
+        return normal
+    if not isinstance(normal, DictionaryObject):
+        return None
+    state = annotation.get("/AS") or inherited_field_value(annotation, "/V")
+    if isinstance(state, str) and state in normal:
+        candidate = normal[state].get_object()
+        return candidate if isinstance(candidate, StreamObject) else None
+    for candidate in normal.values():
+        candidate = candidate.get_object()
+        if isinstance(candidate, StreamObject):
+            return candidate
+    return None
+
+
+def is_signature_field(annotation) -> bool:
+    field_type = inherited_field_value(annotation, "/FT")
+    value = inherited_field_value(annotation, "/V")
+    value = value.get_object() if hasattr(value, "get_object") else value
+    return field_type == "/Sig" or (hasattr(value, "get") and value.get("/Type") == "/Sig")
+
+
+def convert_signature_to_stamp(annotation):
+    annotation[NameObject("/Subtype")] = NameObject("/Stamp")
+    for key in ("/FT", "/V", "/T", "/TU", "/TM", "/Parent", "/Kids", "/Lock", "/SV", "/Ff"):
+        annotation.pop(NameObject(key), None)
+
+
+def remove_signature_certification(writer: PdfWriter) -> tuple[int, bool]:
+    removed_signatures = 0
+    certification_removed = "/Perms" in writer._root_object
+
+    for page_index, page in enumerate(writer.pages):
+        annotations = page.get("/Annots")
+        if not annotations:
+            continue
+        kept_annotations = ArrayObject()
+        for annotation_ref in annotations:
+            annotation = annotation_ref.get_object()
+            if not is_signature_field(annotation):
+                kept_annotations.append(annotation_ref)
+                continue
+
+            removed_signatures += 1
+            rectangle = annotation.get("/Rect")
+            appearance_stream = signature_appearance_stream(annotation)
+            has_visible_rectangle = (
+                rectangle is not None
+                and len(rectangle) == 4
+                and float(rectangle[2]) > float(rectangle[0])
+                and float(rectangle[3]) > float(rectangle[1])
+            )
+            if appearance_stream is not None and has_visible_rectangle:
+                try:
+                    if "/Resources" not in page:
+                        page[NameObject("/Resources")] = DictionaryObject()
+                    writer._add_apstream_object(
+                        page,
+                        appearance_stream,
+                        f"SignatureAppearance_{page_index + 1}_{removed_signatures}",
+                        float(rectangle[0]),
+                        float(rectangle[1]),
+                    )
+                    continue
+                except Exception:
+                    convert_signature_to_stamp(annotation)
+                    kept_annotations.append(annotation_ref)
+                    continue
+
+        if kept_annotations:
+            page[NameObject("/Annots")] = kept_annotations
+        else:
+            page.pop(NameObject("/Annots"), None)
+
+    acroform_ref = writer._root_object.get("/AcroForm")
+    if acroform_ref is not None:
+        acroform = acroform_ref.get_object()
+        fields = acroform.get("/Fields") or []
+        kept_fields = ArrayObject(
+            field_ref
+            for field_ref in fields
+            if not is_signature_field(field_ref.get_object())
+        )
+        if kept_fields:
+            acroform[NameObject("/Fields")] = kept_fields
+            acroform.pop(NameObject("/SigFlags"), None)
+        else:
+            writer._root_object.pop(NameObject("/AcroForm"), None)
+
+    writer._root_object.pop(NameObject("/Perms"), None)
+    return removed_signatures, certification_removed
+
+
+def remove_signature_lock(input_path: str) -> int:
+    reader = PdfReader(input_path, strict=False)
+    writer = PdfWriter()
+    writer.clone_document_from_reader(reader)
+    removed_signatures, certification_removed = remove_signature_certification(writer)
+    if not removed_signatures and not certification_removed:
+        return 0
+
+    input_path_obj = Path(input_path)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            prefix=f".{input_path_obj.stem}-signature-",
+            suffix=".pdf",
+            dir=input_path_obj.parent,
+            delete=False,
+        ) as temporary:
+            temporary_path = temporary.name
+            writer.write(temporary)
+        os.replace(temporary_path, input_path)
+        temporary_path = None
+    finally:
+        if temporary_path:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+    return removed_signatures
 
 
 def remove_edit_lock(input_path: str, output_path: str, password: str):
@@ -132,11 +286,15 @@ def remove_edit_lock(input_path: str, output_path: str, password: str):
     finally:
         if document is not None:
             document.close()
+    return remove_signature_lock(output_path)
 
 
 def remove_edit_lock_job(file_path: str, output_path: str, password: str):
-    remove_edit_lock(file_path, output_path, password)
-    return Result(file_path, True, output_path, "已移除编辑限制").__dict__
+    removed_signatures = remove_edit_lock(file_path, output_path, password)
+    message = "已移除编辑限制"
+    if removed_signatures:
+        message += "，已保留签章外观并移除数字签名验证"
+    return Result(file_path, True, output_path, message).__dict__
 
 
 WATERMARK_HINTS = (
