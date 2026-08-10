@@ -5,6 +5,7 @@ import re
 import sys
 import tempfile
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -54,16 +55,21 @@ class Result:
     message: str = ""
 
 
-def safe_output_path(input_path: str, output_dir: str, suffix: str) -> str:
+UNLOCK_CONCURRENCY = 3
+
+
+def safe_output_path(input_path: str, output_dir: str, suffix: str, reserved_paths=None) -> str:
     source = Path(input_path)
     target_dir = Path(output_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     base = source.stem
     candidate = target_dir / f"{base}{suffix}.pdf"
     index = 2
-    while candidate.exists():
+    reserved_paths = reserved_paths if reserved_paths is not None else set()
+    while candidate.exists() or os.path.normcase(os.path.abspath(candidate)) in reserved_paths:
         candidate = target_dir / f"{base}{suffix}-{index}.pdf"
         index += 1
+    reserved_paths.add(os.path.normcase(os.path.abspath(candidate)))
     return str(candidate)
 
 
@@ -126,6 +132,11 @@ def remove_edit_lock(input_path: str, output_path: str, password: str):
     finally:
         if document is not None:
             document.close()
+
+
+def remove_edit_lock_job(file_path: str, output_path: str, password: str):
+    remove_edit_lock(file_path, output_path, password)
+    return Result(file_path, True, output_path, "已移除编辑限制").__dict__
 
 
 WATERMARK_HINTS = (
@@ -1192,6 +1203,83 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
     return native_resolution_pages, total_pages - native_resolution_pages
 
 
+def run_unlock_batch(files, output_dir, options, progress_callback, input_callback):
+    total_files = len(files)
+    results = [None] * total_files
+    jobs = []
+    reserved_paths = set()
+
+    def emit_result(index, item, skipped=False):
+        results[index] = item
+        if progress_callback:
+            progress_callback({
+                "file": files[index],
+                "status": "completed" if item["ok"] or skipped else "failed",
+                "index": index,
+                "total": total_files,
+                "item": item,
+            })
+
+    for index, file_path in enumerate(files):
+        try:
+            if not os.path.isfile(file_path):
+                raise RuntimeError("文件不存在")
+            source_password, skipped = resolve_source_password(
+                file_path,
+                source_password_for_file(options, file_path),
+                input_callback,
+            )
+            if skipped:
+                emit_result(
+                    index,
+                    Result(file_path, False, "", "已跳过：需要打开密码").__dict__,
+                    skipped=True,
+                )
+                continue
+            output_path = safe_output_path(
+                file_path,
+                output_dir,
+                "-unlocked",
+                reserved_paths,
+            )
+            jobs.append((index, file_path, output_path, source_password))
+        except Exception as exc:
+            emit_result(index, Result(file_path, False, "", str(exc)).__dict__)
+
+    next_job = 0
+    active = {}
+    with ProcessPoolExecutor(max_workers=min(UNLOCK_CONCURRENCY, len(jobs) or 1)) as executor:
+        while next_job < len(jobs) or active:
+            while next_job < len(jobs) and len(active) < UNLOCK_CONCURRENCY:
+                index, file_path, output_path, source_password = jobs[next_job]
+                future = executor.submit(
+                    remove_edit_lock_job,
+                    file_path,
+                    output_path,
+                    source_password,
+                )
+                active[future] = (index, file_path)
+                next_job += 1
+                if progress_callback:
+                    progress_callback({
+                        "file": file_path,
+                        "status": "processing",
+                        "index": index,
+                        "total": total_files,
+                    })
+
+            completed, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in completed:
+                index, file_path = active.pop(future)
+                try:
+                    item = future.result()
+                except Exception as exc:
+                    item = Result(file_path, False, "", str(exc)).__dict__
+                emit_result(index, item)
+
+    return {"ok": True, "items": results}
+
+
 def run(payload, progress_callback=None, input_callback=None):
     mode = payload.get("mode")
     if mode == "check-password":
@@ -1230,6 +1318,15 @@ def run(payload, progress_callback=None, input_callback=None):
     if not output_dir:
         raise RuntimeError("请选择输出目录")
 
+    if mode == "unlock":
+        return run_unlock_batch(
+            files,
+            output_dir,
+            options,
+            progress_callback,
+            input_callback,
+        )
+
     results = []
     total_files = len(files)
     for index, file_path in enumerate(files):
@@ -1260,11 +1357,7 @@ def run(payload, progress_callback=None, input_callback=None):
                         "item": item,
                     })
                 continue
-            if mode == "unlock":
-                output = safe_output_path(file_path, output_dir, "-unlocked")
-                remove_edit_lock(file_path, output, source_password)
-                results.append(Result(file_path, True, output, "已移除编辑限制").__dict__)
-            elif mode == "watermark":
+            if mode == "watermark":
                 output = safe_output_path(file_path, output_dir, "-watermark-removed")
                 remove_soft_watermark(
                     file_path,
@@ -1352,4 +1445,7 @@ def main():
 
 
 if __name__ == "__main__":
+    import multiprocessing
+
+    multiprocessing.freeze_support()
     main()

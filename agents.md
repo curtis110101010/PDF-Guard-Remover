@@ -324,3 +324,11 @@
 - 解决方案：Windows 构建目标仅保留 `nsis`，删除 portable 专用 artifact 配置；x64/x86 Release 继续上传对应安装包及校验文件。
 - 关键代码：`package.json` 的 `build.win.target`、`.github/workflows/release.yml` 的 Windows 发布步骤。
 - 标签：Electron、electron-builder、Windows、NSIS、portable、GitHub Actions
+
+### PDF 去权限锁默认三文件并发处理
+
+- 问题：批量去除 PDF 权限密码时逐文件串行重写，多个文件的总处理时间较长。
+- 原因：worker 的批处理循环一次只调用一个 `remove_edit_lock`；PyMuPDF 不适合在同一进程中用线程并发处理，因此不能直接用线程池提速。
+- 解决方案：仅为去权限锁模式增加固定并发数 3 的进程池，滚动提交任务并由父 worker 统一发送 NDJSON 进度；打开密码交互和输出路径分配仍在父进程串行完成，避免 stdin 竞争与同名输出覆盖；PyInstaller 入口增加 `freeze_support()`。
+- 关键代码：`scripts/pdf_worker.py` 的 `UNLOCK_CONCURRENCY`、`run_unlock_batch`、`remove_edit_lock_job`。
+- 标签：PDF、权限密码、并发、进程池、PyMuPDF、PyInstaller、NDJSON
