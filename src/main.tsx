@@ -70,7 +70,7 @@ const modes = [
     value: "unlock",
     label: "去权限锁",
     title: "批量去除 PDF 权限限制",
-    description: "无损去除文档编辑修改、打印限制。若文件有打开密码，处理时会提示输入。",
+    description: "无损去除文档编辑修改、打印限制。不支持去除打开密码，若文件有打开密码，处理时会提示用户输入。",
     icon: UnlockKeyhole,
   },
   {
@@ -83,7 +83,7 @@ const modes = [
   {
     value: "hardWatermark",
     label: "去硬水印",
-    title: "实验性清理文字、图案硬水印",
+    title: "清理文字、图案类型硬水印",
     description: "只支持黑白扫描文档纯色浅浅的半透明硬水印并生成图片版 PDF，水印去除后文字内容可能会褪色。彩色扫描图片PDF硬水印无法去除。",
     icon: ImageOff,
   },
