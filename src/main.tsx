@@ -1346,17 +1346,12 @@ function App() {
             <div className="workspace">
               <section className="control-panel">
                 <Stack gap="md">
-                  <Stack gap="sm" align="flex-start">
-                    <div>
-                      <Title order={3}>{activeMode.title}</Title>
-                      <Text c="dimmed" mt={4}>
-                        {activeMode.description}
-                      </Text>
-                    </div>
-                    <ThemeIcon size={42} radius="md" variant="light" color="teal">
-                      <activeMode.icon size={24} />
-                    </ThemeIcon>
-                  </Stack>
+                  <div>
+                    <Title order={3}>{activeMode.title}</Title>
+                    <Text c="dimmed" mt={4}>
+                      {activeMode.description}
+                    </Text>
+                  </div>
 
                   <Tabs value={mode} onChange={(value) => setMode(value as ProcessMode)}>
                     <Tabs.List className="main-mode-tabs-list" grow>
