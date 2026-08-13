@@ -163,6 +163,7 @@ function App() {
   const [passwordChecking, setPasswordChecking] = useState(false);
   const [processPasswordRequest, setProcessPasswordRequest] = useState<PdfProcessPasswordRequest | null>(null);
   const [hardWatermarkPreset, setHardWatermarkPreset] = useState<HardWatermarkPreset>("standard");
+  const [hardWatermarkQuality, setHardWatermarkQuality] = useState<HardWatermarkQuality>("balanced");
   const [removeColoredWatermark, setRemoveColoredWatermark] = useState(false);
   const [pickedWatermarkColors, setPickedWatermarkColors] = useState<PickedWatermarkColor[]>([]);
   const [pickedColorTolerance, setPickedColorTolerance] = useState(24);
@@ -224,7 +225,11 @@ function App() {
   const successCount = results.filter((item) => item.ok).length;
   const failedCount = results.filter((item) => !item.ok).length;
   const processedCount = Object.values(taskProgress).filter((item) => item.status === "completed" || item.status === "failed").length;
-  const progressPercent = files.length ? processedCount / files.length * 100 : 0;
+  const progressPercent = files.length ? Object.values(taskProgress).reduce((sum, item) => {
+    if (item.status === "completed" || item.status === "failed") return sum + 1;
+    if (item.status === "processing" && item.page && item.pageTotal) return sum + item.page / item.pageTotal;
+    return sum;
+  }, 0) / files.length * 100 : 0;
   const trialRemaining = activationState?.trialRemaining ?? 3;
   const isBlacklisted = Boolean(activationState?.blacklisted);
   const licenseAllowsRun = !isBlacklisted && (Boolean(activationState?.activated) || files.length <= trialRemaining);
@@ -804,6 +809,7 @@ function App() {
       options: {
         sourcePasswords,
         hardWatermarkPreset,
+        hardWatermarkQuality,
         removeColoredWatermark,
         hardWatermarkColors: pickedWatermarkColors,
         hardWatermarkColorTolerance: pickedColorTolerance,
@@ -1136,13 +1142,13 @@ function App() {
           {colorAnalysisStats && (
             <Text size="xs" c={colorAnalysisStats.truncated ? "yellow" : "dimmed"}>
               已分析 {colorAnalysisStats.pixels.toLocaleString()} 个非白像素，色阶覆盖率 {(colorAnalysisStats.coverage * 100).toFixed(1)}%
-              {colorAnalysisStats.truncated ? "；颜色种类较多，已保留覆盖率最高的 64 个代表色阶" : ""}
+              {colorAnalysisStats.truncated ? "；颜色种类较多，已保留覆盖率最高的 16 个代表色阶" : ""}
             </Text>
           )}
 
           <Group justify="space-between" align="center" wrap="nowrap" className="watermark-color-palette-row">
             <Group gap="xs" className="watermark-color-palette">
-              <Text size="sm" fw={600}>已分析 {pickedWatermarkColors.length}/64 个代表色阶</Text>
+              <Text size="sm" fw={600}>已分析 {pickedWatermarkColors.length}/16 个代表色阶</Text>
               {pickedWatermarkColors.map((color, index) => (
                 <Tooltip key={`${color.hex}-${index}`} label={`${color.hex} · RGB(${color.r}, ${color.g}, ${color.b})`}>
                   <button
@@ -1414,6 +1420,18 @@ function App() {
                     {mode === "hardWatermark" && (
                       <Stack gap="sm">
                         <SegmentedControl
+                          value={hardWatermarkQuality}
+                          onChange={(value) => setHardWatermarkQuality(value as HardWatermarkQuality)}
+                          data={[
+                            { label: "快速 150 DPI", value: "fast" },
+                            { label: "均衡 216 DPI", value: "balanced" },
+                            { label: "高清 300 DPI", value: "high" },
+                          ]}
+                        />
+                        <Text size="xs" c="dimmed">
+                          均衡档适合日常阅读和普通打印；高清档适合细小文字，但处理时间和文件体积更大。
+                        </Text>
+                        <SegmentedControl
                           value={hardWatermarkPreset}
                           onChange={(value) => setHardWatermarkPreset(value as HardWatermarkPreset)}
                           disabled={pickedWatermarkColors.length > 0}
@@ -1584,7 +1602,7 @@ function App() {
                                   </Badge>
                                 ) : progress?.status === "processing" ? (
                                   <Badge color="cyan" variant="light">
-                                    处理中
+                                    {progress.page && progress.pageTotal ? `处理中 ${progress.page}/${progress.pageTotal} 页` : "处理中"}
                                   </Badge>
                                 ) : progress?.status === "failed" ? (
                                   <Badge color="red" variant="light">

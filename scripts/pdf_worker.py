@@ -29,6 +29,10 @@ def ensure_deps():
         import cryptography  # noqa: F401
     except Exception:
         missing.append("cryptography")
+    try:
+        import numpy  # noqa: F401
+    except Exception:
+        missing.append("numpy")
     if missing:
         raise RuntimeError(
             "缺少 Python 依赖："
@@ -40,6 +44,7 @@ def ensure_deps():
 ensure_deps()
 
 import fitz
+import numpy as np
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import (
     ArrayObject,
@@ -923,6 +928,12 @@ HARD_WATERMARK_PRESETS = {
     },
 }
 
+HARD_WATERMARK_DPI_PRESETS = {
+    "fast": 150,
+    "balanced": 216,
+    "high": 300,
+}
+
 
 def hard_watermark_options(options: dict):
     preset_name = options.get("hardWatermarkPreset") or "standard"
@@ -944,9 +955,12 @@ def hard_watermark_options(options: dict):
         "color_chroma": int(preset["color_chroma"]),
         "color_white_min_rgb": int(preset["color_white_min_rgb"]),
         "remove_colored": bool(options.get("removeColoredWatermark")),
-        "picked_colors": picked_colors[:64],
+        "picked_colors": picked_colors[:16],
         "picked_color_tolerance": max(2, min(80, int(options.get("hardWatermarkColorTolerance") or 24))),
-        "dpi": 300,
+        "dpi": HARD_WATERMARK_DPI_PRESETS.get(
+            options.get("hardWatermarkQuality") or "balanced",
+            HARD_WATERMARK_DPI_PRESETS["balanced"],
+        ),
     }
 
 
@@ -959,101 +973,107 @@ def color_hue_key(red: int, green: int, blue: int) -> int:
     return low + 3
 
 
-def collect_colored_watermark_hues(samples: bytearray, cleanup_options: dict) -> set[int]:
+def collect_colored_watermark_hues(pixels: np.ndarray, cleanup_options: dict) -> set[int]:
     color_min_rgb = cleanup_options["color_min_rgb"]
     color_chroma = cleanup_options["color_chroma"]
-    hue_counts = Counter()
-    colored_pixels = 0
-    total_pixels = len(samples) // 3
-
-    for index in range(0, len(samples), 3):
-        red, green, blue = samples[index : index + 3]
-        brightest = max(red, green, blue)
-        darkest = min(red, green, blue)
-        if darkest >= color_min_rgb and brightest - darkest >= color_chroma:
-            hue_counts[color_hue_key(red, green, blue)] += 1
-            colored_pixels += 1
+    brightest = pixels.max(axis=1)
+    darkest = pixels.min(axis=1)
+    colored_mask = (darkest >= color_min_rgb) & ((brightest - darkest) >= color_chroma)
+    colored_pixels = int(colored_mask.sum())
+    total_pixels = pixels.shape[0]
 
     if colored_pixels == 0 or colored_pixels / max(total_pixels, 1) > 0.12:
         return set()
 
+    colored = pixels[colored_mask]
+    ordered = np.argsort(colored, axis=1)
+    low = ordered[:, 0]
+    middle = ordered[:, 1]
+    high = ordered[:, 2]
+    rows = np.arange(colored.shape[0])
+    high_gap = colored[rows, high] - colored[rows, middle]
+    low_gap = colored[rows, middle] - colored[rows, low]
+    hue_keys = np.where(high_gap >= low_gap, high, low + 3)
+    hue_counts = np.bincount(hue_keys, minlength=6)
     minimum_pixels = max(32, total_pixels // 20000)
-    return {hue for hue, count in hue_counts.items() if count >= minimum_pixels}
+    return {hue for hue, count in enumerate(hue_counts) if count >= minimum_pixels}
 
 
 def clean_hard_watermark_pixels(pixmap, cleanup_options: dict) -> tuple[object, int]:
     min_rgb = cleanup_options["min_rgb"]
     max_rgb = cleanup_options["max_rgb"]
     neutral_tolerance = cleanup_options["neutral_tolerance"]
-    samples = bytearray(pixmap.samples)
+    pixels = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(-1, 3).copy()
     picked_colors = cleanup_options["picked_colors"]
     picked_tolerance = cleanup_options["picked_color_tolerance"]
     colored_hues = (
-        collect_colored_watermark_hues(samples, cleanup_options)
+        collect_colored_watermark_hues(pixels, cleanup_options)
         if cleanup_options["remove_colored"]
         else set()
     )
-    removed = 0
-
-    for index in range(0, len(samples), 3):
-        red = samples[index]
-        green = samples[index + 1]
-        blue = samples[index + 2]
-        brightest = max(red, green, blue)
-        darkest = min(red, green, blue)
-
-        if picked_colors:
-            matches_sample = any(
-                max(abs(red - sample_red), abs(green - sample_green), abs(blue - sample_blue)) <= picked_tolerance
-                and (
-                    (red - sample_red) ** 2
-                    + (green - sample_green) ** 2
-                    + (blue - sample_blue) ** 2
-                ) <= (picked_tolerance * 1.5) ** 2
-                for sample_red, sample_green, sample_blue in picked_colors
-            )
-            if matches_sample:
-                samples[index] = 255
-                samples[index + 1] = 255
-                samples[index + 2] = 255
-                removed += 1
-            continue
-
-        is_light = min_rgb <= darkest and brightest <= max_rgb
-        is_neutral = brightest - darkest <= neutral_tolerance
-        if is_light and is_neutral:
-            samples[index] = 255
-            samples[index + 1] = 255
-            samples[index + 2] = 255
-            removed += 1
-            continue
-
+    if picked_colors:
+        packed = (
+            (pixels[:, 0].astype(np.uint32) << 16)
+            | (pixels[:, 1].astype(np.uint32) << 8)
+            | pixels[:, 2].astype(np.uint32)
+        )
+        unique_packed, inverse = np.unique(packed, return_inverse=True)
+        unique_pixels = np.column_stack((
+            (unique_packed >> 16) & 255,
+            (unique_packed >> 8) & 255,
+            unique_packed & 255,
+        )).astype(np.int16)
+        color_values = np.asarray(picked_colors, dtype=np.int16)
+        squared_limit = (picked_tolerance * 1.5) ** 2
+        difference = unique_pixels[:, None, :] - color_values[None, :, :]
+        unique_matches = (
+            (np.abs(difference).max(axis=2) <= picked_tolerance)
+            & ((difference.astype(np.int32) ** 2).sum(axis=2) <= squared_limit)
+        ).any(axis=1)
+        matches = unique_matches[inverse]
+        pixels[matches] = 255
+        removed = int(matches.sum())
+    else:
+        brightest = pixels.max(axis=1)
+        darkest = pixels.min(axis=1)
         chroma = brightest - darkest
-        if colored_hues:
-            hue = color_hue_key(red, green, blue)
-            if hue not in colored_hues:
-                continue
-            is_colored_edge = (
-                darkest >= cleanup_options["color_white_min_rgb"]
-                and chroma >= max(3, cleanup_options["color_chroma"] // 4)
-            )
-            is_colored_overlap = chroma >= cleanup_options["color_chroma"]
-            if not is_colored_edge and not is_colored_overlap:
-                continue
-            replacement = 255 if is_colored_edge else darkest
-            samples[index] = replacement
-            samples[index + 1] = replacement
-            samples[index + 2] = replacement
-            removed += 1
+        neutral_mask = (
+            (darkest >= min_rgb)
+            & (brightest <= max_rgb)
+            & (chroma <= neutral_tolerance)
+        )
+        pixels[neutral_mask] = 255
+        removed_mask = neutral_mask.copy()
 
-    cleaned = fitz.Pixmap(fitz.csRGB, pixmap.width, pixmap.height, bytes(samples), False)
+        if colored_hues:
+            ordered = np.argsort(pixels, axis=1)
+            low = ordered[:, 0]
+            middle = ordered[:, 1]
+            high = ordered[:, 2]
+            rows = np.arange(pixels.shape[0])
+            high_gap = pixels[rows, high] - pixels[rows, middle]
+            low_gap = pixels[rows, middle] - pixels[rows, low]
+            hue_keys = np.where(high_gap >= low_gap, high, low + 3)
+            hue_mask = np.isin(hue_keys, tuple(colored_hues)) & ~neutral_mask
+            edge_mask = (
+                hue_mask
+                & (darkest >= cleanup_options["color_white_min_rgb"])
+                & (chroma >= max(3, cleanup_options["color_chroma"] // 4))
+            )
+            overlap_mask = hue_mask & ~edge_mask & (chroma >= cleanup_options["color_chroma"])
+            pixels[edge_mask] = 255
+            pixels[overlap_mask] = darkest[overlap_mask, None]
+            removed_mask |= edge_mask | overlap_mask
+        removed = int(removed_mask.sum())
+
+    cleaned = fitz.Pixmap(fitz.csRGB, pixmap.width, pixmap.height, pixels.tobytes(), False)
     return cleaned, removed
 
 
 PDF_PREVIEW_BASE_SCALE = 2.0
 PDF_PREVIEW_MAX_REGION_SCALE = 60.0
 PDF_PREVIEW_MAX_REGION_PIXELS = 12_000_000
-HARD_WATERMARK_MAX_ANALYZED_COLORS = 64
+HARD_WATERMARK_MAX_ANALYZED_COLORS = 16
 HARD_WATERMARK_WHITE_BACKGROUND_MIN = 252
 HARD_WATERMARK_NATIVE_IMAGE_MIN_COVERAGE = 0.9
 HARD_WATERMARK_NATIVE_SCALE_TOLERANCE = 0.08
@@ -1321,7 +1341,7 @@ def native_scan_page_matrix(page):
     return fitz.Matrix(scale_x, scale_y)
 
 
-def remove_hard_watermark(input_path: str, output_path: str, password: str, options: dict):
+def remove_hard_watermark(input_path: str, output_path: str, password: str, options: dict, page_progress=None):
     source = fitz.open(input_path)
     if source.needs_pass:
         if not source.authenticate(password or ""):
@@ -1335,7 +1355,7 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
     native_resolution_pages = 0
     total_pages = source.page_count
 
-    for page in source:
+    for page_number, page in enumerate(source, start=1):
         matrix = native_scan_page_matrix(page)
         if matrix is None:
             matrix = fallback_matrix
@@ -1346,6 +1366,8 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
         removed_pixels += page_removed_pixels
         target_page = output.new_page(width=page.rect.width, height=page.rect.height)
         target_page.insert_image(target_page.rect, pixmap=cleaned)
+        if page_progress:
+            page_progress(page_number, total_pages)
 
     if source.metadata:
         output.set_metadata(source.metadata)
@@ -1358,7 +1380,7 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
     output.save(output_path, garbage=4, deflate=True)
     output.close()
     source.close()
-    return native_resolution_pages, total_pages - native_resolution_pages
+    return native_resolution_pages, total_pages - native_resolution_pages, cleanup_options["dpi"]
 
 
 def run_unlock_batch(files, output_dir, options, progress_callback, input_callback):
@@ -1525,11 +1547,23 @@ def run(payload, progress_callback=None, input_callback=None):
                 results.append(Result(file_path, True, output, "已清理浮水印").__dict__)
             elif mode == "hardWatermark":
                 output = safe_output_path(file_path, output_dir, "-hard-watermark-removed")
-                native_resolution_pages, fallback_pages = remove_hard_watermark(
+                def emit_page_progress(page_number, page_total):
+                    if progress_callback:
+                        progress_callback({
+                            "file": file_path,
+                            "status": "processing",
+                            "index": index,
+                            "total": total_files,
+                            "page": page_number,
+                            "pageTotal": page_total,
+                        })
+
+                native_resolution_pages, fallback_pages, fallback_dpi = remove_hard_watermark(
                     file_path,
                     output,
                     source_password,
                     options,
+                    emit_page_progress,
                 )
                 if options.get("hardWatermarkColors"):
                     message = f"已按 {len(options['hardWatermarkColors'])} 个分析色阶清理硬水印"
@@ -1538,7 +1572,7 @@ def run(payload, progress_callback=None, input_callback=None):
                 if native_resolution_pages:
                     message += f"，{native_resolution_pages} 页保持原图分辨率"
                 if fallback_pages:
-                    message += f"，{fallback_pages} 页按 300 DPI 处理"
+                    message += f"，{fallback_pages} 页按 {fallback_dpi} DPI 处理"
                 results.append(Result(file_path, True, output, message).__dict__)
             elif mode == "annotations":
                 output = safe_output_path(file_path, output_dir, "-annotations-removed")

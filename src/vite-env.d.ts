@@ -2,6 +2,7 @@
 
 type ProcessMode = "unlock" | "watermark" | "hardWatermark" | "annotations";
 type HardWatermarkPreset = "light" | "standard" | "strong";
+type HardWatermarkQuality = "fast" | "balanced" | "high";
 
 interface PickedWatermarkColor {
   r: number;
@@ -25,6 +26,7 @@ interface PdfProcessPayload {
     sourcePassword?: string;
     sourcePasswords?: Record<string, string>;
     hardWatermarkPreset?: HardWatermarkPreset;
+    hardWatermarkQuality?: HardWatermarkQuality;
     removeColoredWatermark?: boolean;
     hardWatermarkColors?: PickedWatermarkColor[];
     hardWatermarkColorTolerance?: number;
@@ -76,6 +78,8 @@ interface PdfProcessProgress {
   index: number;
   total: number;
   item?: PdfProcessItem;
+  page?: number;
+  pageTotal?: number;
 }
 
 interface PdfProcessPasswordRequest {

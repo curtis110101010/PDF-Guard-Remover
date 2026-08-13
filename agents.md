@@ -428,3 +428,11 @@
 - 解决方案：`activation-keygen-standalone.html` 生成 `PLAIN1.<base64url(payload)>` 明文密钥，payload 为 `{v:2, product, machineCode, license:"permanent"}`；软件端 `verifyLicenseKey` 同时兼容旧签名密钥和 `PLAIN1` 明文密钥。明文密钥可被公开网页逻辑复刻，防伪能力弱于签名密钥。
 - 关键代码：`tools/activation-keygen-standalone.html`；`electron/activation.cjs` 的 `PLAIN_LICENSE_PREFIX`、`verifyLicenseKey`。
 - 标签：注册机、明文密钥、Edge One、HTML、激活校验
+
+### 硬水印处理速度与清晰度均衡优化
+
+- 问题：300 DPI 硬水印处理对矢量 PDF 逐页生成高分辨率位图，并用 Python 逐像素循环，单个几十页文档可能需要数分钟且界面缺少页级反馈。
+- 原因：300 DPI 的 A4 页面约 870 万像素；整本像素量巨大，框选多个色阶时还需逐像素逐色匹配；批处理进度原先只按文件更新。
+- 解决方案：引入 NumPy 向量化像素判断；增加快速 150 DPI、均衡 216 DPI、高清 300 DPI 三档并默认使用均衡档；分析色阶上限收敛到 16；通过现有 NDJSON/IPC 通道发送逐页进度。
+- 关键代码：`scripts/pdf_worker.py` 的 `HARD_WATERMARK_DPI_PRESETS`、`clean_hard_watermark_pixels`、`remove_hard_watermark`；`src/main.tsx` 的 `hardWatermarkQuality` 和页级进度展示。
+- 标签：PDF、硬水印、NumPy、DPI、性能、逐页进度、Electron
