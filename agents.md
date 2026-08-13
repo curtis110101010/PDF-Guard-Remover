@@ -436,3 +436,11 @@
 - 解决方案：引入 NumPy 向量化像素判断；增加快速 150 DPI、均衡 216 DPI、高清 300 DPI 三档并默认使用均衡档；分析色阶上限收敛到 16；通过现有 NDJSON/IPC 通道发送逐页进度。
 - 关键代码：`scripts/pdf_worker.py` 的 `HARD_WATERMARK_DPI_PRESETS`、`clean_hard_watermark_pixels`、`remove_hard_watermark`；`src/main.tsx` 的 `hardWatermarkQuality` 和页级进度展示。
 - 标签：PDF、硬水印、NumPy、DPI、性能、逐页进度、Electron
+
+### Word 页眉 Artifact 中的矢量文字水印无损清理
+
+- 问题：Word 导出的 PDF 中，斜向浅灰文字水印既不是 OCG/Annotation，也无法作为普通文字提取，去软水印无法识别，只能用去硬水印光栅化处理。
+- 原因：水印文字被转换为大量贝塞尔矢量轮廓，并与正常版权页眉共同放在 `/Artifact /Type /Pagination /Subtype /Header` 内容块内；直接删除整个 Artifact 会误删正常页眉。
+- 解决方案：只检查分页页眉 Artifact 中首个文字对象之前的绘制内容；组合浅灰填充、至少 8 次填充、40 段曲线、覆盖页面中部的大尺寸范围等条件，精确删除矢量轮廓路径，保留同块内版权文字及正文文字层。
+- 关键代码：`scripts/pdf_worker.py` 的 `collect_pagination_header_vector_watermark_blocks`、`pagination_header_artifact`、`path_operation_points`。
+- 标签：PDF、Word、水印、Artifact、页眉、矢量轮廓、无损清理、防误删

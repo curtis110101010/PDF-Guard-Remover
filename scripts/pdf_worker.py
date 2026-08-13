@@ -501,6 +501,148 @@ def collect_watermark_artifact_blocks(content) -> list[tuple[int, int]]:
     return blocks
 
 
+def pagination_header_artifact(operands) -> bool:
+    if len(operands) < 2 or str(operands[0]) != "/Artifact":
+        return False
+    metadata = operands[1]
+    return (
+        str(metadata.get("/Type", "")) == "/Pagination"
+        and str(metadata.get("/Subtype", "")) == "/Header"
+    )
+
+
+def gray_fill_value(operands, operator: str):
+    try:
+        if operator == "g" and operands:
+            return float(operands[0])
+        if operator == "rg" and len(operands) >= 3:
+            channels = [float(value) for value in operands[:3]]
+            if max(channels) - min(channels) <= 0.015:
+                return sum(channels) / 3
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def path_operation_points(operands, operator: str) -> list[tuple[float, float]]:
+    try:
+        values = [float(value) for value in operands]
+    except (TypeError, ValueError):
+        return []
+    if operator in {"m", "l"} and len(values) >= 2:
+        return [(values[0], values[1])]
+    if operator in {"c", "v", "y"}:
+        return list(zip(values[0::2], values[1::2]))
+    if operator == "re" and len(values) >= 4:
+        x, y, width, height = values[:4]
+        return [(x, y), (x + width, y + height)]
+    return []
+
+
+def collect_pagination_header_vector_watermark_blocks(content, page) -> list[tuple[int, int]]:
+    operations = content.operations
+    page_width = float(page.mediabox.width)
+    page_height = float(page.mediabox.height)
+    index = 0
+
+    while index < len(operations):
+        operands, operator = operations[index]
+        if operator_name(operator) != "BDC" or not pagination_header_artifact(operands):
+            index += 1
+            continue
+
+        depth = 1
+        artifact_end = None
+        first_text = None
+        for cursor in range(index + 1, len(operations)):
+            cursor_op = operator_name(operations[cursor][1])
+            if cursor_op in {"BDC", "BMC"}:
+                depth += 1
+            elif cursor_op == "EMC":
+                depth -= 1
+                if depth == 0:
+                    artifact_end = cursor
+                    break
+            elif cursor_op == "BT" and first_text is None:
+                first_text = cursor
+
+        if artifact_end is None:
+            return []
+
+        scan_end = min(first_text or artifact_end, artifact_end)
+        current_gray = None
+        gray_stack = []
+        path_start = None
+        path_points: list[tuple[float, float]] = []
+        path_curve_count = 0
+        candidate_ranges: list[tuple[int, int]] = []
+        candidate_points: list[tuple[float, float]] = []
+        candidate_curve_count = 0
+        candidate_fill_count = 0
+
+        for cursor in range(index + 1, scan_end):
+            next_operands, next_operator = operations[cursor]
+            next_op = operator_name(next_operator)
+            if next_op == "q":
+                gray_stack.append(current_gray)
+            elif next_op == "Q":
+                current_gray = gray_stack.pop() if gray_stack else None
+
+            fill_gray = gray_fill_value(next_operands, next_op)
+            if fill_gray is not None:
+                current_gray = fill_gray
+
+            points = path_operation_points(next_operands, next_op)
+            if points:
+                if path_start is None:
+                    path_start = cursor
+                path_points.extend(points)
+                if next_op in {"c", "v", "y"}:
+                    path_curve_count += 1
+                continue
+
+            if next_op in {"f", "f*", "B", "B*", "b", "b*"}:
+                if (
+                    path_start is not None
+                    and current_gray is not None
+                    and 0.55 <= current_gray <= 0.9
+                    and path_curve_count > 0
+                ):
+                    candidate_ranges.append((path_start, cursor))
+                    candidate_points.extend(path_points)
+                    candidate_curve_count += path_curve_count
+                    candidate_fill_count += 1
+                path_start = None
+                path_points = []
+                path_curve_count = 0
+            elif next_op in {"S", "s", "n", "BT", "Do"}:
+                path_start = None
+                path_points = []
+                path_curve_count = 0
+
+        if candidate_points:
+            xs = [point[0] for point in candidate_points]
+            ys = [point[1] for point in candidate_points]
+            width = max(xs) - min(xs)
+            height = max(ys) - min(ys)
+            center_x = (min(xs) + max(xs)) / 2
+            center_y = (min(ys) + max(ys)) / 2
+            is_large_repeated_outline = (
+                candidate_fill_count >= 8
+                and candidate_curve_count >= 40
+                and width >= page_width * 0.45
+                and height >= page_height * 0.25
+                and page_width * 0.2 <= center_x <= page_width * 0.8
+                and page_height * 0.2 <= center_y <= page_height * 0.8
+            )
+            if is_large_repeated_outline:
+                return candidate_ranges
+
+        index = artifact_end + 1
+
+    return []
+
+
 def collect_transparent_xobject_blocks(content, low_alpha_states: set[str], watermark_xobjects: set[str]) -> list[tuple[int, int]]:
     if not low_alpha_states:
         return []
@@ -648,6 +790,7 @@ def filter_content_watermarks(page, layer_names: set[str], footer_image_names: s
     watermark_xobjects = collect_watermark_xobjects(page)
     blocks: list[tuple[int, int]] = []
     blocks.extend(collect_watermark_artifact_blocks(content))
+    blocks.extend(collect_pagination_header_vector_watermark_blocks(content, page))
     blocks.extend(collect_repeated_transparent_text_blocks(content, low_alpha_states))
     blocks.extend(collect_transparent_xobject_blocks(content, low_alpha_states, watermark_xobjects))
     blocks.extend(collect_footer_image_blocks(content, footer_image_names or set()))
