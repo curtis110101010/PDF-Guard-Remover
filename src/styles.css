@@ -567,6 +567,18 @@ body {
   text-shadow: 0 0 2px #fff;
 }
 
+.segmented-option-tooltip {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: center;
+}
+
+.advanced-feature-tooltip-target {
+  display: block;
+  width: 100%;
+}
+
 @media (max-width: 1050px) {
   body {
     min-width: 0;

@@ -1049,30 +1049,15 @@ HARD_WATERMARK_PRESETS = {
         "min_rgb": 190,
         "max_rgb": 248,
         "neutral_tolerance": 22,
-        "color_min_rgb": 205,
-        "color_chroma": 34,
-        "color_white_min_rgb": 160,
     },
     "standard": {
         "min_rgb": 176,
         "max_rgb": 250,
         "neutral_tolerance": 36,
-        "color_min_rgb": 175,
-        "color_chroma": 24,
-        "color_white_min_rgb": 115,
-    },
-    "strong": {
-        "min_rgb": 160,
-        "max_rgb": 252,
-        "neutral_tolerance": 54,
-        "color_min_rgb": 145,
-        "color_chroma": 16,
-        "color_white_min_rgb": 80,
     },
 }
 
 HARD_WATERMARK_DPI_PRESETS = {
-    "fast": 150,
     "balanced": 216,
     "high": 300,
 }
@@ -1094,10 +1079,6 @@ def hard_watermark_options(options: dict):
         "min_rgb": int(preset["min_rgb"]),
         "max_rgb": int(preset["max_rgb"]),
         "neutral_tolerance": int(preset["neutral_tolerance"]),
-        "color_min_rgb": int(preset["color_min_rgb"]),
-        "color_chroma": int(preset["color_chroma"]),
-        "color_white_min_rgb": int(preset["color_white_min_rgb"]),
-        "remove_colored": bool(options.get("removeColoredWatermark")),
         "picked_colors": picked_colors[:16],
         "picked_color_tolerance": max(2, min(80, int(options.get("hardWatermarkColorTolerance") or 24))),
         "dpi": HARD_WATERMARK_DPI_PRESETS.get(
@@ -1107,41 +1088,6 @@ def hard_watermark_options(options: dict):
     }
 
 
-def color_hue_key(red: int, green: int, blue: int) -> int:
-    channels = (red, green, blue)
-    ordered = sorted(range(3), key=channels.__getitem__)
-    low, middle, high = ordered
-    if channels[high] - channels[middle] >= channels[middle] - channels[low]:
-        return high
-    return low + 3
-
-
-def collect_colored_watermark_hues(pixels: np.ndarray, cleanup_options: dict) -> set[int]:
-    color_min_rgb = cleanup_options["color_min_rgb"]
-    color_chroma = cleanup_options["color_chroma"]
-    brightest = pixels.max(axis=1)
-    darkest = pixels.min(axis=1)
-    colored_mask = (darkest >= color_min_rgb) & ((brightest - darkest) >= color_chroma)
-    colored_pixels = int(colored_mask.sum())
-    total_pixels = pixels.shape[0]
-
-    if colored_pixels == 0 or colored_pixels / max(total_pixels, 1) > 0.12:
-        return set()
-
-    colored = pixels[colored_mask]
-    ordered = np.argsort(colored, axis=1)
-    low = ordered[:, 0]
-    middle = ordered[:, 1]
-    high = ordered[:, 2]
-    rows = np.arange(colored.shape[0])
-    high_gap = colored[rows, high] - colored[rows, middle]
-    low_gap = colored[rows, middle] - colored[rows, low]
-    hue_keys = np.where(high_gap >= low_gap, high, low + 3)
-    hue_counts = np.bincount(hue_keys, minlength=6)
-    minimum_pixels = max(32, total_pixels // 20000)
-    return {hue for hue, count in enumerate(hue_counts) if count >= minimum_pixels}
-
-
 def clean_hard_watermark_pixels(pixmap, cleanup_options: dict) -> tuple[object, int]:
     min_rgb = cleanup_options["min_rgb"]
     max_rgb = cleanup_options["max_rgb"]
@@ -1149,11 +1095,6 @@ def clean_hard_watermark_pixels(pixmap, cleanup_options: dict) -> tuple[object, 
     pixels = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(-1, 3).copy()
     picked_colors = cleanup_options["picked_colors"]
     picked_tolerance = cleanup_options["picked_color_tolerance"]
-    colored_hues = (
-        collect_colored_watermark_hues(pixels, cleanup_options)
-        if cleanup_options["remove_colored"]
-        else set()
-    )
     if picked_colors:
         packed = (
             (pixels[:, 0].astype(np.uint32) << 16)
@@ -1186,28 +1127,7 @@ def clean_hard_watermark_pixels(pixmap, cleanup_options: dict) -> tuple[object, 
             & (chroma <= neutral_tolerance)
         )
         pixels[neutral_mask] = 255
-        removed_mask = neutral_mask.copy()
-
-        if colored_hues:
-            ordered = np.argsort(pixels, axis=1)
-            low = ordered[:, 0]
-            middle = ordered[:, 1]
-            high = ordered[:, 2]
-            rows = np.arange(pixels.shape[0])
-            high_gap = pixels[rows, high] - pixels[rows, middle]
-            low_gap = pixels[rows, middle] - pixels[rows, low]
-            hue_keys = np.where(high_gap >= low_gap, high, low + 3)
-            hue_mask = np.isin(hue_keys, tuple(colored_hues)) & ~neutral_mask
-            edge_mask = (
-                hue_mask
-                & (darkest >= cleanup_options["color_white_min_rgb"])
-                & (chroma >= max(3, cleanup_options["color_chroma"] // 4))
-            )
-            overlap_mask = hue_mask & ~edge_mask & (chroma >= cleanup_options["color_chroma"])
-            pixels[edge_mask] = 255
-            pixels[overlap_mask] = darkest[overlap_mask, None]
-            removed_mask |= edge_mask | overlap_mask
-        removed = int(removed_mask.sum())
+        removed = int(neutral_mask.sum())
 
     cleaned = fitz.Pixmap(fitz.csRGB, pixmap.width, pixmap.height, pixels.tobytes(), False)
     return cleaned, removed
@@ -1711,7 +1631,7 @@ def run(payload, progress_callback=None, input_callback=None):
                 if options.get("hardWatermarkColors"):
                     message = f"已按 {len(options['hardWatermarkColors'])} 个分析色阶清理硬水印"
                 else:
-                    message = "已实验性清理彩色浅水印" if options.get("removeColoredWatermark") else "已实验性清理硬水印"
+                    message = "已实验性清理硬水印"
                 if native_resolution_pages:
                     message += f"，{native_resolution_pages} 页保持原图分辨率"
                 if fallback_pages:

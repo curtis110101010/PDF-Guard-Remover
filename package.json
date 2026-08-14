@@ -1,6 +1,6 @@
 {
   "name": "pdf-guard-remover",
-  "version": "0.1.21",
+  "version": "0.1.22",
   "private": true,
   "description": "Batch PDF guard removal and cleanup utility",
   "author": "大希软件服务",
@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && electron .\"",
     "build": "vite build",
-    "build:worker": "pyinstaller --clean --noconfirm --onefile --name pdf-worker --distpath build/worker --workpath build/pyinstaller --specpath build --exclude-module torch --exclude-module torchvision --exclude-module torchaudio --exclude-module pandas --exclude-module scipy --exclude-module matplotlib --exclude-module IPython --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module PySide6 --exclude-module pygame scripts/pdf_worker.py",
+    "build:worker": "python -m PyInstaller --clean --noconfirm --onefile --name pdf-worker --distpath build/worker --workpath build/pyinstaller --specpath build --exclude-module torch --exclude-module torchvision --exclude-module torchaudio --exclude-module pandas --exclude-module scipy --exclude-module matplotlib --exclude-module IPython --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module PySide6 --exclude-module pygame --exclude-module PIL --exclude-module fontTools --exclude-module lxml --exclude-module bs4 --exclude-module psutil scripts/pdf_worker.py",
     "dist": "npm run build && npm run build:worker && electron-builder",
     "dist:win": "npm run build && npm run build:worker && electron-builder --win --x64",
     "dist:win:x86": "npm run build && npm run build:worker && electron-builder --win --ia32",
@@ -20,27 +20,25 @@
     "start": "electron .",
     "lint": "tsc --noEmit"
   },
-  "dependencies": {
+  "dependencies": {},
+  "devDependencies": {
     "@mantine/core": "^9.4.1",
     "@mantine/dropzone": "^9.4.1",
     "@mantine/hooks": "^9.4.1",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^5.0.0",
     "concurrently": "^9.2.1",
-    "electron-updater": "^6.6.8",
+    "electron": "^43.1.0",
+    "electron-builder": "^26.0.12",
     "lucide-react": "^0.468.0",
+    "playwright": "^1.61.1",
+    "postject": "^1.0.0-alpha.6",
     "react": "^19.2.1",
     "react-dom": "^19.2.1",
     "typescript": "^5.9.3",
     "vite": "^7.2.7",
     "wait-on": "^9.0.3"
-  },
-  "devDependencies": {
-    "@types/react": "^19.2.17",
-    "@types/react-dom": "^19.2.3",
-    "electron": "^43.1.0",
-    "electron-builder": "^26.0.12",
-    "playwright": "^1.61.1",
-    "postject": "^1.0.0-alpha.6"
   },
   "build": {
     "appId": "com.pdftool.guardremover",
@@ -48,6 +46,10 @@
     "directories": {
       "output": "release"
     },
+    "electronLanguages": [
+      "zh-CN",
+      "en-US"
+    ],
     "files": [
       "dist/**/*",
       "electron/**/*",

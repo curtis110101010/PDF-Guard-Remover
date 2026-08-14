@@ -433,7 +433,7 @@
 
 - 问题：300 DPI 硬水印处理对矢量 PDF 逐页生成高分辨率位图，并用 Python 逐像素循环，单个几十页文档可能需要数分钟且界面缺少页级反馈。
 - 原因：300 DPI 的 A4 页面约 870 万像素；整本像素量巨大，框选多个色阶时还需逐像素逐色匹配；批处理进度原先只按文件更新。
-- 解决方案：引入 NumPy 向量化像素判断；增加快速 150 DPI、均衡 216 DPI、高清 300 DPI 三档并默认使用均衡档；分析色阶上限收敛到 16；通过现有 NDJSON/IPC 通道发送逐页进度。
+- 解决方案：引入 NumPy 向量化像素判断；提供标准 216 DPI、高清 300 DPI 两档并默认使用标准档；分析色阶上限收敛到 16；通过现有 NDJSON/IPC 通道发送逐页进度。
 - 关键代码：`scripts/pdf_worker.py` 的 `HARD_WATERMARK_DPI_PRESETS`、`clean_hard_watermark_pixels`、`remove_hard_watermark`；`src/main.tsx` 的 `hardWatermarkQuality` 和页级进度展示。
 - 标签：PDF、硬水印、NumPy、DPI、性能、逐页进度、Electron
 
@@ -458,3 +458,43 @@
 - 解决方案：缩短四条线路并让端点停在锁体外侧，保留视觉间距，线路只汇聚到锁边而不进入锁身。
 - 关键代码：`src/main.tsx` 的 `.activation-circuits` SVG 路径。
 - 标签：React、SVG、激活动画、电路线、图层、UI
+
+### Electron 安装包包含开发依赖和多余语言资源
+
+- 问题：Windows x64 安装包达到约 168MB，前端生产资源不足 1MB，但 `app.asar`、Node 依赖和 Electron 全语言资源占用大量体积。
+- 原因：React、Mantine、Vite、TypeScript 等构建期依赖被放在 `dependencies`，electron-builder 会作为生产依赖再次打包；未使用的 `electron-updater` 也进入成品；Electron 默认保留全部语言包；本机全局 Python 环境中的可选模块可能被 PyInstaller 一并收集。
+- 解决方案：将前端及构建依赖统一移到 `devDependencies`，移除未引用的 `electron-updater`，仅保留 `zh-CN` 和 `en-US` Electron 语言包；worker 使用 `python -m PyInstaller` 并排除经回归验证未使用的 PIL、fontTools、lxml、bs4、psutil。保留 setuptools，避免破坏 PyInstaller onefile 下的多进程批量去锁。
+- 关键代码：`package.json` 的 `dependencies`、`devDependencies`、`build.electronLanguages`、`scripts.build:worker`；`package-lock.json` 的开发依赖标记。
+- 标签：Electron、electron-builder、PyInstaller、安装包体积、依赖分类、语言包、打包优化
+
+### 去除整页自动彩色浅水印识别
+
+- 问题：“同时清理彩色浅水印”会对整页自动推测主要色相，在已经提供框选区域色阶分析后功能重叠，并存在使彩色文字、图表和图片褪色的风险。
+- 原因：旧逻辑在未选择定向色阶时扫描整页高亮度彩色像素，再按主色相清除或灰度化；其判断缺少用户指定目标，安全性低于框选分析得到的精确 RGB 色阶。
+- 解决方案：移除前端彩色自动清理开关和 `removeColoredWatermark` 请求字段；后端删除整页色相统计及彩色阈值，只保留保守/标准两档中性浅灰自动清理，以及框选分析色阶后的定向颜色容差清理。
+- 关键代码：`src/main.tsx` 的去硬水印选项和处理 payload；`src/vite-env.d.ts` 的 `PdfProcessPayload`；`scripts/pdf_worker.py` 的 `HARD_WATERMARK_PRESETS`、`hard_watermark_options`、`clean_hard_watermark_pixels`。
+- 标签：PDF、硬水印、彩色水印、框选色阶、定向清理、防误删、功能精简
+
+### 试用额度耗尽后自动打开激活对话框
+
+- 问题：未激活用户完成最后一次试用导出后，界面只显示剩余 0 个并禁用处理按钮，需要手动点击顶部激活入口。
+- 原因：处理响应虽然返回更新后的 `activationState`，前端只保存状态，没有在额度由可用变为耗尽时触发激活对话框。
+- 解决方案：处理成功后检查是否至少导出一个文件、仍未激活、未被封禁且 `trialRemaining === 0`；满足条件时立即打开激活对话框。失败任务和普通状态刷新不会触发。
+- 关键代码：`src/main.tsx` 的 `run` 中 `trialJustEnded` 判断和 `setActivationOpened(true)`。
+- 标签：Electron、React、试用额度、激活弹窗、授权、UX
+
+### 硬水印自动清理由三档收敛为两档
+
+- 问题：去硬水印自动清理提供轻度、标准、强力三档，用户难以判断区别；强力档会覆盖更深、更偏色的像素，与框选色阶兜底功能重叠且误伤风险较高。
+- 原因：强力档通过降低最低亮度并放宽中性容差扩大清理范围，但框选色阶已经能更精准地处理标准档无法去除的水印。
+- 解决方案：将轻度改名为“保守”，保留原低风险阈值；标准继续作为默认；删除强力档及后端阈值。历史请求中的 `strong` 会自动回退到标准档。
+- 关键代码：`src/main.tsx` 的硬水印力度 `SegmentedControl`；`src/vite-env.d.ts` 的 `HardWatermarkPreset`；`scripts/pdf_worker.py` 的 `HARD_WATERMARK_PRESETS`、`hard_watermark_options`。
+- 标签：PDF、硬水印、自动清理、阈值、框选色阶、防误删、UI 简化
+
+### 硬水印清晰度删除快速 150 DPI
+
+- 问题：硬水印清晰度提供快速 150 DPI、均衡 216 DPI、高清 300 DPI 三档，但 216 DPI 已能快速完成日常处理，150 DPI 容易使小字、细线和表格模糊。
+- 原因：单张扫描图片铺满页面时会优先保持原图分辨率，150 DPI 不会明显提速；它主要降低矢量或混合页面的回退光栅化分辨率。
+- 解决方案：删除快速 150 DPI，将均衡档改名为“标准 216 DPI”并继续作为默认，只保留标准和高清两档；历史 `fast` 请求自动回退到 216 DPI。
+- 关键代码：`src/main.tsx` 的清晰度 `SegmentedControl`；`src/vite-env.d.ts` 的 `HardWatermarkQuality`；`scripts/pdf_worker.py` 的 `HARD_WATERMARK_DPI_PRESETS`。
+- 标签：PDF、硬水印、DPI、清晰度、光栅化、UI 简化、兼容回退

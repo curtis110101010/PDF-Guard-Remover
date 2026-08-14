@@ -1,8 +1,8 @@
 /// <reference types="vite/client" />
 
 type ProcessMode = "unlock" | "watermark" | "hardWatermark" | "annotations";
-type HardWatermarkPreset = "light" | "standard" | "strong";
-type HardWatermarkQuality = "fast" | "balanced" | "high";
+type HardWatermarkPreset = "light" | "standard";
+type HardWatermarkQuality = "balanced" | "high";
 
 interface PickedWatermarkColor {
   r: number;
@@ -27,7 +27,6 @@ interface PdfProcessPayload {
     sourcePasswords?: Record<string, string>;
     hardWatermarkPreset?: HardWatermarkPreset;
     hardWatermarkQuality?: HardWatermarkQuality;
-    removeColoredWatermark?: boolean;
     hardWatermarkColors?: PickedWatermarkColor[];
     hardWatermarkColorTolerance?: number;
     clearHeaderText?: boolean;

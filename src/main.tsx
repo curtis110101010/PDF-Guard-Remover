@@ -152,6 +152,14 @@ function fileName(filePath: string) {
   return filePath.split(/[\\/]/).pop() || filePath;
 }
 
+function segmentedTooltipLabel(label: string, description: string) {
+  return (
+    <Tooltip label={description} withArrow multiline w={300} openDelay={350}>
+      <span className="segmented-option-tooltip">{label}</span>
+    </Tooltip>
+  );
+}
+
 function ActivationSuccessAnimation({ onFinished }: { onFinished: () => void }) {
   useEffect(() => {
     const timer = window.setTimeout(onFinished, 4200);
@@ -216,7 +224,6 @@ function App() {
   const [processPasswordRequest, setProcessPasswordRequest] = useState<PdfProcessPasswordRequest | null>(null);
   const [hardWatermarkPreset, setHardWatermarkPreset] = useState<HardWatermarkPreset>("standard");
   const [hardWatermarkQuality, setHardWatermarkQuality] = useState<HardWatermarkQuality>("balanced");
-  const [removeColoredWatermark, setRemoveColoredWatermark] = useState(false);
   const [pickedWatermarkColors, setPickedWatermarkColors] = useState<PickedWatermarkColor[]>([]);
   const [pickedColorTolerance, setPickedColorTolerance] = useState(24);
   const [colorPickerOpened, setColorPickerOpened] = useState(false);
@@ -390,7 +397,7 @@ function App() {
   const displayedChangelog = updateInfo?.releaseNotes?.length
     ? updateInfo.releaseNotes
     : [
-      "去硬水印支持清理彩色浅水印。",
+      "去硬水印支持框选区域分析色阶。",
       "修复“选择 PDF”无法导入文件的问题。",
       "优化默认窗口大小和内容显示。",
     ];
@@ -867,7 +874,6 @@ function App() {
         sourcePasswords,
         hardWatermarkPreset,
         hardWatermarkQuality,
-        removeColoredWatermark,
         hardWatermarkColors: pickedWatermarkColors,
         hardWatermarkColorTolerance: pickedColorTolerance,
         clearHeaderText,
@@ -877,7 +883,15 @@ function App() {
       },
     });
 
-    if (response.activationState) setActivationState(response.activationState);
+    if (response.activationState) {
+      setActivationState(response.activationState);
+      const trialJustEnded = response.ok
+        && response.items?.some((item) => item.ok && item.output)
+        && !response.activationState.activated
+        && !response.activationState.blacklisted
+        && response.activationState.trialRemaining === 0;
+      if (trialJustEnded) setActivationOpened(true);
+    }
 
     if (!response.ok) {
       setError(response.error || "处理失败");
@@ -1474,49 +1488,66 @@ function App() {
                   <Stack gap="sm">
                     {mode === "hardWatermark" && (
                       <Stack gap="sm">
-                        <SegmentedControl
-                          value={hardWatermarkQuality}
-                          onChange={(value) => setHardWatermarkQuality(value as HardWatermarkQuality)}
-                          data={[
-                            { label: "快速 150 DPI", value: "fast" },
-                            { label: "均衡 216 DPI", value: "balanced" },
-                            { label: "高清 300 DPI", value: "high" },
-                          ]}
-                        />
-                        <Text size="xs" c="dimmed">
-                          均衡档适合日常阅读和普通打印；高清档适合细小文字，但处理时间和文件体积更大。
-                        </Text>
-                        <SegmentedControl
-                          value={hardWatermarkPreset}
-                          onChange={(value) => setHardWatermarkPreset(value as HardWatermarkPreset)}
-                          disabled={pickedWatermarkColors.length > 0}
-                          data={[
-                            { label: "轻度", value: "light" },
-                            { label: "标准", value: "standard" },
-                            { label: "强力", value: "strong" },
-                          ]}
-                        />
-                        <Checkbox
-                          label="同时清理彩色浅水印"
-                          description="适合黑白扫描件；可能使彩色文字、图表或图片褪色"
-                          checked={removeColoredWatermark}
-                          onChange={(event) => setRemoveColoredWatermark(event.currentTarget.checked)}
-                          disabled={pickedWatermarkColors.length > 0}
-                        />
-                        <Button
-                          variant="light"
-                          leftSection={<Pipette size={16} />}
-                          onClick={openColorPicker}
-                          disabled={!files.length}
-                        >
-                          {pickedWatermarkColors.length ? `已分析 ${pickedWatermarkColors.length} 个色阶` : "预览 PDF 并框选水印区域"}
-                        </Button>
-                        <Text size="xs" c="dimmed">
-                          此功能为上面三种自动擦除力度无法清理干净时使用，仅适用于黑白扫描文档。
-                        </Text>
+                        <Stack gap={6}>
+                          <Text size="sm" fw={600}>清晰度选择</Text>
+                          <SegmentedControl
+                            value={hardWatermarkQuality}
+                            onChange={(value) => setHardWatermarkQuality(value as HardWatermarkQuality)}
+                            data={[
+                              {
+                                label: segmentedTooltipLabel("标准 216 DPI", "适合日常阅读和普通打印，兼顾清晰度、处理速度和输出文件体积。"),
+                                value: "balanced",
+                              },
+                              {
+                                label: segmentedTooltipLabel("高清 300 DPI", "适合细小文字和高质量打印，处理时间更长，输出文件体积也更大。"),
+                                value: "high",
+                              },
+                            ]}
+                          />
+                        </Stack>
+                        <Stack gap={6}>
+                          <Text size="sm" fw={600}>自动选择功能</Text>
+                          <SegmentedControl
+                            value={hardWatermarkPreset}
+                            onChange={(value) => setHardWatermarkPreset(value as HardWatermarkPreset)}
+                            disabled={pickedWatermarkColors.length > 0}
+                            data={[
+                              {
+                                label: segmentedTooltipLabel("保守", "只清理更浅、更接近中性的灰色像素，误伤风险较低，适合包含浅灰正文或底纹的文档。"),
+                                value: "light",
+                              },
+                              {
+                                label: segmentedTooltipLabel("标准", "扩大浅灰色识别范围，适合大多数普通浅灰硬水印。"),
+                                value: "standard",
+                              },
+                            ]}
+                          />
+                        </Stack>
+                        <Stack gap={6}>
+                          <Text size="sm" fw={600}>手动选择功能（高阶）</Text>
+                          <Tooltip
+                            label="彩色水印及自动清理无法去除的水印，请框选水印区域分析色阶后再处理。启用手动选择功能后，自动选择功能将暂时禁用。"
+                            withArrow
+                            multiline
+                            w={320}
+                            openDelay={350}
+                          >
+                            <span className="advanced-feature-tooltip-target">
+                              <Button
+                                variant="light"
+                                leftSection={<Pipette size={16} />}
+                                onClick={openColorPicker}
+                                disabled={!files.length}
+                                fullWidth
+                              >
+                                {pickedWatermarkColors.length ? `已分析 ${pickedWatermarkColors.length} 个色阶` : "框选彩色水印并分析色阶"}
+                              </Button>
+                            </span>
+                          </Tooltip>
+                        </Stack>
                         {pickedWatermarkColors.length > 0 && (
                           <Text size="xs" c="dimmed">
-                            已启用定向清理，只擦除与分析色阶相近的像素；自动强度和彩色识别暂不参与。
+                            已启用手动选择功能，只擦除与分析色阶相近的像素；自动选择功能已禁用。
                           </Text>
                         )}
                       </Stack>
