@@ -56,6 +56,187 @@ body {
   --button-hover: transparent !important;
 }
 
+.activation-success {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  animation: activation-layer-exit 400ms ease 3.8s forwards;
+}
+
+.activation-success-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(5, 10, 12, 0.82);
+  backdrop-filter: blur(12px);
+  animation: activation-backdrop-in 280ms ease-out both;
+}
+
+.activation-success-stage {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  width: min(440px, 84vw);
+  animation: activation-stage-in 650ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.activation-success-svg {
+  width: min(360px, 70vw);
+  overflow: visible;
+  filter: drop-shadow(0 22px 50px rgba(20, 184, 166, 0.2));
+}
+
+.activation-circuits {
+  fill: none;
+  stroke: #5eead4;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 150;
+  stroke-dashoffset: 150;
+  animation: activation-circuit-in 700ms ease-out 100ms forwards;
+}
+
+.activation-circuits circle {
+  fill: #5eead4;
+  stroke: none;
+  opacity: 0;
+  animation: activation-node-in 280ms ease-out 630ms forwards;
+}
+
+.activation-confirm-ring {
+  fill: none;
+  stroke: #f6c85f;
+  stroke-width: 2;
+  opacity: 0;
+  transform-origin: 180px 160px;
+  animation: activation-ring-pulse 720ms ease-out 1.25s both;
+}
+
+.activation-confirm-ring-inner {
+  stroke: #5eead4;
+  animation-delay: 1.34s;
+}
+
+.activation-lock {
+  filter: url(#activation-glow);
+}
+
+.activation-lock-shackle,
+.activation-lock-body {
+  fill: none;
+  stroke: url(#activation-lock-gradient);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.activation-lock-shackle {
+  stroke-width: 8;
+  stroke-dasharray: 220;
+  stroke-dashoffset: 220;
+  animation: activation-draw 620ms ease 420ms forwards, activation-unlock 520ms cubic-bezier(0.16, 1, 0.3, 1) 1.02s forwards;
+  transform-origin: 180px 132px;
+}
+
+.activation-lock-body {
+  stroke-width: 5;
+  stroke-dasharray: 520;
+  stroke-dashoffset: 520;
+  animation: activation-draw 620ms ease 480ms forwards;
+}
+
+.activation-lock-panel {
+  fill: rgba(14, 116, 107, 0.17);
+  stroke: rgba(153, 246, 228, 0.16);
+  opacity: 0;
+  animation: activation-panel-in 400ms ease 800ms forwards;
+}
+
+.activation-check {
+  fill: none;
+  stroke: #f6c85f;
+  stroke-width: 9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 110;
+  stroke-dashoffset: 110;
+  animation: activation-draw 430ms ease-out 1.22s forwards;
+}
+
+.activation-sparks {
+  fill: none;
+  stroke: #f6c85f;
+  stroke-width: 4;
+  stroke-linecap: round;
+  opacity: 0;
+  animation: activation-spark-in 520ms ease-out 1.42s both;
+}
+
+.activation-success-copy {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  margin-top: -4px;
+  opacity: 0;
+  transform: translateY(12px);
+  animation: activation-copy-in 500ms ease-out 1.35s forwards;
+}
+
+.activation-success-copy strong {
+  color: #f8fafc;
+  font-size: 30px;
+  line-height: 1.2;
+  letter-spacing: 0;
+}
+
+.activation-success-copy span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #a7b7b5;
+  font-size: 14px;
+  letter-spacing: 0;
+}
+
+.activation-success-copy i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2dd4bf;
+  box-shadow: 0 0 10px #2dd4bf;
+}
+
+@keyframes activation-backdrop-in { from { opacity: 0; } }
+@keyframes activation-stage-in { from { opacity: 0; transform: scale(0.78); } }
+@keyframes activation-layer-exit { to { opacity: 0; transform: scale(1.04); } }
+@keyframes activation-draw { to { stroke-dashoffset: 0; } }
+@keyframes activation-circuit-in { to { stroke-dashoffset: 0; } }
+@keyframes activation-node-in { from { opacity: 0; transform: scale(0); } to { opacity: 1; transform: scale(1); } }
+@keyframes activation-panel-in { to { opacity: 1; } }
+@keyframes activation-unlock { to { transform: translateY(-9px); } }
+@keyframes activation-ring-pulse { 0% { opacity: 0; transform: scale(0.72); } 35% { opacity: 0.8; } 100% { opacity: 0; transform: scale(1.18); } }
+@keyframes activation-spark-in { 0% { opacity: 0; stroke-dasharray: 0 30; } 40% { opacity: 1; } 100% { opacity: 0; stroke-dasharray: 30 0; } }
+@keyframes activation-copy-in { to { opacity: 1; transform: translateY(0); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .activation-success,
+  .activation-success-backdrop,
+  .activation-success-stage,
+  .activation-circuits,
+  .activation-confirm-ring,
+  .activation-lock-shackle,
+  .activation-lock-body,
+  .activation-lock-panel,
+  .activation-check,
+  .activation-sparks,
+  .activation-success-copy {
+    animation-duration: 1ms !important;
+    animation-delay: 0ms !important;
+  }
+}
+
 .mantine-AppShell-main {
   height: calc(100vh - 64px);
   overflow: hidden;

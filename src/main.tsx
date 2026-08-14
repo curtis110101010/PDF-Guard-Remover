@@ -152,6 +152,58 @@ function fileName(filePath: string) {
   return filePath.split(/[\\/]/).pop() || filePath;
 }
 
+function ActivationSuccessAnimation({ onFinished }: { onFinished: () => void }) {
+  useEffect(() => {
+    const timer = window.setTimeout(onFinished, 4200);
+    return () => window.clearTimeout(timer);
+  }, [onFinished]);
+
+  return (
+    <div className="activation-success" role="status" aria-live="polite">
+      <div className="activation-success-backdrop" />
+      <div className="activation-success-stage">
+        <svg className="activation-success-svg" viewBox="0 0 360 320" aria-hidden="true">
+          <defs>
+            <linearGradient id="activation-lock-gradient" x1="98" y1="72" x2="250" y2="250" gradientUnits="userSpaceOnUse">
+              <stop stopColor="#8ff7ea" />
+              <stop offset="0.55" stopColor="#2dd4bf" />
+              <stop offset="1" stopColor="#f6c85f" />
+            </linearGradient>
+            <filter id="activation-glow" x="-60%" y="-60%" width="220%" height="220%">
+              <feGaussianBlur stdDeviation="4" result="blur" />
+              <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
+            </filter>
+          </defs>
+          <g className="activation-circuits" transform="translate(0 12)">
+            <path d="M18 104h62l16 16" />
+            <path d="M18 216h62l16-16" />
+            <path d="M342 104h-62l-16 16" />
+            <path d="M342 216h-62l-16-16" />
+            <circle cx="18" cy="104" r="4" /><circle cx="18" cy="216" r="4" />
+            <circle cx="342" cy="104" r="4" /><circle cx="342" cy="216" r="4" />
+          </g>
+          <circle className="activation-confirm-ring" cx="180" cy="160" r="112" />
+          <circle className="activation-confirm-ring activation-confirm-ring-inner" cx="180" cy="160" r="94" />
+          <g className="activation-lock">
+            <path className="activation-lock-shackle" d="M136 137V111c0-28 18-47 44-47s44 19 44 47v16" />
+            <path className="activation-lock-body" d="M119 132h122c8 0 14 6 14 14v83c0 8-6 14-14 14H119c-8 0-14-6-14-14v-83c0-8 6-14 14-14Z" />
+            <path className="activation-lock-panel" d="M121 150h118v75H121z" />
+            <path className="activation-check" d="m145 185 24 23 48-54" />
+          </g>
+          <g className="activation-sparks">
+            <path d="M180 24v18" /><path d="m278 62-13 13" /><path d="M318 160h-18" />
+            <path d="m278 258-13-13" /><path d="M82 258l13-13" /><path d="M42 160h18" /><path d="M82 62l13 13" />
+          </g>
+        </svg>
+        <div className="activation-success-copy">
+          <strong>永久激活完成</strong>
+          <span><i /> 授权已写入本机 · 全部功能已解锁</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function App() {
   const [mode, setMode] = useState<ProcessMode>("unlock");
   const [files, setFiles] = useState<string[]>([]);
@@ -203,6 +255,9 @@ function App() {
   const [activationKey, setActivationKey] = useState("");
   const [activationError, setActivationError] = useState("");
   const [activating, setActivating] = useState(false);
+  const [activationSuccessVisible, setActivationSuccessVisible] = useState(
+    () => import.meta.env.DEV && new URLSearchParams(window.location.search).has("previewActivation"),
+  );
   const [machineCodeCopied, setMachineCodeCopied] = useState(false);
   const [announcementOpened, setAnnouncementOpened] = useState(false);
   const [announcement, setAnnouncement] = useState<AnnouncementResponse | null>(null);
@@ -222,6 +277,7 @@ function App() {
   const sourcePasswordsRef = useRef<Record<string, string>>({});
 
   const activeMode = useMemo(() => modes.find((item) => item.value === mode)!, [mode]);
+  const closeActivationSuccess = useCallback(() => setActivationSuccessVisible(false), []);
   const successCount = results.filter((item) => item.ok).length;
   const failedCount = results.filter((item) => !item.ok).length;
   const processedCount = Object.values(taskProgress).filter((item) => item.status === "completed" || item.status === "failed").length;
@@ -366,6 +422,7 @@ function App() {
     if (response.ok) {
       setActivationKey("");
       setActivationOpened(false);
+      setActivationSuccessVisible(true);
     } else {
       setActivationError(response.error || "激活密钥无效");
     }
@@ -850,6 +907,9 @@ function App() {
 
   return (
     <MantineProvider defaultColorScheme="dark" theme={{ primaryColor: "teal", radius: { md: "8px", lg: "8px" } }}>
+      {activationSuccessVisible && (
+        <ActivationSuccessAnimation onFinished={closeActivationSuccess} />
+      )}
       <Modal
         opened={activationOpened}
         onClose={() => !activating && setActivationOpened(false)}

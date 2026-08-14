@@ -444,3 +444,17 @@
 - 解决方案：只检查分页页眉 Artifact 中首个文字对象之前的绘制内容；组合浅灰填充、至少 8 次填充、40 段曲线、覆盖页面中部的大尺寸范围等条件，精确删除矢量轮廓路径，保留同块内版权文字及正文文字层。
 - 关键代码：`scripts/pdf_worker.py` 的 `collect_pagination_header_vector_watermark_blocks`、`pagination_header_artifact`、`path_operation_points`。
 - 标签：PDF、Word、水印、Artifact、页眉、矢量轮廓、无损清理、防误删
+### 激活动画锁体描边显示不完整
+
+- 问题：新版激活完成动画播放约一秒后，锁体轮廓显示不完整，锁扣位移后也像断开。
+- 原因：锁体 SVG 路径的实际长度超过统一设置的 `stroke-dasharray: 360`，动画结束后仍有部分路径处于虚线空白段；锁扣同时旋转和平移，加重了轮廓断裂感。
+- 解决方案：为锁体和锁扣分别设置足够的描边长度；锁扣解锁动作改为垂直弹起，确保最终停留画面保持完整轮廓。
+- 关键代码：`src/styles.css` 的 `.activation-lock-body`、`.activation-lock-shackle`、`activation-unlock`。
+- 标签：Electron、React、SVG、激活动画、描边动画、UI
+### 激活动画电路线穿过锁体
+
+- 问题：激活完成动画中的四条电路线延伸到半透明锁体内部，影响锁图形的完整性。
+- 原因：线路 SVG 路径端点位于锁体横向范围内，锁体面板使用半透明填充，无法遮住下层线路。
+- 解决方案：缩短四条线路并让端点停在锁体外侧，保留视觉间距，线路只汇聚到锁边而不进入锁身。
+- 关键代码：`src/main.tsx` 的 `.activation-circuits` SVG 路径。
+- 标签：React、SVG、激活动画、电路线、图层、UI
