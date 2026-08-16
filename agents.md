@@ -498,3 +498,11 @@
 - 解决方案：删除快速 150 DPI，将均衡档改名为“标准 216 DPI”并继续作为默认，只保留标准和高清两档；历史 `fast` 请求自动回退到 216 DPI。
 - 关键代码：`src/main.tsx` 的清晰度 `SegmentedControl`；`src/vite-env.d.ts` 的 `HardWatermarkQuality`；`scripts/pdf_worker.py` 的 `HARD_WATERMARK_DPI_PRESETS`。
 - 标签：PDF、硬水印、DPI、清晰度、光栅化、UI 简化、兼容回退
+
+### 私有源码仓库向公有发布仓库跨仓库发版
+
+- 问题：源码保存在私有仓库，但安装包需要集中发布到独立公有仓库，方便用户直接下载和自动更新。
+- 原因：GitHub Actions 默认的 `GITHUB_TOKEN` 只对当前私有仓库有效，不能直接向另一个公有仓库创建 Release 或上传资产；electron-builder 的发布仓库配置也必须与安装包实际位置一致。
+- 解决方案：创建公有仓库 `curtis110101010/PDF-Guard`；在私有仓库保存具有目标仓库写权限的 `RELEASE_REPO_TOKEN` Actions Secret；所有 `softprops/action-gh-release` 步骤通过 `repository` 和 `token` 将 Windows、macOS 产物上传到公有仓库，并同步修改 electron-builder 的 GitHub publish 目标。
+- 关键代码：`.github/workflows/release.yml` 的跨仓库 `repository`、`token` 配置；`package.json` 的 `build.publish.repo`；私有仓库 Actions Secret `RELEASE_REPO_TOKEN`。
+- 标签：GitHub Actions、跨仓库发布、GitHub Releases、Actions Secret、electron-builder、公有仓库、私有源码
