@@ -60,6 +60,7 @@ import "@mantine/core/styles.css";
 import "@mantine/dropzone/styles.css";
 import "./styles.css";
 import { manualUpdateLinks } from "./update-links";
+import { StartupAnimation } from "./StartupAnimation";
 
 const COLOR_PICKER_MIN_ZOOM = 10;
 const COLOR_PICKER_MAX_ZOOM = 3000;
@@ -213,6 +214,7 @@ function ActivationSuccessAnimation({ onFinished }: { onFinished: () => void }) 
 }
 
 function App() {
+  const [startupVisible, setStartupVisible] = useState(true);
   const [mode, setMode] = useState<ProcessMode>("unlock");
   const [files, setFiles] = useState<string[]>([]);
   const [outputDir, setOutputDir] = useState("");
@@ -921,6 +923,7 @@ function App() {
 
   return (
     <MantineProvider defaultColorScheme="dark" theme={{ primaryColor: "teal", radius: { md: "8px", lg: "8px" } }}>
+      {startupVisible && <StartupAnimation onFinished={() => setStartupVisible(false)} />}
       {activationSuccessVisible && (
         <ActivationSuccessAnimation onFinished={closeActivationSuccess} />
       )}
