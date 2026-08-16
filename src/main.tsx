@@ -1578,15 +1578,19 @@ function App() {
                   </Stack>
 
                   <Stack gap={4} align="center">
-                    <Button
-                      leftSection={<Play size={17} />}
-                      onClick={run}
-                      disabled={!canRun}
-                      loading={busy}
-                      style={{ minWidth: 184 }}
+                    <div
+                      className={`start-processing-button-shell${!canRun ? " is-disabled" : ""}`}
                     >
-                      {busy ? `开始处理 ${Math.round(progressPercent)}%` : "开始处理"}
-                    </Button>
+                      <Button
+                        className="start-processing-button"
+                        leftSection={<Play size={17} />}
+                        onClick={run}
+                        disabled={!canRun}
+                        loading={busy}
+                      >
+                        {busy ? `开始处理 ${Math.round(progressPercent)}%` : "开始处理"}
+                      </Button>
+                    </div>
                     {!canRun && (
                       <Text size="xs" c={runBlockedMessage === "未激活版本的 3 个文件导出额度已用完，请先激活软件" ? "red" : "dimmed"}>
                         {runBlockedMessage}

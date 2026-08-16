@@ -56,6 +56,81 @@ body {
   --button-hover: transparent !important;
 }
 
+.start-processing-button-shell {
+  position: relative;
+  display: inline-flex;
+  isolation: isolate;
+}
+
+.start-processing-button-shell::before,
+.start-processing-button-shell::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+}
+
+.start-processing-button-shell::before {
+  inset: -4px;
+  border-radius: 11px;
+  background: linear-gradient(-45deg, #e81cff 0%, #40c9ff 100%);
+  z-index: -1;
+  transition: transform 600ms cubic-bezier(0.175, 0.885, 0.32, 1.275);
+}
+
+.start-processing-button-shell::after {
+  inset: -1px;
+  border-radius: 10px;
+  background: linear-gradient(-45deg, #fc00ff 0%, #00dbde 100%);
+  filter: blur(18px);
+  opacity: 0.58;
+  z-index: -2;
+  transition: filter 240ms ease, opacity 240ms ease;
+}
+
+.start-processing-button {
+  min-width: 184px;
+  height: 40px;
+  border: 0;
+  border-radius: 8px;
+  color: #fff;
+  background: #050607;
+  --button-bg: #050607;
+  --button-hover: #050607;
+}
+
+.start-processing-button-shell:not(.is-disabled):hover::before {
+  transform: rotate(-180deg);
+}
+
+.start-processing-button-shell:not(.is-disabled):hover::after {
+  filter: blur(28px);
+  opacity: 0.78;
+}
+
+.start-processing-button-shell:not(.is-disabled):active::before {
+  transform: rotate(-180deg) scale(0.88);
+}
+
+.start-processing-button-shell.is-disabled::before,
+.start-processing-button-shell.is-disabled::after {
+  opacity: 0.2;
+  filter: none;
+}
+
+.start-processing-button:disabled {
+  color: rgba(255, 255, 255, 0.48);
+  background: #17191c;
+  --button-bg: #17191c;
+  --button-hover: #17191c;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .start-processing-button-shell::before,
+  .start-processing-button-shell::after {
+    transition: none;
+  }
+}
+
 .activation-success {
   position: fixed;
   inset: 0;
