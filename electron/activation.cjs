@@ -227,16 +227,21 @@ function trialChecksum(machineCode, trialExports) {
     .digest("hex");
 }
 
-function createActivationManager({ getUserDataPath, log = () => undefined }) {
+function createActivationManager({ getUserDataPath, getInstallDir = () => "", log = () => undefined }) {
   let identityPromise;
   const identity = () => {
     if (!identityPromise) identityPromise = machineIdentity();
     return identityPromise;
   };
-  const activationPaths = (fileName) => uniquePaths([
-    path.join(getUserDataPath(), fileName),
-    path.join(activationBackupDir(), fileName),
-  ]);
+  const activationPaths = (fileName) => {
+    const paths = [
+      path.join(getUserDataPath(), fileName),
+      path.join(activationBackupDir(), fileName),
+    ];
+    const installDir = getInstallDir();
+    if (installDir) paths.push(path.join(installDir, fileName));
+    return uniquePaths(paths);
+  };
   const licensePaths = () => activationPaths("activation-license.json");
   const trialPaths = () => activationPaths("activation-trial.json");
 

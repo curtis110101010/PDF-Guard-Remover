@@ -3,8 +3,11 @@ setlocal
 cd /d "%~dp0"
 title PDF Guard Remover - Development
 
+if exist "%LocalAppData%\Programs\nodejs\node.exe" set "PATH=%LocalAppData%\Programs\nodejs;%PATH%"
+if exist "%LocalAppData%\Programs\Python\Python312\python.exe" set "PATH=%LocalAppData%\Programs\Python\Python312;%LocalAppData%\Programs\Python\Python312\Scripts;%PATH%"
 if exist "%ProgramFiles%\nodejs\node.exe" set "PATH=%ProgramFiles%\nodejs;%PATH%"
 set "NPM_CMD=%ProgramFiles%\nodejs\npm.cmd"
+if not exist "%NPM_CMD%" set "NPM_CMD=%LocalAppData%\Programs\nodejs\npm.cmd"
 if not exist "%NPM_CMD%" (
   set "NPM_CMD="
   for /f "delims=" %%I in ('where npm.cmd 2^>nul') do set "NPM_CMD=%%I"

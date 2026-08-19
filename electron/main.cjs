@@ -35,6 +35,7 @@ function appendLog(scope, data) {
 
 const activationManager = createActivationManager({
   getUserDataPath: () => app.getPath("userData"),
+  getInstallDir: () => app.isPackaged ? path.dirname(process.execPath) : "",
   log: appendLog,
 });
 let reservedTrialExports = 0;

@@ -381,6 +381,14 @@
 - 关键代码：`electron/activation.cjs` 的 `activationBackupDir`、`activationPaths`、`readLicense`、`readTrial`、`syncJsonToPaths`。
 - 标签：Electron、离线激活、持久化、备份恢复、Windows、macOS、试用限制
 
+### 激活文件增加安装目录备份
+
+- 问题：重装 Windows 会同时清除 Electron `userData` 和 `%LOCALAPPDATA%` 激活备份，导致永久激活状态丢失。
+- 原因：原有两份激活文件都位于系统盘用户目录，没有在软件所在目录保留可跨系统重装的副本。
+- 解决方案：正式打包版本把软件可执行文件所在目录加入激活文件和试用状态的同步路径；启动时任意位置存在有效记录都会回写其他位置。安装目录不可写时只记录日志，继续使用原有用户目录备份，不影响激活和运行。
+- 关键代码：`electron/activation.cjs` 的 `createActivationManager`、`activationPaths`、`syncJsonToPaths`；`electron/main.cjs` 的 `getInstallDir`。
+- 标签：Electron、离线激活、安装目录、三副本、系统重装、备份恢复
+
 ### GitHub 远程机器码黑名单
 
 - 问题：需要在软件启动时静默检查某台电脑是否被封禁，并在命中后阻止继续处理 PDF。
