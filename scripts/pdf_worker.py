@@ -707,6 +707,133 @@ def collect_watermark_xobjects(page) -> set[str]:
     return matches
 
 
+def resolved_object(value):
+    try:
+        return value.get_object()
+    except Exception:
+        return value
+
+
+def form_xobjects(value) -> dict:
+    obj = resolved_object(value)
+    resources = resolved_object(obj.get("/Resources") or {})
+    return resolved_object(resources.get("/XObject") or {})
+
+
+def form_bbox_size(value) -> tuple[float, float]:
+    bbox = resolved_object(value).get("/BBox") or []
+    if len(bbox) != 4:
+        return 0.0, 0.0
+    try:
+        return abs(float(bbox[2]) - float(bbox[0])), abs(float(bbox[3]) - float(bbox[1]))
+    except (TypeError, ValueError):
+        return 0.0, 0.0
+
+
+def form_structure_signature(value, pdf):
+    obj = resolved_object(value)
+    try:
+        content = ContentStream(obj, pdf)
+    except Exception:
+        return None
+    child_types = []
+    for _name, child_ref in form_xobjects(obj).items():
+        child = resolved_object(child_ref)
+        child_types.append((str(child.get("/Subtype", "")), form_bbox_size(child)))
+    return obj.get_data(), form_bbox_size(obj), tuple(sorted(child_types))
+
+
+def contains_text_or_image(value, pdf, visited=None) -> bool:
+    visited = visited if visited is not None else set()
+    obj = resolved_object(value)
+    marker = id(obj)
+    if marker in visited:
+        return False
+    visited.add(marker)
+    if str(obj.get("/Subtype", "")) == "/Image":
+        return True
+    try:
+        content = ContentStream(obj, pdf)
+    except Exception:
+        return True
+    if any(operator_name(operator) in {"BT", "Tj", "TJ", "'", '"'} for _operands, operator in content.operations):
+        return True
+    return any(contains_text_or_image(child, pdf, visited) for child in form_xobjects(obj).values())
+
+
+def is_repeated_tiled_form(value, pdf, page_width: float, page_height: float, depth=0) -> bool:
+    if depth > 3:
+        return False
+    obj = resolved_object(value)
+    if str(obj.get("/Subtype", "")) != "/Form":
+        return False
+    try:
+        content = ContentStream(obj, pdf)
+    except Exception:
+        return False
+
+    calls = [str(operands[0]) for operands, operator in content.operations if operator_name(operator) == "Do" and operands]
+    xobjects = form_xobjects(obj)
+    children = [xobjects.get(NameObject(name)) for name in calls]
+    children = [child for child in children if child is not None and str(resolved_object(child).get("/Subtype", "")) == "/Form"]
+
+    if len(calls) == 1 and len(children) == 1:
+        return is_repeated_tiled_form(children[0], pdf, page_width, page_height, depth + 1)
+    if len(calls) < 8 or len(children) != len(calls):
+        return False
+
+    signatures = [form_structure_signature(child, pdf) for child in children]
+    if not signatures[0] or any(signature != signatures[0] for signature in signatures[1:]):
+        return False
+
+    tile_width, tile_height = form_bbox_size(children[0])
+    if not tile_width or not tile_height or tile_width * tile_height > page_width * page_height * 0.08:
+        return False
+
+    placements = []
+    for child in children:
+        matrix = resolved_object(child).get("/Matrix") or []
+        if len(matrix) != 6:
+            return False
+        try:
+            placements.append((float(matrix[4]), float(matrix[5])))
+        except (TypeError, ValueError):
+            return False
+    xs = {round(x, 2) for x, _y in placements}
+    ys = {round(y, 2) for _x, y in placements}
+    if len(xs) < 3 or len(ys) < 3 or max(xs) - min(xs) < page_width * 0.55 or max(ys) - min(ys) < page_height * 0.55:
+        return False
+    return not contains_text_or_image(obj, pdf)
+
+
+def collect_tiled_form_watermark_xobjects(page) -> set[str]:
+    resources = resolved_object(page.get("/Resources") or {})
+    xobjects = resolved_object(resources.get("/XObject") or {})
+    page_width = float(page.mediabox.width)
+    page_height = float(page.mediabox.height)
+    matches = set()
+    for name, ref in xobjects.items():
+        obj = resolved_object(ref)
+        if str(obj.get("/Subtype", "")) != "/Form":
+            continue
+        width, height = form_bbox_size(obj)
+        if width < page_width * 0.85 or height < page_height * 0.85:
+            continue
+        if is_repeated_tiled_form(obj, page.pdf, page_width, page_height):
+            matches.add(str(name))
+    return matches
+
+
+def collect_named_xobject_blocks(content, names: set[str]) -> list[tuple[int, int]]:
+    if not names:
+        return []
+    return [
+        (index, index)
+        for index, (operands, operator) in enumerate(content.operations)
+        if operator_name(operator) == "Do" and operands and str(operands[0]) in names
+    ]
+
+
 def page_xobject_names_by_xref(page) -> dict[int, str]:
     resources = page.get("/Resources") or {}
     xobjects = resources.get("/XObject") or {}
@@ -788,11 +915,13 @@ def filter_content_watermarks(page, layer_names: set[str], footer_image_names: s
     content = ContentStream(contents, page.pdf)
     low_alpha_states = low_alpha_graphics_states(page)
     watermark_xobjects = collect_watermark_xobjects(page)
+    tiled_form_xobjects = collect_tiled_form_watermark_xobjects(page)
     blocks: list[tuple[int, int]] = []
     blocks.extend(collect_watermark_artifact_blocks(content))
     blocks.extend(collect_pagination_header_vector_watermark_blocks(content, page))
     blocks.extend(collect_repeated_transparent_text_blocks(content, low_alpha_states))
     blocks.extend(collect_transparent_xobject_blocks(content, low_alpha_states, watermark_xobjects))
+    blocks.extend(collect_named_xobject_blocks(content, tiled_form_xobjects))
     blocks.extend(collect_footer_image_blocks(content, footer_image_names or set()))
 
     if layer_names:
@@ -829,7 +958,7 @@ def filter_content_watermarks(page, layer_names: set[str], footer_image_names: s
         skip_indexes.update(range(start, end + 1))
     if skip_indexes:
         content.operations = [operation for index, operation in enumerate(content.operations) if index not in skip_indexes]
-        remove_xobject_resource_entries(page, footer_image_names or set())
+        remove_xobject_resource_entries(page, (footer_image_names or set()) | tiled_form_xobjects)
 
     write_content_stream(page, content.operations)
     return True
