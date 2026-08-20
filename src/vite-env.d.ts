@@ -126,6 +126,10 @@ interface WatermarkColorAnalysisResponse {
   coveredPixels?: number;
   coverage?: number;
   truncated?: boolean;
+  nativeResolution?: boolean;
+  analysisDpi?: number;
+  analysisWidth?: number;
+  analysisHeight?: number;
 }
 
 interface UpdateStatusPayload {
@@ -197,6 +201,7 @@ interface Window {
       page: number,
       clip: NormalizedPageRect,
       tolerance: number,
+      quality: HardWatermarkQuality,
     ) => Promise<WatermarkColorAnalysisResponse>;
     process: (payload: PdfProcessPayload) => Promise<PdfProcessResponse>;
     respondProcessPassword: (token: string, password?: string, skip?: boolean) => Promise<{ ok: boolean; error?: string }>;

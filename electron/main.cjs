@@ -8,12 +8,17 @@ const { createActivationManager, normalizeMachineCode } = require("./activation.
 const isDev = !app.isPackaged;
 let mainWindow;
 let logPath;
-const UPDATE_METADATA_URL = "https://curtis110101010.github.io/PDF-Guard-Remover-Update/update.json";
+const GITCODE_RAW_API_BASE = "https://api.gitcode.com/api/v5/repos/curtis110101010/pdf-guard-remover/raw";
+const UPDATE_METADATA_URL = `${GITCODE_RAW_API_BASE}/update.json?ref=main`;
 const UPDATE_METADATA_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-const ANNOUNCEMENT_URL = "https://curtis110101010.github.io/PDF-Guard-Remover-Update/announcement.json";
+const ANNOUNCEMENT_URL = `${GITCODE_RAW_API_BASE}/announcement.json?ref=main`;
 const MACHINE_BLACKLIST_URL = process.env.PDF_GUARD_MACHINE_BLACKLIST_URL
-  || "https://curtis110101010.github.io/PDF-Guard-Remover-Update/machine-codes.txt";
+  || `${GITCODE_RAW_API_BASE}/machine-codes.txt?ref=main`;
+
+function cacheBustedUrl(url, timestamp = Date.now()) {
+  return `${url}${url.includes("?") ? "&" : "?"}t=${timestamp}`;
+}
 
 function getLogPath() {
   if (!logPath) {
@@ -168,7 +173,7 @@ function normalizeBlacklistMachineCodes(value) {
 async function fetchMachineBlacklist(machineCode) {
   const now = Date.now();
   try {
-    const response = await net.fetch(`${MACHINE_BLACKLIST_URL}?t=${now}`, {
+    const response = await net.fetch(cacheBustedUrl(MACHINE_BLACKLIST_URL, now), {
       headers: { Accept: "text/plain, application/json", "Cache-Control": "no-cache" },
       signal: AbortSignal.timeout(8000),
     });
@@ -301,7 +306,7 @@ async function getUpdateMetadata(force = false) {
   }
 
   try {
-    const response = await net.fetch(UPDATE_METADATA_URL, {
+    const response = await net.fetch(cacheBustedUrl(UPDATE_METADATA_URL, now), {
       headers: { Accept: "application/json", "Cache-Control": "no-cache" },
       signal: AbortSignal.timeout(8000),
     });
@@ -351,7 +356,7 @@ function normalizeAnnouncement(value) {
 
 async function getAnnouncement() {
   try {
-    const response = await net.fetch(`${ANNOUNCEMENT_URL}?t=${Date.now()}`, {
+    const response = await net.fetch(cacheBustedUrl(ANNOUNCEMENT_URL), {
       headers: { Accept: "application/json", "Cache-Control": "no-cache" },
       signal: AbortSignal.timeout(8000),
     });
@@ -682,6 +687,7 @@ ipcMain.handle("pdf:analyze-watermark-colors", async (_event, payload) => runPdf
     sourcePassword: payload?.sourcePassword || "",
     clip: payload?.clip,
     tolerance: payload?.tolerance,
+    hardWatermarkQuality: payload?.quality,
   },
 }, "pdf-analyze-watermark-colors"));
 

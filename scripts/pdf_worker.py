@@ -4,7 +4,6 @@ import os
 import re
 import sys
 import tempfile
-from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
@@ -1208,7 +1207,7 @@ def hard_watermark_options(options: dict):
         "min_rgb": int(preset["min_rgb"]),
         "max_rgb": int(preset["max_rgb"]),
         "neutral_tolerance": int(preset["neutral_tolerance"]),
-        "picked_colors": picked_colors[:16],
+        "picked_colors": picked_colors[:64],
         "picked_color_tolerance": max(2, min(80, int(options.get("hardWatermarkColorTolerance") or 24))),
         "dpi": HARD_WATERMARK_DPI_PRESETS.get(
             options.get("hardWatermarkQuality") or "balanced",
@@ -1263,6 +1262,9 @@ def clean_hard_watermark_pixels(pixmap, cleanup_options: dict) -> tuple[object, 
 
 
 PDF_PREVIEW_BASE_SCALE = 2.0
+PDF_PREVIEW_DISPLAY_SCALE = 1.25
+PDF_PREVIEW_DISPLAY_MAX_PIXELS = 3_000_000
+PDF_PREVIEW_DISPLAY_JPEG_QUALITY = 82
 PDF_PREVIEW_MAX_REGION_SCALE = 60.0
 PDF_PREVIEW_MAX_REGION_PIXELS = 12_000_000
 HARD_WATERMARK_MAX_ANALYZED_COLORS = 16
@@ -1337,20 +1339,24 @@ def resolve_source_password(file_path: str, password: str, input_callback=None) 
 def render_pdf_preview(input_path: str, password: str, page_number: int):
     document, page, selected_page = open_pdf_preview_page(input_path, password, page_number)
     try:
+        page_pixels = page.rect.width * page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
+        render_scale = PDF_PREVIEW_DISPLAY_SCALE
+        if page_pixels > PDF_PREVIEW_DISPLAY_MAX_PIXELS:
+            render_scale *= (PDF_PREVIEW_DISPLAY_MAX_PIXELS / page_pixels) ** 0.5
         pixmap = page.get_pixmap(
-            matrix=fitz.Matrix(PDF_PREVIEW_BASE_SCALE, PDF_PREVIEW_BASE_SCALE),
+            matrix=fitz.Matrix(render_scale, render_scale),
             alpha=False,
             colorspace=fitz.csRGB,
         )
-        png = pixmap.tobytes("png")
+        preview_image = pixmap.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
         return {
             "ok": True,
             "page": selected_page,
             "pageCount": document.page_count,
             "width": pixmap.width,
             "height": pixmap.height,
-            "renderScale": PDF_PREVIEW_BASE_SCALE,
-            "dataUrl": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
+            "renderScale": render_scale,
+            "dataUrl": "data:image/jpeg;base64," + base64.b64encode(preview_image).decode("ascii"),
         }
     finally:
         document.close()
@@ -1441,24 +1447,29 @@ def analyze_watermark_colors(input_path: str, password: str, page_number: int, o
             page_rect.x0 + x1 * page_rect.width,
             page_rect.y0 + y1 * page_rect.height,
         )
+        native_matrix = native_scan_page_matrix(page)
+        fallback_dpi = HARD_WATERMARK_DPI_PRESETS.get(
+            options.get("hardWatermarkQuality") or "balanced",
+            HARD_WATERMARK_DPI_PRESETS["balanced"],
+        )
+        render_matrix = native_matrix or fitz.Matrix(fallback_dpi / 72, fallback_dpi / 72)
         pixmap = page.get_pixmap(
-            matrix=fitz.Matrix(PDF_PREVIEW_BASE_SCALE, PDF_PREVIEW_BASE_SCALE),
+            matrix=render_matrix,
             clip=clip_rect,
             alpha=False,
             colorspace=fitz.csRGB,
         )
-        histogram = Counter()
-        for index in range(0, len(pixmap.samples), 3):
-            color = tuple(pixmap.samples[index : index + 3])
-            if min(color) >= HARD_WATERMARK_WHITE_BACKGROUND_MIN:
-                continue
-            histogram[color] += 1
-
-        analyzed_pixels = sum(histogram.values())
+        pixels = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(-1, 3)
+        pixels = pixels[pixels.min(axis=1) < HARD_WATERMARK_WHITE_BACKGROUND_MIN]
+        analyzed_pixels = int(pixels.shape[0])
         if analyzed_pixels == 0:
             raise RuntimeError("框选区域内未发现非白色水印像素")
 
-        remaining = dict(histogram)
+        unique_colors, color_counts = np.unique(pixels, axis=0, return_counts=True)
+        remaining = {
+            tuple(int(channel) for channel in color): int(count)
+            for color, count in zip(unique_colors, color_counts)
+        }
         palette = []
         covered_pixels = 0
         while remaining and len(palette) < HARD_WATERMARK_MAX_ANALYZED_COLORS:
@@ -1486,6 +1497,10 @@ def analyze_watermark_colors(input_path: str, password: str, page_number: int, o
             "coveredPixels": covered_pixels,
             "coverage": covered_pixels / analyzed_pixels,
             "truncated": bool(remaining),
+            "nativeResolution": native_matrix is not None,
+            "analysisDpi": ((render_matrix.a + render_matrix.d) / 2) * 72,
+            "analysisWidth": pixmap.width,
+            "analysisHeight": pixmap.height,
         }
     finally:
         document.close()

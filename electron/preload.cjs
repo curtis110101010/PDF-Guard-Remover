@@ -48,12 +48,13 @@ contextBridge.exposeInMainWorld("pdfTool", {
     scale,
     clip,
   }),
-  analyzeWatermarkColors: (file, sourcePassword, page, clip, tolerance) => ipcRenderer.invoke("pdf:analyze-watermark-colors", {
+  analyzeWatermarkColors: (file, sourcePassword, page, clip, tolerance, quality) => ipcRenderer.invoke("pdf:analyze-watermark-colors", {
     file,
     sourcePassword,
     page,
     clip,
     tolerance,
+    quality,
   }),
   process: (payload) => ipcRenderer.invoke("pdf:process", payload),
   respondProcessPassword: (token, password = "", skip = false) => ipcRenderer.invoke("pdf:process-password-response", {

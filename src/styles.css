@@ -650,6 +650,25 @@ body {
   max-width: 620px;
 }
 
+.preview-page-jump {
+  min-width: 94px;
+}
+
+.preview-page-input {
+  width: 58px;
+}
+
+.preview-page-input input {
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.preview-page-total {
+  min-width: 28px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
 .watermark-color-picker-modal {
   display: flex;
   flex-direction: column;

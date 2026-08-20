@@ -65,6 +65,15 @@ import { StartupAnimation } from "./StartupAnimation";
 const COLOR_PICKER_MIN_ZOOM = 10;
 const COLOR_PICKER_MAX_ZOOM = 3000;
 const COLOR_PICKER_ZOOM_STEP = 25;
+const MAX_PICKED_WATERMARK_COLORS = 64;
+
+interface ColorAnalysisSelection {
+  id: string;
+  file: string;
+  page: number;
+  rect: NormalizedPageRect;
+  colors: PickedWatermarkColor[];
+}
 
 const modes = [
   {
@@ -232,17 +241,26 @@ function App() {
   const [colorPickerGuideOpened, setColorPickerGuideOpened] = useState(false);
   const [previewFile, setPreviewFile] = useState("");
   const [previewPage, setPreviewPage] = useState(0);
+  const [previewPageInput, setPreviewPageInput] = useState("1");
   const [preview, setPreview] = useState<PdfPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState("");
   const [previewZoom, setPreviewZoom] = useState(100);
   const [previewFitZoom, setPreviewFitZoom] = useState(100);
   const [previewHdTile, setPreviewHdTile] = useState<PdfPreviewRegionResponse | null>(null);
-  const [colorAnalysisRect, setColorAnalysisRect] = useState<NormalizedPageRect | null>(null);
+  const [colorAnalysisSelections, setColorAnalysisSelections] = useState<ColorAnalysisSelection[]>([]);
   const [colorAnalysisDraft, setColorAnalysisDraft] = useState<NormalizedPageRect | null>(null);
   const [colorAnalysisLoading, setColorAnalysisLoading] = useState(false);
   const [colorAnalysisError, setColorAnalysisError] = useState("");
-  const [colorAnalysisStats, setColorAnalysisStats] = useState<{ pixels: number; coverage: number; truncated: boolean } | null>(null);
+  const [colorAnalysisStats, setColorAnalysisStats] = useState<{
+    pixels: number;
+    coverage: number;
+    truncated: boolean;
+    nativeResolution: boolean;
+    dpi: number;
+    width: number;
+    height: number;
+  } | null>(null);
   const [clearHeaderText, setClearHeaderText] = useState(false);
   const [clearFooterText, setClearFooterText] = useState(false);
   const [rangePickerOpened, setRangePickerOpened] = useState(false);
@@ -299,6 +317,9 @@ function App() {
   const isBlacklisted = Boolean(activationState?.blacklisted);
   const licenseAllowsRun = !isBlacklisted && (Boolean(activationState?.activated) || files.length <= trialRemaining);
   const canRun = files.length > 0 && outputDir.length > 0 && licenseAllowsRun;
+  const currentPageColorSelections = colorAnalysisSelections.filter(
+    (selection) => selection.file === previewFile && selection.page === previewPage,
+  );
   const runBlockedMessage = isBlacklisted
     ? activationState?.blacklistReason || "当前设备已被封禁，无法继续处理 PDF"
     : !files.length
@@ -540,7 +561,9 @@ function App() {
     );
     if (response.ok) {
       setPreview(response);
-      setPreviewPage(response.page || 0);
+      const selectedPage = response.page || 0;
+      setPreviewPage(selectedPage);
+      setPreviewPageInput(String(selectedPage + 1));
     } else {
       setPreview(null);
       setPreviewError(response.error || "无法加载 PDF 预览");
@@ -573,7 +596,6 @@ function App() {
     if (!file) return;
     setPreviewFile(file);
     setPreviewPage(0);
-    setColorAnalysisRect(null);
     setColorAnalysisDraft(null);
     setColorAnalysisError("");
     void loadPreview(file, 0);
@@ -581,10 +603,20 @@ function App() {
 
   const changePreviewPage = (page: number) => {
     if (!previewFile || previewLoading) return;
-    setColorAnalysisRect(null);
     setColorAnalysisDraft(null);
     setColorAnalysisError("");
     void loadPreview(previewFile, page);
+  };
+
+  const commitPreviewPageInput = () => {
+    if (!preview?.pageCount || previewLoading) {
+      setPreviewPageInput(preview ? String(previewPage + 1) : "1");
+      return;
+    }
+    const requestedPage = Number.parseInt(previewPageInput, 10);
+    const nextPage = Math.max(1, Math.min(preview.pageCount, Number.isFinite(requestedPage) ? requestedPage : previewPage + 1));
+    setPreviewPageInput(String(nextPage));
+    if (nextPage - 1 !== previewPage) changePreviewPage(nextPage - 1);
   };
 
   const clampColorPickerZoom = (zoom: number) => Math.max(COLOR_PICKER_MIN_ZOOM, Math.min(COLOR_PICKER_MAX_ZOOM, zoom));
@@ -784,28 +816,100 @@ function App() {
     };
   };
 
-  const analyzeSelectedWatermarkRegion = async (rect: NormalizedPageRect, tolerance = pickedColorTolerance) => {
-    if (!previewFile) return;
+  const mergeWatermarkColors = (groups: PickedWatermarkColor[][]) => {
+    const merged: PickedWatermarkColor[] = [];
+    for (const colors of groups) {
+      for (const color of colors) {
+        if (!merged.some((existing) => existing.r === color.r && existing.g === color.g && existing.b === color.b)) {
+          merged.push(color);
+        }
+        if (merged.length >= MAX_PICKED_WATERMARK_COLORS) return merged;
+      }
+    }
+    return merged;
+  };
+
+  const analyzeSelectedWatermarkRegion = async (
+    rect: NormalizedPageRect,
+    tolerance = pickedColorTolerance,
+    file = previewFile,
+    page = previewPage,
+  ) => {
+    if (!file) return;
     setColorAnalysisLoading(true);
     setColorAnalysisError("");
     const response = await pdfTool.analyzeWatermarkColors(
-      previewFile,
-      sourcePasswordForFile(previewFile),
-      previewPage,
+      file,
+      sourcePasswordForFile(file),
+      page,
       rect,
       tolerance,
+      hardWatermarkQuality,
     ).catch((): WatermarkColorAnalysisResponse => ({ ok: false, error: "水印色阶分析失败" }));
     if (response.ok && response.colors?.length) {
-      setPickedWatermarkColors(response.colors);
-      setColorAnalysisRect(response.clip || rect);
+      const selection: ColorAnalysisSelection = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        file,
+        page,
+        rect: response.clip || rect,
+        colors: response.colors,
+      };
+      setColorAnalysisSelections((current) => {
+        const next = [...current, selection];
+        setPickedWatermarkColors(mergeWatermarkColors(next.map((item) => item.colors)));
+        return next;
+      });
       setColorAnalysisStats({
         pixels: response.analyzedPixels || 0,
         coverage: response.coverage || 0,
         truncated: Boolean(response.truncated),
+        nativeResolution: Boolean(response.nativeResolution),
+        dpi: Math.round(response.analysisDpi || 0),
+        width: response.analysisWidth || 0,
+        height: response.analysisHeight || 0,
       });
     } else {
       setColorAnalysisError(response.error || "框选区域内未发现可分析的水印色阶");
       setColorAnalysisStats(null);
+    }
+    setColorAnalysisLoading(false);
+  };
+
+  const reanalyzeColorSelections = async (tolerance: number, selections = colorAnalysisSelections) => {
+    if (!selections.length) return;
+    setColorAnalysisLoading(true);
+    setColorAnalysisError("");
+    const updatedSelections: ColorAnalysisSelection[] = [];
+    let latestResponse: WatermarkColorAnalysisResponse | null = null;
+    for (const selection of selections) {
+      const response = await pdfTool.analyzeWatermarkColors(
+        selection.file,
+        sourcePasswordForFile(selection.file),
+        selection.page,
+        selection.rect,
+        tolerance,
+        hardWatermarkQuality,
+      ).catch((): WatermarkColorAnalysisResponse => ({ ok: false, error: "水印色阶分析失败" }));
+      if (response.ok && response.colors?.length) {
+        updatedSelections.push({ ...selection, rect: response.clip || selection.rect, colors: response.colors });
+        latestResponse = response;
+      } else {
+        updatedSelections.push(selection);
+        setColorAnalysisError(response.error || "部分框选区域重新分析失败，已保留原色阶");
+      }
+    }
+    setColorAnalysisSelections(updatedSelections);
+    setPickedWatermarkColors(mergeWatermarkColors(updatedSelections.map((item) => item.colors)));
+    if (latestResponse) {
+      setColorAnalysisStats({
+        pixels: latestResponse.analyzedPixels || 0,
+        coverage: latestResponse.coverage || 0,
+        truncated: Boolean(latestResponse.truncated),
+        nativeResolution: Boolean(latestResponse.nativeResolution),
+        dpi: Math.round(latestResponse.analysisDpi || 0),
+        width: latestResponse.analysisWidth || 0,
+        height: latestResponse.analysisHeight || 0,
+      });
     }
     setColorAnalysisLoading(false);
   };
@@ -844,13 +948,28 @@ function App() {
     colorAnalysisStartRef.current = null;
     setColorAnalysisDraft(null);
     if (rect.x1 - rect.x0 < 0.003 || rect.y1 - rect.y0 < 0.003) return;
-    setColorAnalysisRect(rect);
     void analyzeSelectedWatermarkRegion(rect);
+  };
+
+  const undoCurrentPageColorSelection = () => {
+    let index = -1;
+    for (let selectionIndex = colorAnalysisSelections.length - 1; selectionIndex >= 0; selectionIndex -= 1) {
+      const selection = colorAnalysisSelections[selectionIndex];
+      if (selection.file === previewFile && selection.page === previewPage) {
+        index = selectionIndex;
+        break;
+      }
+    }
+    if (index < 0 || colorAnalysisLoading) return;
+    const next = colorAnalysisSelections.filter((_, selectionIndex) => selectionIndex !== index);
+    setColorAnalysisSelections(next);
+    setPickedWatermarkColors(mergeWatermarkColors(next.map((item) => item.colors)));
+    if (!next.length) setColorAnalysisStats(null);
   };
 
   const clearAnalyzedColors = () => {
     setPickedWatermarkColors([]);
-    setColorAnalysisRect(null);
+    setColorAnalysisSelections([]);
     setColorAnalysisDraft(null);
     setColorAnalysisError("");
     setColorAnalysisStats(null);
@@ -1051,7 +1170,25 @@ function App() {
               <ActionIcon variant="light" aria-label="上一页" title="上一页" disabled={previewLoading || previewPage <= 0} onClick={() => changePreviewPage(previewPage - 1)}>
                 <ChevronLeft size={18} />
               </ActionIcon>
-              <Text size="sm">{preview ? `${previewPage + 1} / ${preview.pageCount}` : "- / -"}</Text>
+              <Group gap={6} wrap="nowrap" className="preview-page-jump">
+                <TextInput
+                  aria-label="跳转页码"
+                  title="输入页码后按回车跳转"
+                  value={previewPageInput}
+                  onChange={(event) => setPreviewPageInput(event.currentTarget.value.replace(/\D/g, ""))}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      commitPreviewPageInput();
+                    }
+                  }}
+                  onBlur={commitPreviewPageInput}
+                  disabled={previewLoading || !preview?.pageCount}
+                  size="xs"
+                  className="preview-page-input"
+                />
+                <Text size="sm" className="preview-page-total">/ {preview?.pageCount || "-"}</Text>
+              </Group>
               <ActionIcon variant="light" aria-label="下一页" title="下一页" disabled={previewLoading || !preview?.pageCount || previewPage >= preview.pageCount - 1} onClick={() => changePreviewPage(previewPage + 1)}>
                 <ChevronRight size={18} />
               </ActionIcon>
@@ -1128,7 +1265,25 @@ function App() {
               <ActionIcon variant="light" aria-label="上一页" title="上一页" disabled={previewLoading || previewPage <= 0} onClick={() => changePreviewPage(previewPage - 1)}>
                 <ChevronLeft size={18} />
               </ActionIcon>
-              <Text size="sm">{preview ? `${previewPage + 1} / ${preview.pageCount}` : "- / -"}</Text>
+              <Group gap={6} wrap="nowrap" className="preview-page-jump">
+                <TextInput
+                  aria-label="跳转页码"
+                  title="输入页码后按回车跳转"
+                  value={previewPageInput}
+                  onChange={(event) => setPreviewPageInput(event.currentTarget.value.replace(/\D/g, ""))}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      commitPreviewPageInput();
+                    }
+                  }}
+                  onBlur={commitPreviewPageInput}
+                  disabled={previewLoading || !preview?.pageCount}
+                  size="xs"
+                  className="preview-page-input"
+                />
+                <Text size="sm" className="preview-page-total">/ {preview?.pageCount || "-"}</Text>
+              </Group>
               <ActionIcon
                 variant="light"
                 aria-label="下一页"
@@ -1206,26 +1361,50 @@ function App() {
                   setColorAnalysisDraft(null);
                 }}
               >
-                {colorAnalysisRect && <div className="watermark-color-selection-box" style={rangeBoxStyle(colorAnalysisRect)} />}
+                {currentPageColorSelections.map((selection, index) => (
+                  <div
+                    key={selection.id}
+                    className="watermark-color-selection-box"
+                    style={rangeBoxStyle(selection.rect)}
+                    title={`当前页第 ${index + 1} 个框选区域`}
+                  />
+                ))}
                 {colorAnalysisDraft && <div className="watermark-color-selection-box" style={rangeBoxStyle(colorAnalysisDraft)} />}
               </div>
             </div>
           </div>
 
           <Text size="xs" c="dimmed">
-            拖动框选纯白底区域内的水印（全部或部分）。软件会从原 PDF 的 144 DPI 处理图像中排除白色背景，自动分析框内水印的全部色阶。
+            可在不同页面连续框选多个纯白底水印区域。扫描型 PDF 优先按当前页原图分辨率分析；无法识别单张原始扫描图时，按所选 216/300 DPI 清晰度分析。
           </Text>
+          <Group justify="space-between" gap="xs">
+            <Text size="xs" c="dimmed">
+              已保存 {colorAnalysisSelections.length} 个框选区域，当前页 {currentPageColorSelections.length} 个
+            </Text>
+            <Button
+              size="compact-xs"
+              variant="subtle"
+              color="gray"
+              disabled={!currentPageColorSelections.length || colorAnalysisLoading}
+              onClick={undoCurrentPageColorSelection}
+            >
+              撤销当前页最后一框
+            </Button>
+          </Group>
           {colorAnalysisLoading && <Text size="sm" c="cyan">正在分析原 PDF 框选区域...</Text>}
           {colorAnalysisStats && (
             <Text size="xs" c={colorAnalysisStats.truncated ? "yellow" : "dimmed"}>
               已分析 {colorAnalysisStats.pixels.toLocaleString()} 个非白像素，色阶覆盖率 {(colorAnalysisStats.coverage * 100).toFixed(1)}%
+              {colorAnalysisStats.nativeResolution
+                ? `；原图分辨率约 ${colorAnalysisStats.dpi} DPI（框选区 ${colorAnalysisStats.width} × ${colorAnalysisStats.height} 像素）`
+                : `；按 ${colorAnalysisStats.dpi} DPI 分析（框选区 ${colorAnalysisStats.width} × ${colorAnalysisStats.height} 像素）`}
               {colorAnalysisStats.truncated ? "；颜色种类较多，已保留覆盖率最高的 16 个代表色阶" : ""}
             </Text>
           )}
 
           <Group justify="space-between" align="center" wrap="nowrap" className="watermark-color-palette-row">
             <Group gap="xs" className="watermark-color-palette">
-              <Text size="sm" fw={600}>已分析 {pickedWatermarkColors.length}/16 个代表色阶</Text>
+              <Text size="sm" fw={600}>已累计 {pickedWatermarkColors.length}/{MAX_PICKED_WATERMARK_COLORS} 个代表色阶</Text>
               {pickedWatermarkColors.map((color, index) => (
                 <Tooltip key={`${color.hex}-${index}`} label={`${color.hex} · RGB(${color.r}, ${color.g}, ${color.b})`}>
                   <button
@@ -1240,8 +1419,8 @@ function App() {
                 </Tooltip>
               ))}
             </Group>
-            <Button size="xs" variant="subtle" color="gray" onClick={clearAnalyzedColors} disabled={!pickedWatermarkColors.length && !colorAnalysisRect}>
-              清空色阶
+            <Button size="xs" variant="subtle" color="gray" onClick={clearAnalyzedColors} disabled={!pickedWatermarkColors.length && !colorAnalysisSelections.length}>
+              清空框选和色阶
             </Button>
           </Group>
 
@@ -1255,7 +1434,7 @@ function App() {
               onChange={setPickedColorTolerance}
               onChangeEnd={(value) => {
                 setPickedColorTolerance(value);
-                if (colorAnalysisRect) void analyzeSelectedWatermarkRegion(colorAnalysisRect, value);
+                if (colorAnalysisSelections.length) void reanalyzeColorSelections(value);
               }}
             />
             <Text size="xs" c="dimmed" mt={4}>容差越高，抗锯齿边缘清理越完整，但更容易影响相近颜色内容。</Text>
@@ -1272,7 +1451,7 @@ function App() {
       >
         <Stack gap="sm">
           <Text size="sm">1. 在预览中框选纯白底区域上的水印，可以框选全部水印，也可以只框选其中一部分。</Text>
-          <Text size="sm">2. 框选完成后，软件会自动分析水印中的所有色阶。</Text>
+          <Text size="sm">2. 框选完成后，软件会自动分析水印中的所有色阶。然后请手动删除属于正文的色阶（一般是接近深黑色的色阶），避免去除水印时伤及正文内容；如果水印和正文颜色基本相同，就不用试了，去了也没法用。</Text>
           <Text size="sm">3. 颜色容差请先使用默认值；水印去除过度时调低容差，去除不干净时调高容差。</Text>
           <Text size="sm">4. 设置会自动保存，框选完成后关闭分析窗口即可。</Text>
           <Group justify="flex-end">
