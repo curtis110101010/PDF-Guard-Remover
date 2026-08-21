@@ -233,6 +233,7 @@ function App() {
   const [passwordError, setPasswordError] = useState("");
   const [passwordChecking, setPasswordChecking] = useState(false);
   const [processPasswordRequest, setProcessPasswordRequest] = useState<PdfProcessPasswordRequest | null>(null);
+  const [removeNonPrimaryImages, setRemoveNonPrimaryImages] = useState(false);
   const [hardWatermarkPreset, setHardWatermarkPreset] = useState<HardWatermarkPreset>("standard");
   const [hardWatermarkQuality, setHardWatermarkQuality] = useState<HardWatermarkQuality>("balanced");
   const [pickedWatermarkColors, setPickedWatermarkColors] = useState<PickedWatermarkColor[]>([]);
@@ -993,6 +994,7 @@ function App() {
       outputDir,
       options: {
         sourcePasswords,
+        removeNonPrimaryImages,
         hardWatermarkPreset,
         hardWatermarkQuality,
         hardWatermarkColors: pickedWatermarkColors,
@@ -1668,6 +1670,22 @@ function App() {
                   <Divider />
 
                   <Stack gap="sm">
+                    {mode === "watermark" && (
+                      <Stack gap={6}>
+                        <Checkbox
+                          label="去除主体图片以外的所有水印图片（特殊功能）"
+                          description="保留每页覆盖面积最大的主体图片，删除其余水印图片；适合正文为整页图片、水印作为额外图片而非水印层覆盖在主体图片上的 PDF 文件。如果确实是软水印，但默认模式下无法去除，就把这个勾上试试，可能会把其余有用的图片也清掉哦！"
+                          checked={removeNonPrimaryImages}
+                          onChange={(event) => setRemoveNonPrimaryImages(event.currentTarget.checked)}
+                        />
+                        {removeNonPrimaryImages && (
+                          <Alert color="yellow" variant="light" icon={<Info size={16} />}>
+                            此选项会同时删除页眉标识、二维码、插图等非主体图片。无法可靠识别主体图片的页面会跳过该规则。
+                          </Alert>
+                        )}
+                      </Stack>
+                    )}
+
                     {mode === "hardWatermark" && (
                       <Stack gap="sm">
                         <Stack gap={6}>

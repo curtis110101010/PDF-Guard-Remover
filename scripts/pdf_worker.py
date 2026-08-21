@@ -845,6 +845,16 @@ def page_xobject_names_by_xref(page) -> dict[int, str]:
     return names
 
 
+def page_image_xobject_names(page) -> set[str]:
+    resources = resolved_object(page.get("/Resources") or {})
+    xobjects = resolved_object(resources.get("/XObject") or {})
+    return {
+        str(name)
+        for name, ref in xobjects.items()
+        if str(resolved_object(ref).get("/Subtype", "")) == "/Image"
+    }
+
+
 def remove_xobject_resource_entries(page, names: set[str]):
     if not names:
         return
@@ -906,7 +916,40 @@ def collect_repeated_footer_image_xrefs(input_path: str, password: str) -> dict[
     return result
 
 
-def filter_content_watermarks(page, layer_names: set[str], footer_image_names: set[str] | None = None) -> bool:
+def collect_primary_page_image_xrefs(input_path: str, password: str) -> dict[int, int]:
+    doc = fitz.open(input_path)
+    if doc.needs_pass:
+        if not doc.authenticate(password or ""):
+            raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+
+    primary_by_page: dict[int, int] = {}
+    for page_index, page in enumerate(doc):
+        page_area = max(page.rect.get_area(), 1e-9)
+        candidates: dict[int, float] = {}
+        for image in page.get_image_info(xrefs=True):
+            xref = int(image.get("xref") or 0)
+            if xref <= 0:
+                continue
+            rect = fitz.Rect(image.get("bbox")) & page.rect
+            if rect.is_empty:
+                continue
+            coverage = rect.get_area() / page_area
+            candidates[xref] = max(candidates.get(xref, 0.0), coverage)
+        if not candidates:
+            continue
+        primary_xref, coverage = max(candidates.items(), key=lambda item: item[1])
+        if coverage >= 0.72:
+            primary_by_page[page_index] = primary_xref
+    doc.close()
+    return primary_by_page
+
+
+def filter_content_watermarks(
+    page,
+    layer_names: set[str],
+    footer_image_names: set[str] | None = None,
+    removable_image_names: set[str] | None = None,
+) -> bool:
     contents = page.get_contents()
     if contents is None:
         return False
@@ -922,6 +965,7 @@ def filter_content_watermarks(page, layer_names: set[str], footer_image_names: s
     blocks.extend(collect_transparent_xobject_blocks(content, low_alpha_states, watermark_xobjects))
     blocks.extend(collect_named_xobject_blocks(content, tiled_form_xobjects))
     blocks.extend(collect_footer_image_blocks(content, footer_image_names or set()))
+    blocks.extend(collect_footer_image_blocks(content, removable_image_names or set()))
 
     if layer_names:
         filtered = []
@@ -957,7 +1001,10 @@ def filter_content_watermarks(page, layer_names: set[str], footer_image_names: s
         skip_indexes.update(range(start, end + 1))
     if skip_indexes:
         content.operations = [operation for index, operation in enumerate(content.operations) if index not in skip_indexes]
-        remove_xobject_resource_entries(page, (footer_image_names or set()) | tiled_form_xobjects)
+        remove_xobject_resource_entries(
+            page,
+            (footer_image_names or set()) | (removable_image_names or set()) | tiled_form_xobjects,
+        )
 
     write_content_stream(page, content.operations)
     return True
@@ -1113,17 +1160,27 @@ def remove_header_footer_text(
     return removed
 
 
-def remove_soft_watermark(input_path: str, output_path: str, password: str):
+def remove_soft_watermark(input_path: str, output_path: str, password: str, options: dict) -> int:
     reader = open_reader(input_path, password)
     layer_names = collect_soft_watermark_properties(reader, [])
     footer_image_xrefs = collect_repeated_footer_image_xrefs(input_path, password)
+    remove_non_primary_images = bool(options.get("removeNonPrimaryImages"))
+    primary_image_xrefs = collect_primary_page_image_xrefs(input_path, password) if remove_non_primary_images else {}
     writer = PdfWriter()
     removed_content = 0
+    non_primary_image_pages = 0
 
     for page_index, page in enumerate(reader.pages):
         names_by_xref = page_xobject_names_by_xref(page)
         footer_image_names = {names_by_xref[xref] for xref in footer_image_xrefs.get(page_index, set()) if xref in names_by_xref}
-        if filter_content_watermarks(page, layer_names, footer_image_names):
+        removable_image_names: set[str] = set()
+        primary_xref = primary_image_xrefs.get(page_index)
+        if primary_xref is not None and primary_xref in names_by_xref:
+            primary_name = names_by_xref[primary_xref]
+            removable_image_names = page_image_xobject_names(page) - {primary_name}
+            if removable_image_names:
+                non_primary_image_pages += 1
+        if filter_content_watermarks(page, layer_names, footer_image_names, removable_image_names):
             removed_content += 1
         writer.add_page(page)
 
@@ -1133,10 +1190,10 @@ def remove_soft_watermark(input_path: str, output_path: str, password: str):
     if removed_content:
         with open(output_path, "wb") as file:
             writer.write(file)
-        return
+        return non_primary_image_pages
 
     if remove_watermark_annotations(input_path, output_path, password):
-        return
+        return non_primary_image_pages
 
     raise RuntimeError("未发现可安全自动移除的浮水印")
 
@@ -1746,12 +1803,16 @@ def run(payload, progress_callback=None, input_callback=None):
                 continue
             if mode == "watermark":
                 output = safe_output_path(file_path, output_dir, "-watermark-removed")
-                remove_soft_watermark(
+                non_primary_image_pages = remove_soft_watermark(
                     file_path,
                     output,
                     source_password,
+                    options,
                 )
-                results.append(Result(file_path, True, output, "已清理浮水印").__dict__)
+                message = "已清理浮水印"
+                if options.get("removeNonPrimaryImages"):
+                    message += f"，{non_primary_image_pages} 页已删除主体图片以外的图片"
+                results.append(Result(file_path, True, output, message).__dict__)
             elif mode == "hardWatermark":
                 output = safe_output_path(file_path, output_dir, "-hard-watermark-removed")
                 def emit_page_progress(page_number, page_total):

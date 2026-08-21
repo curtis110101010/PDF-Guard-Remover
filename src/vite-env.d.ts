@@ -25,6 +25,7 @@ interface PdfProcessPayload {
   options: {
     sourcePassword?: string;
     sourcePasswords?: Record<string, string>;
+    removeNonPrimaryImages?: boolean;
     hardWatermarkPreset?: HardWatermarkPreset;
     hardWatermarkQuality?: HardWatermarkQuality;
     hardWatermarkColors?: PickedWatermarkColor[];
