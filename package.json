@@ -20,15 +20,13 @@
     "start": "electron .",
     "lint": "tsc --noEmit"
   },
-  "dependencies": {
-    "p5": "^2.3.2"
-  },
   "devDependencies": {
     "@mantine/core": "^9.4.1",
     "@mantine/dropzone": "^9.4.1",
     "@mantine/hooks": "^9.4.1",
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",
+    "@types/three": "^0.185.4",
     "@vitejs/plugin-react": "^5.0.0",
     "concurrently": "^9.2.1",
     "electron": "^43.1.0",
@@ -92,5 +90,8 @@
         "repo": "PDF-Guard"
       }
     ]
+  },
+  "dependencies": {
+    "three": "^0.185.1"
   }
 }

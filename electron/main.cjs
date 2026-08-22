@@ -402,6 +402,16 @@ function setAnnouncementDismissal(_event, dismissedUntil) {
     return { ok: false, message: "保存公告显示设置失败" };
   }
 }
+
+function revealWindow(win) {
+  if (!win || win.isDestroyed() || win.isVisible()) return;
+  if (win.startupRevealTimer) {
+    clearTimeout(win.startupRevealTimer);
+    win.startupRevealTimer = null;
+  }
+  win.show();
+}
+
 function createWindow() {
   const win = new BrowserWindow({
     width: 1280,
@@ -409,8 +419,9 @@ function createWindow() {
     useContentSize: true,
     minWidth: 960,
     minHeight: 720,
+    show: false,
     title: "PDF Guard Remover",
-    backgroundColor: "#101113",
+    backgroundColor: "#070a0c",
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -425,6 +436,10 @@ function createWindow() {
   }
 
   mainWindow = win;
+  win.startupRevealTimer = setTimeout(() => revealWindow(win), 10000);
+  win.once("closed", () => {
+    if (win.startupRevealTimer) clearTimeout(win.startupRevealTimer);
+  });
 }
 
 app.whenReady().then(() => {
@@ -491,6 +506,10 @@ ipcMain.handle("app:get-info", () => ({
   name: "PDF Guard Remover",
   version: app.getVersion(),
 }));
+
+ipcMain.on("app:startup-ready", (event) => {
+  revealWindow(BrowserWindow.fromWebContents(event.sender));
+});
 
 ipcMain.handle("activation:get-state", async () => getActivationStateWithBlacklist());
 

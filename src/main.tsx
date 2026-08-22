@@ -116,6 +116,7 @@ const pdfTool =
     openLog: async () => "",
     getLogPath: async () => "",
     getAppInfo: async () => ({ name: "PDF Guard Remover", version: "" }),
+    notifyStartupReady: () => undefined,
     getActivationState: async () => ({
       activated: false,
       permanent: false,
@@ -224,6 +225,7 @@ function ActivationSuccessAnimation({ onFinished }: { onFinished: () => void }) 
 
 function App() {
   const [startupVisible, setStartupVisible] = useState(true);
+  const finishStartup = useCallback(() => setStartupVisible(false), []);
   const [mode, setMode] = useState<ProcessMode>("unlock");
   const [files, setFiles] = useState<string[]>([]);
   const [outputDir, setOutputDir] = useState("");
@@ -1044,7 +1046,7 @@ function App() {
 
   return (
     <MantineProvider defaultColorScheme="dark" theme={{ primaryColor: "teal", radius: { md: "8px", lg: "8px" } }}>
-      {startupVisible && <StartupAnimation onFinished={() => setStartupVisible(false)} />}
+      {startupVisible && <StartupAnimation onFinished={finishStartup} />}
       {activationSuccessVisible && (
         <ActivationSuccessAnimation onFinished={closeActivationSuccess} />
       )}

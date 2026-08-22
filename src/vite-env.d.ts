@@ -180,6 +180,7 @@ interface Window {
     openLog: () => Promise<string>;
     getLogPath: () => Promise<string>;
     getAppInfo: () => Promise<{ name: string; version: string }>;
+    notifyStartupReady: () => void;
     getActivationState: () => Promise<ActivationState>;
     activateLicense: (licenseKey: string) => Promise<ActivationResponse>;
     onActivationStateChanged: (callback: (payload: ActivationState) => void) => () => void;

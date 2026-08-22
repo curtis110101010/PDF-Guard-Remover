@@ -1,27 +1,79 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type p5 from "p5";
+import type { BufferGeometry, ShaderMaterial, WebGLRenderer } from "three";
 
-const INTRO_DURATION = 5200;
+const INTRO_DURATION = 6000;
 
-type Particle = {
-  angle: number;
-  radius: number;
-  speed: number;
-  size: number;
-  phase: number;
-};
+const vertexShader = `
+void main() {
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const fragmentShader = `
+precision highp float;
+
+uniform float uTime, uAttenuation, uLineThickness;
+uniform float uBaseRadius, uRadiusStep, uScaleRate;
+uniform float uOpacity, uNoiseAmount, uRotation, uRingGap;
+uniform float uFadeIn, uFadeOut;
+uniform vec2 uResolution;
+uniform vec3 uColor, uColorTwo;
+uniform int uRingCount;
+
+const float HP = 1.5707963;
+const float CYCLE = 3.45;
+
+float fade(float t) {
+  return t < uFadeIn ? smoothstep(0.0, uFadeIn, t) : 1.0 - smoothstep(uFadeOut, CYCLE - 0.2, t);
+}
+
+float ring(vec2 p, float ri, float cut, float t0, float px) {
+  float t = mod(uTime + t0, CYCLE);
+  float r = ri + t / CYCLE * uScaleRate;
+  float d = abs(length(p) - r);
+  float a = atan(abs(p.y), abs(p.x)) / HP;
+  float th = max(1.0 - a, 0.5) * px * uLineThickness;
+  float h = (1.0 - smoothstep(th, th * 1.5, d)) + 1.0;
+  d += pow(cut * a, 3.0) * r;
+  return h * exp(-uAttenuation * d) * fade(t);
+}
+
+void main() {
+  float px = 1.0 / min(uResolution.x, uResolution.y);
+  vec2 p = (gl_FragCoord.xy - 0.5 * uResolution.xy) * px;
+  float cr = cos(uRotation), sr = sin(uRotation);
+  p = mat2(cr, -sr, sr, cr) * p;
+  vec3 c = vec3(0.0);
+  float rcf = max(float(uRingCount) - 1.0, 1.0);
+  for (int i = 0; i < 10; i++) {
+    if (i >= uRingCount) break;
+    float fi = float(i);
+    vec3 rc = mix(uColor, uColorTwo, fi / rcf);
+    c = mix(c, rc, vec3(ring(p, uBaseRadius + fi * uRadiusStep, pow(uRingGap, fi), i == 0 ? 0.0 : 2.95 * fi, px)));
+  }
+  float n = fract(sin(dot(gl_FragCoord.xy + uTime * 100.0, vec2(12.9898, 78.233))) * 43758.5453);
+  c += (n - 0.5) * uNoiseAmount;
+  gl_FragColor = vec4(c, max(c.r, max(c.g, c.b)) * uOpacity);
+}
+`;
 
 export function StartupAnimation({ onFinished }: { onFinished: () => void }) {
   const canvasHostRef = useRef<HTMLDivElement>(null);
   const finishedRef = useRef(false);
+  const onFinishedRef = useRef(onFinished);
   const [exiting, setExiting] = useState(false);
+  const [ready, setReady] = useState(false);
+
+  useEffect(() => {
+    onFinishedRef.current = onFinished;
+  }, [onFinished]);
 
   const finish = useCallback(() => {
     if (finishedRef.current) return;
     finishedRef.current = true;
     setExiting(true);
-    window.setTimeout(onFinished, 620);
-  }, [onFinished]);
+    window.setTimeout(() => onFinishedRef.current(), 620);
+  }, []);
 
   useEffect(() => {
     const host = canvasHostRef.current;
@@ -29,129 +81,119 @@ export function StartupAnimation({ onFinished }: { onFinished: () => void }) {
 
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const duration = reducedMotion ? 1100 : INTRO_DURATION;
-    const startedAt = performance.now();
-    const particles: Particle[] = Array.from({ length: reducedMotion ? 24 : 86 }, (_, index) => ({
-      angle: (index / (reducedMotion ? 24 : 86)) * Math.PI * 2,
-      radius: 120 + (index % 9) * 24,
-      speed: 0.00012 + (index % 7) * 0.000018,
-      size: 1.2 + (index % 4) * 0.65,
-      phase: (index * 1.618) % Math.PI,
-    }));
-
-    let instance: p5 | null = null;
     let cancelled = false;
+    let renderer: WebGLRenderer | null = null;
+    let geometry: BufferGeometry | null = null;
+    let material: ShaderMaterial | null = null;
+    let resizeObserver: ResizeObserver | null = null;
+    let frameId = 0;
+    let finishTimer = 0;
+    let introStarted = false;
 
-    const sketch = (s: p5) => {
-      const easeOut = (value: number) => 1 - Math.pow(1 - Math.min(1, Math.max(0, value)), 3);
-      const range = (progress: number, start: number, end: number) =>
-        easeOut((progress - start) / (end - start));
-
-      s.setup = () => {
-        const canvas = s.createCanvas(host.clientWidth, host.clientHeight);
-        canvas.parent(host);
-        s.pixelDensity(Math.min(window.devicePixelRatio || 1, 2));
-        s.strokeCap(s.ROUND);
-      };
-
-      s.windowResized = () => s.resizeCanvas(host.clientWidth, host.clientHeight);
-
-      s.draw = () => {
-        const elapsed = performance.now() - startedAt;
-        const progress = Math.min(1, elapsed / duration);
-        const width = s.width;
-        const height = s.height;
-        const cx = width / 2;
-        const cy = height / 2;
-
-        s.background(8, 11, 13);
-
-        const context = s.drawingContext as CanvasRenderingContext2D;
-        const glow = context.createRadialGradient(cx, cy, 20, cx, cy, Math.max(width, height) * 0.64);
-        glow.addColorStop(0, "rgba(25, 123, 116, 0.26)");
-        glow.addColorStop(0.48, "rgba(13, 54, 53, 0.14)");
-        glow.addColorStop(1, "rgba(8, 11, 13, 0)");
-        context.fillStyle = glow;
-        s.noStroke();
-        s.rect(0, 0, width, height);
-
-        const gridAlpha = 25 * (1 - range(progress, 0.78, 1));
-        s.stroke(76, 202, 188, gridAlpha);
-        s.strokeWeight(1);
-        const spacing = 52;
-        const drift = (elapsed * 0.008) % spacing;
-        for (let x = -spacing + drift; x < width + spacing; x += spacing) s.line(x, 0, x, height);
-        for (let y = -spacing + drift; y < height + spacing; y += spacing) s.line(0, y, width, y);
-
-        const particleIn = range(progress, 0, 0.34);
-        const particleOut = 1 - range(progress, 0.72, 1);
-        particles.forEach((particle, index) => {
-          const orbit = particle.radius * (1.18 - particleIn * 0.28);
-          const angle = particle.angle + elapsed * particle.speed;
-          const wobble = Math.sin(elapsed * 0.0016 + particle.phase) * 10;
-          const x = cx + Math.cos(angle) * (orbit + wobble);
-          const y = cy + Math.sin(angle) * (orbit * 0.58 + wobble * 0.4);
-          const alpha = (55 + (index % 5) * 20) * particleIn * particleOut;
-          s.noStroke();
-          s.fill(index % 8 === 0 ? 246 : 75, index % 8 === 0 ? 200 : 210, index % 8 === 0 ? 95 : 194, alpha);
-          s.circle(x, y, particle.size * (0.8 + particleIn));
-        });
-
-        const waveIn = range(progress, 0.18, 0.42);
-        const waveOut = 1 - range(progress, 0.64, 0.86);
-        const waveAlpha = waveIn * waveOut;
-        const surfaceY = cy + 38;
-        const waveWidth = Math.min(720, width * 0.68);
-        for (let layer = 0; layer < 3; layer += 1) {
-          s.noFill();
-          s.stroke(
-            layer === 1 ? 246 : 70,
-            layer === 1 ? 200 : 214,
-            layer === 1 ? 95 : 202,
-            (layer === 1 ? 70 : 125) * waveAlpha,
-          );
-          s.strokeWeight(layer === 0 ? 1.8 : 1);
-          s.beginShape();
-          for (let x = -waveWidth / 2; x <= waveWidth / 2; x += 8) {
-            const edgeFade = Math.pow(Math.cos((x / waveWidth) * Math.PI), 2);
-            const amplitude = (8 - layer * 1.8) * edgeFade * (1 - waveIn * 0.35);
-            const y = surfaceY + layer * 7
-              + Math.sin(x * (0.027 + layer * 0.004) + elapsed * (0.0042 - layer * 0.0006)) * amplitude;
-            s.vertex(cx + x, y);
-          }
-          s.endShape();
-        }
-
-        const splashProgress = range(progress, 0.28, 0.55);
-        for (let drop = 0; drop < 16; drop += 1) {
-          const spread = ((drop % 8) - 3.5) * 34;
-          const lift = Math.sin(splashProgress * Math.PI) * (20 + (drop % 5) * 7);
-          const driftX = Math.sin(drop * 2.17) * 12 * splashProgress;
-          const dropAlpha = 150 * Math.sin(splashProgress * Math.PI) * waveOut;
-          s.noStroke();
-          s.fill(83, 224, 210, dropAlpha);
-          s.ellipse(cx + spread + driftX, surfaceY - lift, 2 + (drop % 3), 4 + (drop % 4));
-        }
-
-        if (progress >= 1) {
-          s.noLoop();
-          finish();
-        }
-      };
+    const startVisibleIntro = () => {
+      if (cancelled || introStarted) return performance.now();
+      introStarted = true;
+      const startedAt = performance.now();
+      setReady(true);
+      window.pdfTool?.notifyStartupReady();
+      finishTimer = window.setTimeout(finish, duration);
+      return startedAt;
     };
 
-    void import("p5").then(({ default: P5 }) => {
-      P5.disableFriendlyErrors = true;
-      if (!cancelled) instance = new P5(sketch);
-    });
+    void import("three").then((THREE) => {
+      if (cancelled) return;
+      try {
+        renderer = new THREE.WebGLRenderer({
+          alpha: true,
+          antialias: false,
+          powerPreference: "high-performance",
+        });
+        renderer.setClearColor(0x000000, 0);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.25));
+      } catch {
+        startVisibleIntro();
+        return;
+      }
+
+      const scene = new THREE.Scene();
+      const camera = new THREE.OrthographicCamera(-0.5, 0.5, 0.5, -0.5, 0.1, 10);
+      camera.position.z = 1;
+      const uniforms = {
+        uTime: { value: 0 },
+        uAttenuation: { value: 10.5 },
+        uResolution: { value: new THREE.Vector2() },
+        uColor: { value: new THREE.Color("#4ccca2") },
+        uColorTwo: { value: new THREE.Color("#81bda9") },
+        uLineThickness: { value: 2 },
+        uBaseRadius: { value: 0.35 },
+        uRadiusStep: { value: 0.09 },
+        uScaleRate: { value: 0.1 },
+        uRingCount: { value: 6 },
+        uOpacity: { value: 1 },
+        uNoiseAmount: { value: 0.1 },
+        uRotation: { value: 0 },
+        uRingGap: { value: 1.5 },
+        uFadeIn: { value: 0.7 },
+        uFadeOut: { value: 0.5 },
+      };
+      material = new THREE.ShaderMaterial({
+        vertexShader,
+        fragmentShader,
+        uniforms,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+      });
+      geometry = new THREE.PlaneGeometry(1, 1);
+      scene.add(new THREE.Mesh(geometry, material));
+
+      const resize = () => {
+        if (!renderer) return;
+        const width = Math.max(1, host.clientWidth);
+        const height = Math.max(1, host.clientHeight);
+        renderer.setSize(width, height, false);
+        const pixelRatio = renderer.getPixelRatio();
+        uniforms.uResolution.value.set(width * pixelRatio, height * pixelRatio);
+      };
+      resize();
+      resizeObserver = new ResizeObserver(resize);
+      resizeObserver.observe(host);
+      renderer.compile(scene, camera);
+      renderer.render(scene, camera);
+      host.appendChild(renderer.domElement);
+      const ringStartedAt = performance.now();
+      const introStartedAt = startVisibleIntro();
+
+      const animate = (now: number) => {
+        if (!renderer || cancelled) return;
+        const elapsed = now - introStartedAt;
+        uniforms.uTime.value = (now - ringStartedAt) * 0.001;
+        renderer.render(scene, camera);
+        if (elapsed >= duration) {
+          finish();
+          return;
+        }
+        frameId = requestAnimationFrame(animate);
+      };
+      frameId = requestAnimationFrame(animate);
+    }).catch(() => startVisibleIntro());
 
     return () => {
       cancelled = true;
-      instance?.remove();
+      window.clearTimeout(finishTimer);
+      cancelAnimationFrame(frameId);
+      resizeObserver?.disconnect();
+      geometry?.dispose();
+      material?.dispose();
+      renderer?.dispose();
+      renderer?.domElement.remove();
+      renderer = null;
     };
   }, [finish]);
 
   return (
-    <div className={`startup-animation${exiting ? " is-exiting" : ""}`} role="dialog" aria-label="PDF Guard Remover 正在启动">
+    <div className={`startup-animation${ready ? " is-ready" : ""}${exiting ? " is-exiting" : ""}`} role="dialog" aria-label="PDF Guard Remover 正在启动">
+      <div className="startup-animation-ambient" aria-hidden="true" />
       <div ref={canvasHostRef} className="startup-animation-canvas" aria-hidden="true" />
       <div className="startup-animation-copy">
         <div className="startup-animation-kicker"><span /> SECURE DOCUMENT WORKSPACE</div>

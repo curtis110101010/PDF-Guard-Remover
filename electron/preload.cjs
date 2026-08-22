@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld("pdfTool", {
   openLog: () => ipcRenderer.invoke("logs:open"),
   getLogPath: () => ipcRenderer.invoke("logs:path"),
   getAppInfo: () => ipcRenderer.invoke("app:get-info"),
+  notifyStartupReady: () => ipcRenderer.send("app:startup-ready"),
   getActivationState: () => ipcRenderer.invoke("activation:get-state"),
   activateLicense: (licenseKey) => ipcRenderer.invoke("activation:activate", licenseKey),
   onActivationStateChanged: (callback) => {
