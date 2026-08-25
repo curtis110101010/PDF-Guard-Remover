@@ -9,6 +9,7 @@ tmp-ui-check.png
 tmp/
 output/playwright/
 .playwright-cli/
+.worktrees/
 *.log
 .env
 tools/hashcat/
