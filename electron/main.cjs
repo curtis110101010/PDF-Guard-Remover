@@ -3,6 +3,7 @@ const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
 const fs = require("fs");
+const vm = require("vm");
 const { createActivationManager, normalizeMachineCode } = require("./activation.cjs");
 
 const isDev = !app.isPackaged;
@@ -12,7 +13,7 @@ const GITCODE_RAW_API_BASE = "https://api.gitcode.com/api/v5/repos/curtis1101010
 const UPDATE_METADATA_URL = `${GITCODE_RAW_API_BASE}/update.json?ref=main`;
 const UPDATE_METADATA_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-const ANNOUNCEMENT_URL = `${GITCODE_RAW_API_BASE}/announcement.json?ref=main`;
+const ANNOUNCEMENT_URL = `${GITCODE_RAW_API_BASE}/announcement.json5?ref=main`;
 const MACHINE_BLACKLIST_URL = process.env.PDF_GUARD_MACHINE_BLACKLIST_URL
   || `${GITCODE_RAW_API_BASE}/machine-codes.txt?ref=main`;
 
@@ -289,6 +290,7 @@ function readUpdateMetadataCache() {
   }
 }
 
+
 function writeUpdateMetadataCache(metadata) {
   fs.writeFileSync(getUpdateMetadataCachePath(), JSON.stringify(metadata), "utf8");
 }
@@ -341,6 +343,17 @@ async function getUpdateMetadata(force = false) {
   }
 }
 
+function parseAnnouncementData(rawText) {
+  const trimmed = typeof rawText === "string" ? rawText.trim() : "";
+  if (!trimmed) throw new Error("公告内容为空");
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    const sandbox = Object.create(null);
+    return vm.runInNewContext(`(${trimmed})`, sandbox, { timeout: 1000 });
+  }
+}
+
 function normalizeAnnouncement(value) {
   if (!value || typeof value !== "object") throw new Error("公告格式无效");
   const title = typeof value.title === "string" ? value.title.trim() : "";
@@ -357,11 +370,12 @@ function normalizeAnnouncement(value) {
 async function getAnnouncement() {
   try {
     const response = await net.fetch(cacheBustedUrl(ANNOUNCEMENT_URL), {
-      headers: { Accept: "application/json", "Cache-Control": "no-cache" },
+      headers: { Accept: "text/plain, application/json, */*", "Cache-Control": "no-cache" },
       signal: AbortSignal.timeout(8000),
     });
     if (!response.ok) throw new Error(`公告服务返回 ${response.status}`);
-    const announcement = normalizeAnnouncement(await response.json());
+    const rawText = await response.text();
+    const announcement = normalizeAnnouncement(parseAnnouncementData(rawText));
     appendLog("announcement:fetch", { title: announcement.title });
     return { ok: true, ...announcement };
   } catch (error) {
@@ -564,6 +578,110 @@ function requestProcessPassword(sender, payload) {
   });
 }
 
+let daemonWorker = null;
+let daemonRequestId = 0;
+const daemonPendingRequests = new Map();
+let daemonBuffer = "";
+let currentBatchChild = null;
+
+function getWorkerPath() {
+  const packagedWorkerName = process.platform === "win32" ? "pdf-worker.exe" : "pdf-worker";
+  return isDev
+    ? { command: "python", args: [path.join(__dirname, "../scripts/pdf_worker.py")] }
+    : { command: path.join(process.resourcesPath, packagedWorkerName), args: [] };
+}
+
+function getDaemonWorker() {
+  if (daemonWorker && !daemonWorker.killed && daemonWorker.exitCode === null) {
+    return daemonWorker;
+  }
+  const workerPath = getWorkerPath();
+  const child = spawn(workerPath.command, [...workerPath.args, "--daemon"], {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    env: {
+      ...process.env,
+      PYTHONIOENCODING: "utf-8",
+      PYTHONUTF8: "1",
+    },
+  });
+
+  daemonBuffer = "";
+  child.stdout.on("data", (data) => {
+    daemonBuffer += data.toString("utf8");
+    const lines = daemonBuffer.split(/\r?\n/);
+    daemonBuffer = lines.pop() || "";
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const msg = JSON.parse(line);
+        if (msg.type === "response" && msg.id && daemonPendingRequests.has(msg.id)) {
+          const req = daemonPendingRequests.get(msg.id);
+          daemonPendingRequests.delete(msg.id);
+          req.resolve(msg.payload);
+        }
+      } catch (err) {
+        appendLog("daemon-worker:stdout-parse-error", { error: err.message, line });
+      }
+    }
+  });
+
+  child.stderr.on("data", (data) => {
+    appendLog("daemon-worker:stderr", { data: data.toString("utf8") });
+  });
+
+  child.on("error", (err) => {
+    appendLog("daemon-worker:error", { error: err.message });
+  });
+
+  child.on("close", (code) => {
+    appendLog("daemon-worker:close", { code });
+    for (const [id, req] of daemonPendingRequests.entries()) {
+      req.resolve({ ok: false, error: "Daemon worker 退出", items: [] });
+    }
+    daemonPendingRequests.clear();
+    daemonWorker = null;
+  });
+
+  daemonWorker = child;
+  return daemonWorker;
+}
+
+async function runDaemonWorker(payload, scope = "daemon-pdf") {
+  const reqId = `req_${++daemonRequestId}_${Date.now()}`;
+  return new Promise((resolve) => {
+    try {
+      const worker = getDaemonWorker();
+      daemonPendingRequests.set(reqId, { resolve, scope });
+      worker.stdin.write(`${JSON.stringify({ id: reqId, payload })}\n`);
+    } catch (err) {
+      daemonPendingRequests.delete(reqId);
+      resolve({ ok: false, error: err.message, items: [] });
+    }
+  });
+}
+
+function cancelCurrentTask() {
+  if (currentBatchChild && !currentBatchChild.killed) {
+    try {
+      currentBatchChild.kill("SIGTERM");
+      appendLog("pdf:task-cancelled", { pid: currentBatchChild.pid });
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+  return { ok: false, error: "没有正在运行的任务" };
+}
+
+app.on("before-quit", () => {
+  if (daemonWorker && !daemonWorker.killed) {
+    try {
+      daemonWorker.kill("SIGKILL");
+    } catch {}
+  }
+});
+
 ipcMain.handle("pdf:process-password-response", async (_event, payload) => {
   const token = payload?.token;
   const waiter = token ? processPasswordWaiters.get(token) : null;
@@ -577,10 +695,7 @@ ipcMain.handle("pdf:process-password-response", async (_event, payload) => {
 });
 
 async function runPdfWorker(payload, scope = "pdf", onProgress, onPasswordRequired) {
-  const packagedWorkerName = process.platform === "win32" ? "pdf-worker.exe" : "pdf-worker";
-  const workerPath = isDev
-    ? { command: "python", args: [path.join(__dirname, "../scripts/pdf_worker.py")] }
-    : { command: path.join(process.resourcesPath, packagedWorkerName), args: [] };
+  const workerPath = getWorkerPath();
   appendLog(`${scope}:start`, {
     command: workerPath.command,
     args: workerPath.args,
@@ -595,6 +710,10 @@ async function runPdfWorker(payload, scope = "pdf", onProgress, onPasswordRequir
       PYTHONUTF8: "1",
     },
   });
+
+  if (scope === "pdf") {
+    currentBatchChild = child;
+  }
 
   const stdoutChunks = [];
   const stderrChunks = [];
@@ -635,6 +754,7 @@ async function runPdfWorker(payload, scope = "pdf", onProgress, onPasswordRequir
 
   return await new Promise((resolve) => {
     child.on("close", (code) => {
+      if (currentBatchChild === child) currentBatchChild = null;
       const stdout = Buffer.concat(stdoutChunks).toString("utf8");
       const stderr = Buffer.concat(stderrChunks).toString("utf8");
       appendLog(`${scope}:close`, {
@@ -645,7 +765,7 @@ async function runPdfWorker(payload, scope = "pdf", onProgress, onPasswordRequir
       if (code !== 0) {
         resolve({
           ok: false,
-          error: stderr.trim() || "PDF 处理进程异常退出",
+          error: stderr.trim() || "PDF 处理进程已结束或被取消",
           items: [],
         });
         return;
@@ -674,20 +794,20 @@ async function runPdfWorker(payload, scope = "pdf", onProgress, onPasswordRequir
   });
 }
 
-ipcMain.handle("pdf:preview", async (_event, payload) => runPdfWorker({
+ipcMain.handle("pdf:preview", async (_event, payload) => runDaemonWorker({
   mode: "preview",
   file: payload?.file,
   page: payload?.page,
   options: { sourcePassword: payload?.sourcePassword || "" },
 }, "pdf-preview"));
 
-ipcMain.handle("pdf:check-password", async (_event, payload) => runPdfWorker({
+ipcMain.handle("pdf:check-password", async (_event, payload) => runDaemonWorker({
   mode: "check-password",
   file: payload?.file,
   options: { sourcePassword: payload?.sourcePassword || "" },
 }, "pdf-check-password"));
 
-ipcMain.handle("pdf:preview-region", async (_event, payload) => runPdfWorker({
+ipcMain.handle("pdf:preview-region", async (_event, payload) => runDaemonWorker({
   mode: "preview-region",
   file: payload?.file,
   page: payload?.page,
@@ -698,7 +818,7 @@ ipcMain.handle("pdf:preview-region", async (_event, payload) => runPdfWorker({
   },
 }, "pdf-preview-region"));
 
-ipcMain.handle("pdf:analyze-watermark-colors", async (_event, payload) => runPdfWorker({
+ipcMain.handle("pdf:analyze-watermark-colors", async (_event, payload) => runDaemonWorker({
   mode: "analyze-watermark-colors",
   file: payload?.file,
   page: payload?.page,
@@ -709,6 +829,8 @@ ipcMain.handle("pdf:analyze-watermark-colors", async (_event, payload) => runPdf
     hardWatermarkQuality: payload?.quality,
   },
 }, "pdf-analyze-watermark-colors"));
+
+ipcMain.handle("pdf:cancel-task", async () => cancelCurrentTask());
 
 ipcMain.handle("pdf:process", async (_event, payload) => {
   const requestedFiles = Array.isArray(payload?.files) ? payload.files : [];

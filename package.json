@@ -18,7 +18,10 @@
     "build:activation-keygen": "node tools/build-activation-keygen-exe.cjs",
     "build:activation-keygen-ui": "node tools/build-activation-keygen-ui.cjs",
     "start": "electron .",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:worker": "py -3.12 -m unittest discover -s tests -p \"test_*.py\" || python -m unittest discover -s tests -p \"test_*.py\"",
+    "test:activation": "node tests/test_activation.cjs",
+    "test": "npm run test:worker && npm run test:activation && npm run lint"
   },
   "devDependencies": {
     "@mantine/core": "^9.4.1",

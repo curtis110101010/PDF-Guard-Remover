@@ -58,6 +58,7 @@ contextBridge.exposeInMainWorld("pdfTool", {
     quality,
   }),
   process: (payload) => ipcRenderer.invoke("pdf:process", payload),
+  cancelTask: () => ipcRenderer.invoke("pdf:cancel-task"),
   respondProcessPassword: (token, password = "", skip = false) => ipcRenderer.invoke("pdf:process-password-response", {
     token,
     password,

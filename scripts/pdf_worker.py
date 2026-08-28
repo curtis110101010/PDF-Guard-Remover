@@ -10,8 +10,8 @@ from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8")
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stderr.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
+    sys.stderr.reconfigure(encoding="utf-8", line_buffering=True)
 
 
 def ensure_deps():
@@ -66,7 +66,8 @@ class Result:
     message: str = ""
 
 
-UNLOCK_CONCURRENCY = 3
+DEFAULT_CONCURRENCY = max(1, min(os.cpu_count() or 2, 4))
+UNLOCK_CONCURRENCY = DEFAULT_CONCURRENCY
 
 
 def safe_output_path(input_path: str, output_dir: str, suffix: str, reserved_paths=None) -> str:
@@ -1605,60 +1606,166 @@ def native_scan_page_matrix(page):
     return fitz.Matrix(scale_x, scale_y)
 
 
+def render_and_clean_hard_watermark_page(input_path: str, password: str, page_index: int, cleanup_options: dict):
+    source = fitz.open(input_path)
+    try:
+        if source.needs_pass and password:
+            source.authenticate(password)
+        page = source[page_index]
+        page_width, page_height = page.rect.width, page.rect.height
+        matrix = native_scan_page_matrix(page)
+        is_native = matrix is not None
+        if not is_native:
+            scale = cleanup_options["dpi"] / 72
+            matrix = fitz.Matrix(scale, scale)
+        pixmap = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
+        cleaned, page_removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options)
+        png_bytes = cleaned.tobytes("png")
+        return page_index, page_width, page_height, png_bytes, page_removed_pixels, is_native
+    finally:
+        source.close()
+
+
+def remove_watermark_job(file_path: str, output_path: str, password: str, options: dict):
+    non_primary_image_pages = remove_soft_watermark(
+        file_path,
+        output_path,
+        password,
+        options,
+    )
+    message = "已清理浮水印"
+    if options.get("removeNonPrimaryImages"):
+        message += f"，{non_primary_image_pages} 页已删除主体图片以外的图片"
+    return Result(file_path, True, output_path, message).__dict__
+
+
+def remove_annotations_job(file_path: str, output_path: str, password: str, options: dict):
+    removed_annotations, removed_header_footer_text = remove_all_annotations(
+        file_path,
+        output_path,
+        password,
+        options,
+    )
+    if removed_header_footer_text:
+        clear_header = bool(options.get("clearHeaderText") or options.get("clearHeaderFooterText"))
+        clear_footer = bool(options.get("clearFooterText") or options.get("clearHeaderFooterText"))
+        target_kind = "内容" if options.get("headerRange") or options.get("footerRange") else "文字"
+        if clear_header and clear_footer:
+            text_target = f"页眉页脚{target_kind}"
+        elif clear_header:
+            text_target = f"页眉{target_kind}"
+        else:
+            text_target = f"页脚{target_kind}"
+        message = f"已清理注释和{text_target}" if removed_annotations else f"已清理{text_target}"
+    else:
+        message = "已清理所有注释"
+    return Result(file_path, True, output_path, message).__dict__
+
+
 def remove_hard_watermark(input_path: str, output_path: str, password: str, options: dict, page_progress=None):
     source = fitz.open(input_path)
     if source.needs_pass:
         if not source.authenticate(password or ""):
+            source.close()
             raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
 
     cleanup_options = hard_watermark_options(options)
-    scale = cleanup_options["dpi"] / 72
-    fallback_matrix = fitz.Matrix(scale, scale)
-    output = fitz.open()
+    total_pages = source.page_count
+    source_metadata = dict(source.metadata) if source.metadata else None
+    source.close()
+
     removed_pixels = 0
     native_resolution_pages = 0
-    total_pages = source.page_count
+    output = fitz.open()
 
-    for page_number, page in enumerate(source, start=1):
-        matrix = native_scan_page_matrix(page)
-        if matrix is None:
-            matrix = fallback_matrix
-        else:
-            native_resolution_pages += 1
-        pixmap = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
-        cleaned, page_removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options)
-        removed_pixels += page_removed_pixels
-        target_page = output.new_page(width=page.rect.width, height=page.rect.height)
-        target_page.insert_image(target_page.rect, pixmap=cleaned)
-        if page_progress:
-            page_progress(page_number, total_pages)
+    if total_pages > 1 and DEFAULT_CONCURRENCY > 1:
+        max_workers = min(DEFAULT_CONCURRENCY, total_pages)
+        futures = {}
+        with ProcessPoolExecutor(max_workers=max_workers) as executor:
+            for p_idx in range(total_pages):
+                fut = executor.submit(
+                    render_and_clean_hard_watermark_page,
+                    input_path,
+                    password,
+                    p_idx,
+                    cleanup_options,
+                )
+                futures[fut] = p_idx
 
-    if source.metadata:
-        output.set_metadata(source.metadata)
+            page_results = {}
+            done_count = 0
+            for fut in futures:
+                p_idx, width, height, png_bytes, page_removed, is_native = fut.result()
+                page_results[p_idx] = (width, height, png_bytes, page_removed, is_native)
+                done_count += 1
+                if page_progress:
+                    page_progress(done_count, total_pages)
+
+        for p_idx in range(total_pages):
+            width, height, png_bytes, page_removed, is_native = page_results[p_idx]
+            removed_pixels += page_removed
+            if is_native:
+                native_resolution_pages += 1
+            target_page = output.new_page(width=width, height=height)
+            target_page.insert_image(target_page.rect, stream=png_bytes)
+    else:
+        source = fitz.open(input_path)
+        if source.needs_pass and password:
+            source.authenticate(password)
+        scale = cleanup_options["dpi"] / 72
+        fallback_matrix = fitz.Matrix(scale, scale)
+        for page_number, page in enumerate(source, start=1):
+            matrix = native_scan_page_matrix(page)
+            if matrix is None:
+                matrix = fallback_matrix
+            else:
+                native_resolution_pages += 1
+            pixmap = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
+            cleaned, page_removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options)
+            removed_pixels += page_removed_pixels
+            target_page = output.new_page(width=page.rect.width, height=page.rect.height)
+            target_page.insert_image(target_page.rect, pixmap=cleaned)
+            pixmap = None
+            cleaned = None
+            if page_progress:
+                page_progress(page_number, total_pages)
+        source.close()
+
+    if source_metadata:
+        output.set_metadata(source_metadata)
 
     if removed_pixels == 0:
         output.close()
-        source.close()
         raise RuntimeError("未发现符合阈值的浅色硬水印像素")
 
     output.save(output_path, garbage=4, deflate=True)
     output.close()
-    source.close()
     return native_resolution_pages, total_pages - native_resolution_pages, cleanup_options["dpi"]
 
 
-def run_unlock_batch(files, output_dir, options, progress_callback, input_callback):
+def run_generic_batch(mode, files, output_dir, options, progress_callback, input_callback):
     total_files = len(files)
     results = [None] * total_files
     jobs = []
     reserved_paths = set()
+
+    suffix_map = {
+        "watermark": "-watermark-removed",
+        "annotations": "-annotations-removed",
+        "unlock": "-unlocked",
+    }
+    job_fn_map = {
+        "watermark": remove_watermark_job,
+        "annotations": remove_annotations_job,
+        "unlock": lambda f, o, p, opt: remove_edit_lock_job(f, o, p),
+    }
 
     def emit_result(index, item, skipped=False):
         results[index] = item
         if progress_callback:
             progress_callback({
                 "file": files[index],
-                "status": "completed" if item["ok"] or skipped else "failed",
+                "status": "completed" if item.get("ok") or skipped else "failed",
                 "index": index,
                 "total": total_files,
                 "item": item,
@@ -1680,27 +1787,29 @@ def run_unlock_batch(files, output_dir, options, progress_callback, input_callba
                     skipped=True,
                 )
                 continue
-            output_path = safe_output_path(
-                file_path,
-                output_dir,
-                "-unlocked",
-                reserved_paths,
-            )
+            suffix = suffix_map.get(mode, "-processed")
+            output_path = safe_output_path(file_path, output_dir, suffix, reserved_paths)
             jobs.append((index, file_path, output_path, source_password))
         except Exception as exc:
             emit_result(index, Result(file_path, False, "", str(exc)).__dict__)
 
+    if not jobs:
+        return {"ok": True, "items": results}
+
+    concurrency = min(DEFAULT_CONCURRENCY, len(jobs) or 1)
+    runner = job_fn_map[mode]
     next_job = 0
     active = {}
-    with ProcessPoolExecutor(max_workers=min(UNLOCK_CONCURRENCY, len(jobs) or 1)) as executor:
+    with ProcessPoolExecutor(max_workers=concurrency) as executor:
         while next_job < len(jobs) or active:
-            while next_job < len(jobs) and len(active) < UNLOCK_CONCURRENCY:
+            while next_job < len(jobs) and len(active) < concurrency:
                 index, file_path, output_path, source_password = jobs[next_job]
                 future = executor.submit(
-                    remove_edit_lock_job,
+                    runner,
                     file_path,
                     output_path,
                     source_password,
+                    options,
                 )
                 active[future] = (index, file_path)
                 next_job += 1
@@ -1722,6 +1831,10 @@ def run_unlock_batch(files, output_dir, options, progress_callback, input_callba
                 emit_result(index, item)
 
     return {"ok": True, "items": results}
+
+
+def run_unlock_batch(files, output_dir, options, progress_callback, input_callback):
+    return run_generic_batch("unlock", files, output_dir, options, progress_callback, input_callback)
 
 
 def run(payload, progress_callback=None, input_callback=None):
@@ -1762,8 +1875,9 @@ def run(payload, progress_callback=None, input_callback=None):
     if not output_dir:
         raise RuntimeError("请选择输出目录")
 
-    if mode == "unlock":
-        return run_unlock_batch(
+    if mode in ("unlock", "watermark", "annotations"):
+        return run_generic_batch(
+            mode,
             files,
             output_dir,
             options,
@@ -1801,19 +1915,7 @@ def run(payload, progress_callback=None, input_callback=None):
                         "item": item,
                     })
                 continue
-            if mode == "watermark":
-                output = safe_output_path(file_path, output_dir, "-watermark-removed")
-                non_primary_image_pages = remove_soft_watermark(
-                    file_path,
-                    output,
-                    source_password,
-                    options,
-                )
-                message = "已清理浮水印"
-                if options.get("removeNonPrimaryImages"):
-                    message += f"，{non_primary_image_pages} 页已删除主体图片以外的图片"
-                results.append(Result(file_path, True, output, message).__dict__)
-            elif mode == "hardWatermark":
+            if mode == "hardWatermark":
                 output = safe_output_path(file_path, output_dir, "-hard-watermark-removed")
                 def emit_page_progress(page_number, page_total):
                     if progress_callback:
@@ -1842,23 +1944,6 @@ def run(payload, progress_callback=None, input_callback=None):
                 if fallback_pages:
                     message += f"，{fallback_pages} 页按 {fallback_dpi} DPI 处理"
                 results.append(Result(file_path, True, output, message).__dict__)
-            elif mode == "annotations":
-                output = safe_output_path(file_path, output_dir, "-annotations-removed")
-                removed_annotations, removed_header_footer_text = remove_all_annotations(file_path, output, source_password, options)
-                if removed_header_footer_text:
-                    clear_header = bool(options.get("clearHeaderText") or options.get("clearHeaderFooterText"))
-                    clear_footer = bool(options.get("clearFooterText") or options.get("clearHeaderFooterText"))
-                    target_kind = "内容" if options.get("headerRange") or options.get("footerRange") else "文字"
-                    if clear_header and clear_footer:
-                        text_target = f"页眉页脚{target_kind}"
-                    elif clear_header:
-                        text_target = f"页眉{target_kind}"
-                    else:
-                        text_target = f"页脚{target_kind}"
-                    message = f"已清理注释和{text_target}" if removed_annotations else f"已清理{text_target}"
-                else:
-                    message = "已清理所有注释"
-                results.append(Result(file_path, True, output, message).__dict__)
             else:
                 raise RuntimeError("未知处理模式")
         except Exception as exc:
@@ -1875,7 +1960,45 @@ def run(payload, progress_callback=None, input_callback=None):
     return {"ok": True, "items": results}
 
 
+def daemon_main():
+    while True:
+        raw_line = sys.stdin.readline()
+        if not raw_line:
+            break
+        line = raw_line.strip()
+        if not line:
+            continue
+        req = None
+        try:
+            req = json.loads(line)
+            req_id = req.get("id")
+            payload = req.get("payload") if isinstance(req, dict) and "payload" in req else req
+
+            def emit_progress(progress):
+                print(json.dumps({"type": "progress", "id": req_id, "payload": progress}, ensure_ascii=True), flush=True)
+
+            def request_password(request):
+                print(json.dumps({"type": "password-required", "id": req_id, "payload": request}, ensure_ascii=True), flush=True)
+                res_line = sys.stdin.readline()
+                if not res_line:
+                    return {"action": "skip"}
+                try:
+                    return json.loads(res_line)
+                except Exception:
+                    return {"action": "skip"}
+
+            result = run(payload, emit_progress, request_password)
+            print(json.dumps({"type": "response", "id": req_id, "payload": result}, ensure_ascii=True), flush=True)
+        except Exception as exc:
+            req_id = req.get("id") if isinstance(req, dict) else None
+            print(json.dumps({"type": "response", "id": req_id, "payload": {"ok": False, "error": str(exc), "items": []}}, ensure_ascii=True), flush=True)
+
+
 def main():
+    if "--daemon" in sys.argv:
+        daemon_main()
+        return
+
     payload = json.loads(sys.stdin.readline() or "{}")
     try:
         if payload.get("streamProgress"):

@@ -149,6 +149,7 @@ const pdfTool =
     previewPdfRegion: async () => ({ ok: false, error: "请在 Electron 应用中使用高清预览功能" }),
     analyzeWatermarkColors: async () => ({ ok: false, error: "请在 Electron 应用中使用色阶分析功能" }),
     process: async () => ({ ok: true, items: [] }),
+    cancelTask: async () => ({ ok: false }),
     respondProcessPassword: async () => ({ ok: false, error: "请在 Electron 应用中输入 PDF 密码" }),
     onProcessProgress: () => () => undefined,
     onProcessPasswordRequired: () => () => undefined,
@@ -1818,16 +1819,27 @@ function App() {
                       <Badge color={failedCount ? "red" : "gray"} variant="light">
                         失败 {failedCount}
                       </Badge>
-                      <Button
-                        size="compact-sm"
-                        variant="subtle"
-                        color="red"
-                        leftSection={<Trash2 size={14} />}
-                        onClick={clearTasks}
-                        disabled={!files.length || busy}
-                      >
-                        清理任务列表
-                      </Button>
+                      {busy ? (
+                        <Button
+                          size="compact-sm"
+                          variant="light"
+                          color="red"
+                          onClick={() => void pdfTool.cancelTask()}
+                        >
+                          停止处理
+                        </Button>
+                      ) : (
+                        <Button
+                          size="compact-sm"
+                          variant="subtle"
+                          color="red"
+                          leftSection={<Trash2 size={14} />}
+                          onClick={clearTasks}
+                          disabled={!files.length}
+                        >
+                          清理任务列表
+                        </Button>
+                      )}
                     </Group>
                   </Group>
 

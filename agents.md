@@ -507,6 +507,123 @@
 - 关键代码：`src/main.tsx` 的清晰度 `SegmentedControl`；`src/vite-env.d.ts` 的 `HardWatermarkQuality`；`scripts/pdf_worker.py` 的 `HARD_WATERMARK_DPI_PRESETS`。
 - 标签：PDF、硬水印、DPI、清晰度、光栅化、UI 简化、兼容回退
 
+
+- 问题：需要在软件启动时静默检查某台电脑是否被封禁，并在命中后阻止继续处理 PDF。
+- 原因：离线永久激活只能验证密钥签名，无法撤销已经发出的某台机器授权；必须增加远程吊销列表作为启动时的补充校验。
+- 解决方案：主进程启动后用 `net.fetch` 访问 GitHub raw 黑名单文件，默认地址为 `https://curtis110101010.github.io/PDF-Guard-Remover-Update/machine-codes.txt`；支持一行一个机器码的 txt 或 JSON 列表，统一规范化后匹配当前机器码；网络失败只写日志不打扰用户，命中黑名单时通过 IPC 更新前端状态并在 `pdf:process` 主进程入口强制拦截。
+- 关键代码：`electron/main.cjs` 的 `MACHINE_BLACKLIST_URL`、`fetchMachineBlacklist`、`normalizeBlacklistMachineCodes`、`getActivationStateWithBlacklist`；`electron/preload.cjs` 的 `onActivationStateChanged`；`src/main.tsx` 的封禁状态禁用；`docs/machine-codes-blacklist.example.txt`。
+- 标签：Electron、GitHub、机器码、黑名单、远程封禁、离线激活、吊销列表
+
+### 导出未定义函数导致 Electron 主进程启动崩溃
+
+- 问题：软件启动时报 `ReferenceError: normalizeMachineCode is not defined`，主进程弹出 JavaScript error。
+- 原因：黑名单逻辑在 `electron/main.cjs` 中从 `activation.cjs` 引入 `normalizeMachineCode`，但 `activation.cjs` 只在 `module.exports` 中导出了该名字，没有实际定义函数；`node --check` 只能检查语法，不能发现 CommonJS 导出未定义变量。
+- 解决方案：在 `electron/activation.cjs` 中补充 `normalizeMachineCode` 实现，并用 `require('./electron/activation.cjs')` 做模块加载验证；Electron 主进程类文件需要用 Electron 运行时启动验证，不能用普通 Node 直接 require。
+- 关键代码：`electron/activation.cjs` 的 `normalizeMachineCode` 和 `module.exports`。
+- 标签：Electron、CommonJS、ReferenceError、主进程、启动崩溃、黑名单
+
+### 启动时黑名单网络请求阻塞激活状态显示
+
+- 问题：已永久激活的软件启动后顶部先显示“软件激活”，等几秒才变“已永久激活”。
+- 原因：`activation:get-state` 会先等待远程黑名单请求完成（最多 8 秒），期间界面还没有拿到激活状态，按钮按未激活渲染。
+- 解决方案：激活状态改为立即返回本地 license/trial；黑名单改为主进程后台异步刷新，完成后通过 `activation:state-changed` 推送；`pdf:process` 处理前仍等待黑名单检查完成，封禁拦截不失效；前端在状态未加载完成时显示“读取中...”。
+- 关键代码：`electron/main.cjs` 的 `getActivationStateWithBlacklist`、`refreshMachineBlacklist`、`pdf:process`；`src/main.tsx` 顶部激活按钮文案。
+- 标签：Electron、黑名单、激活状态、启动延迟、异步、IPC
+
+### 黑名单机器码误以 # 注释导致不封禁
+
+- 问题：用户把机器码加到 `machine-codes.txt` 后软件仍显示未封禁。
+- 原因：机器码行以 `#` 开头，被解析器当注释忽略；`raw.githubusercontent.com` 对旧版本有边缘缓存，GitHub Pages/jsDelivr 返回新内容更快。
+- 解决方案：黑名单文件取消机器码行的 `#`；软件默认黑名单地址改用 GitHub Pages URL，并保留 query 时间戳防缓存。
+- 关键代码：`electron/main.cjs` 的 `MACHINE_BLACKLIST_URL`；`PDF-Guard-Remover-Update/machine-codes.txt`。
+- 标签：GitHub、黑名单、机器码、注释、缓存、GitHub Pages
+
+### 黑名单断网重启绕过
+
+- 问题：被封禁用户断网后重新打开软件，可能恢复为未封禁状态。
+- 原因：黑名单状态只存在内存，启动时网络请求失败会按 `blacklisted: false` 处理，属于 fail-open。
+- 解决方案：联网确认命中封禁后，把 `machine-code + checkedAt` 写入多位置缓存并互相镜像；Windows 写用户数据目录和 `%ProgramData%\\PDF Guard Remover`，macOS 写用户数据目录、`/Library/Application Support/PDF Guard Remover` 和用户 `Library/Application Support`，另尝试软件所在目录；读取时按最新 `checkedAt` 裁决并恢复到全部位置；联网成功且未命中时写入更新的“未封禁”标记，避免旧封禁缓存误判；`pdf:process` 处理前仍等待黑名单刷新完成。
+- 关键代码：`electron/main.cjs` 的 `machineBlacklistCachePaths`、`readMachineBlacklistCache`、`writeMachineBlacklistCache`、`applyCachedMachineBlacklist`、`fetchMachineBlacklist`、`getActivationStateWithBlacklist`。
+- 标签：Electron、黑名单、断网、本地缓存、封禁绕过、fail-closed
+
+### Edge One 明文注册机
+
+- 问题：注册机要部署到 Edge One，不能加载本地私钥，且不需要签名，直接由机器码生成可激活的永久密钥。
+- 原因：原激活使用 Ed25519 签名，私钥无法安全放在公开静态页面；用户最终选择明文方案，接受可被网页源码复刻的风险。
+- 解决方案：`activation-keygen-standalone.html` 生成 `PLAIN1.<base64url(payload)>` 明文密钥，payload 为 `{v:2, product, machineCode, license:"permanent"}`；软件端 `verifyLicenseKey` 同时兼容旧签名密钥和 `PLAIN1` 明文密钥。明文密钥可被公开网页逻辑复刻，防伪能力弱于签名密钥。
+- 关键代码：`tools/activation-keygen-standalone.html`；`electron/activation.cjs` 的 `PLAIN_LICENSE_PREFIX`、`verifyLicenseKey`。
+- 标签：注册机、明文密钥、Edge One、HTML、激活校验
+
+### 硬水印处理速度与清晰度均衡优化
+
+- 问题：300 DPI 硬水印处理对矢量 PDF 逐页生成高分辨率位图，并用 Python 逐像素循环，单个几十页文档可能需要数分钟且界面缺少页级反馈。
+- 原因：300 DPI 的 A4 页面约 870 万像素；整本像素量巨大，框选多个色阶时还需逐像素逐色匹配；批处理进度原先只按文件更新。
+- 解决方案：引入 NumPy 向量化像素判断；提供标准 216 DPI、高清 300 DPI 两档并默认使用标准档；分析色阶上限收敛到 16；通过现有 NDJSON/IPC 通道发送逐页进度。
+- 关键代码：`scripts/pdf_worker.py` 的 `HARD_WATERMARK_DPI_PRESETS`、`clean_hard_watermark_pixels`、`remove_hard_watermark`；`src/main.tsx` 的 `hardWatermarkQuality` 和页级进度展示。
+- 标签：PDF、硬水印、NumPy、DPI、性能、逐页进度、Electron
+
+### Word 页眉 Artifact 中的矢量文字水印无损清理
+
+- 问题：Word 导出的 PDF 中，斜向浅灰文字水印既不是 OCG/Annotation，也无法作为普通文字提取，去软水印无法识别，只能用去硬水印光栅化处理。
+- 原因：水印文字被转换为大量贝塞尔矢量轮廓，并与正常版权页眉共同放在 `/Artifact /Type /Pagination /Subtype /Header` 内容块内；直接删除整个 Artifact 会误删正常页眉。
+- 解决方案：只检查分页页眉 Artifact 中首个文字对象之前的绘制内容；组合浅灰填充、至少 8 次填充、40 段曲线、覆盖页面中部的大尺寸范围等条件，精确删除矢量轮廓路径，保留同块内版权文字及正文文字层。
+- 关键代码：`scripts/pdf_worker.py` 的 `collect_pagination_header_vector_watermark_blocks`、`pagination_header_artifact`、`path_operation_points`。
+- 标签：PDF、Word、水印、Artifact、页眉、矢量轮廓、无损清理、防误删
+### 激活动画锁体描边显示不完整
+
+- 问题：新版激活完成动画播放约一秒后，锁体轮廓显示不完整，锁扣位移后也像断开。
+- 原因：锁体 SVG 路径的实际长度超过统一设置的 `stroke-dasharray: 360`，动画结束后仍有部分路径处于虚线空白段；锁扣同时旋转和平移，加重了轮廓断裂感。
+- 解决方案：为锁体和锁扣分别设置足够的描边长度；锁扣解锁动作改为垂直弹起，确保最终停留画面保持完整轮廓。
+- 关键代码：`src/styles.css` 的 `.activation-lock-body`、`.activation-lock-shackle`、`activation-unlock`。
+- 标签：Electron、React、SVG、激活动画、描边动画、UI
+### 激活动画电路线穿过锁体
+
+- 问题：激活完成动画中的四条电路线延伸到半透明锁体内部，影响锁图形的完整性。
+- 原因：线路 SVG 路径端点位于锁体横向范围内，锁体面板使用半透明填充，无法遮住下层线路。
+- 解决方案：缩短四条线路并让端点停在锁体外侧，保留视觉间距，线路只汇聚到锁边而不进入锁身。
+- 关键代码：`src/main.tsx` 的 `.activation-circuits` SVG 路径。
+- 标签：React、SVG、激活动画、电路线、图层、UI
+
+### Electron 安装包包含开发依赖和多余语言资源
+
+- 问题：Windows x64 安装包达到约 168MB，前端生产资源不足 1MB，但 `app.asar`、Node 依赖和 Electron 全语言资源占用大量体积。
+- 原因：React、Mantine、Vite、TypeScript 等构建期依赖被放在 `dependencies`，electron-builder 会作为生产依赖再次打包；未使用的 `electron-updater` 也进入成品；Electron 默认保留全部语言包；本机全局 Python 环境中的可选模块可能被 PyInstaller 一并收集。
+- 解决方案：将前端及构建依赖统一移到 `devDependencies`，移除未引用的 `electron-updater`，仅保留 `zh-CN` 和 `en-US` Electron 语言包；worker 使用 `python -m PyInstaller` 并排除经回归验证未使用的 PIL、fontTools、lxml、bs4、psutil。保留 setuptools，避免破坏 PyInstaller onefile 下的多进程批量去锁。
+- 关键代码：`package.json` 的 `dependencies`、`devDependencies`、`build.electronLanguages`、`scripts.build:worker`；`package-lock.json` 的开发依赖标记。
+- 标签：Electron、electron-builder、PyInstaller、安装包体积、依赖分类、语言包、打包优化
+
+### 去除整页自动彩色浅水印识别
+
+- 问题：“同时清理彩色浅水印”会对整页自动推测主要色相，在已经提供框选区域色阶分析后功能重叠，并存在使彩色文字、图表和图片褪色的风险。
+- 原因：旧逻辑在未选择定向色阶时扫描整页高亮度彩色像素，再按主色相清除或灰度化；其判断缺少用户指定目标，安全性低于框选分析得到的精确 RGB 色阶。
+- 解决方案：移除前端彩色自动清理开关和 `removeColoredWatermark` 请求字段；后端删除整页色相统计及彩色阈值，只保留保守/标准两档中性浅灰自动清理，以及框选分析色阶后的定向颜色容差清理。
+- 关键代码：`src/main.tsx` 的去硬水印选项和处理 payload；`src/vite-env.d.ts` 的 `PdfProcessPayload`；`scripts/pdf_worker.py` 的 `HARD_WATERMARK_PRESETS`、`hard_watermark_options`、`clean_hard_watermark_pixels`。
+- 标签：PDF、硬水印、彩色水印、框选色阶、定向清理、防误删、功能精简
+
+### 试用额度耗尽后自动打开激活对话框
+
+- 问题：未激活用户完成最后一次试用导出后，界面只显示剩余 0 个并禁用处理按钮，需要手动点击顶部激活入口。
+- 原因：处理响应虽然返回更新后的 `activationState`，前端只保存状态，没有在额度由可用变为耗尽时触发激活对话框。
+- 解决方案：处理成功后检查是否至少导出一个文件、仍未激活、未被封禁且 `trialRemaining === 0`；满足条件时立即打开激活对话框。失败任务和普通状态刷新不会触发。
+- 关键代码：`src/main.tsx` 的 `run` 中 `trialJustEnded` 判断和 `setActivationOpened(true)`。
+- 标签：Electron、React、试用额度、激活弹窗、授权、UX
+
+### 硬水印自动清理由三档收敛为两档
+
+- 问题：去硬水印自动清理提供轻度、标准、强力三档，用户难以判断区别；强力档会覆盖更深、更偏色的像素，与框选色阶兜底功能重叠且误伤风险较高。
+- 原因：强力档通过降低最低亮度并放宽中性容差扩大清理范围，但框选色阶已经能更精准地处理标准档无法去除的水印。
+- 解决方案：将轻度改名为“保守”，保留原低风险阈值；标准继续作为默认；删除强力档及后端阈值。历史请求中的 `strong` 会自动回退到标准档。
+- 关键代码：`src/main.tsx` 的硬水印力度 `SegmentedControl`；`src/vite-env.d.ts` 的 `HardWatermarkPreset`；`scripts/pdf_worker.py` 的 `HARD_WATERMARK_PRESETS`、`hard_watermark_options`。
+- 标签：PDF、硬水印、自动清理、阈值、框选色阶、防误删、UI 简化
+
+### 硬水印清晰度删除快速 150 DPI
+
+- 问题：硬水印清晰度提供快速 150 DPI、均衡 216 DPI、高清 300 DPI 三档，但 216 DPI 已能快速完成日常处理，150 DPI 容易使小字、细线和表格模糊。
+- 原因：单张扫描图片铺满页面时会优先保持原图分辨率，150 DPI 不会明显提速；它主要降低矢量或混合页面的回退光栅化分辨率。
+- 解决方案：删除快速 150 DPI，将均衡档改名为“标准 216 DPI”并继续作为默认，只保留标准和高清两档；历史 `fast` 请求自动回退到 216 DPI。
+- 关键代码：`src/main.tsx` 的清晰度 `SegmentedControl`；`src/vite-env.d.ts` 的 `HardWatermarkQuality`；`scripts/pdf_worker.py` 的 `HARD_WATERMARK_DPI_PRESETS`。
+- 标签：PDF、硬水印、DPI、清晰度、光栅化、UI 简化、兼容回退
+
 ### 私有源码仓库向公有发布仓库跨仓库发版
 
 - 问题：源码保存在私有仓库，但安装包需要集中发布到独立公有仓库，方便用户直接下载和自动更新。
@@ -514,3 +631,11 @@
 - 解决方案：创建公有仓库 `curtis110101010/PDF-Guard`；在私有仓库保存具有目标仓库写权限的 `RELEASE_REPO_TOKEN` Actions Secret；所有 `softprops/action-gh-release` 步骤通过 `repository` 和 `token` 将 Windows、macOS 产物上传到公有仓库，并同步修改 electron-builder 的 GitHub publish 目标。
 - 关键代码：`.github/workflows/release.yml` 的跨仓库 `repository`、`token` 配置；`package.json` 的 `build.publish.repo`；私有仓库 Actions Secret `RELEASE_REPO_TOKEN`。
 - 标签：GitHub Actions、跨仓库发布、GitHub Releases、Actions Secret、electron-builder、公有仓库、私有源码
+
+### 远程公告支持 JSON5 与模板字符串
+
+- 问题：标准 JSON 格式不支持注释、多行文本换行书写不便，容易因缺少转义或尾随逗号导致解析失败。
+- 原因：维护者希望在公告中使用注释、模板字符串（反引号 `` `...` ``）及 JSON5 宽松语法，但 `response.json()` 遇到注释和模板字面量会抛出 SyntaxError。
+- 解决方案：主进程获取公告文本后优先尝试 `JSON.parse`，若失败则通过 Node.js `vm.runInNewContext` 沙箱环境安全解析 JSON5 / 对象字面量及 ES 模板字符串；将公告 URL 指向 GitCode raw API 的 `announcement.json5`。
+- 关键代码：`electron/main.cjs` 的 `ANNOUNCEMENT_URL`、`parseAnnouncementData`、`getAnnouncement`。
+- 标签：Electron、公告、JSON5、模板字符串、vm沙箱、GitCode

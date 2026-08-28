@@ -97,7 +97,40 @@ async function genericHardwareIdentity() {
   return { board, cpu, mac: fallbackMacAddress() };
 }
 
-async function machineIdentity() {
+function identityCachePaths() {
+  const fileName = "machine-identity-cache.json";
+  const paths = [path.join(activationBackupDir(), fileName)];
+  if (process.platform === "win32") {
+    const baseDir = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    paths.push(path.join(baseDir, "PDF Guard Remover", fileName));
+  }
+  return uniquePaths(paths);
+}
+
+function readCachedIdentity() {
+  for (const filePath of identityCachePaths()) {
+    try {
+      const data = readJsonFile(filePath);
+      if (data && typeof data.machineCode === "string" && /^(?:[0-9A-F]{4}-){7}[0-9A-F]{4}$/.test(data.machineCode)) {
+        return {
+          machineCode: data.machineCode,
+          hardwareComplete: Boolean(data.hardwareComplete),
+        };
+      }
+    } catch {
+      // Ignore missing or invalid cache
+    }
+  }
+  return null;
+}
+
+function writeCachedIdentity(identity) {
+  for (const filePath of identityCachePaths()) {
+    safeWriteJson(filePath, identity);
+  }
+}
+
+async function queryHardwareIdentity() {
   let hardware;
   try {
     hardware = process.platform === "win32"
@@ -120,10 +153,21 @@ async function machineIdentity() {
     .digest("hex")
     .slice(0, 32)
     .toUpperCase();
-  return {
+  const identity = {
     machineCode: digest.match(/.{1,4}/g).join("-"),
     hardwareComplete,
   };
+  writeCachedIdentity(identity);
+  return identity;
+}
+
+async function machineIdentity() {
+  const cached = readCachedIdentity();
+  if (cached) {
+    void queryHardwareIdentity().catch(() => {});
+    return cached;
+  }
+  return await queryHardwareIdentity();
 }
 
 function decodeBase64Url(value) {
@@ -353,8 +397,10 @@ function createActivationManager({ getUserDataPath, getInstallDir = () => "", lo
 module.exports = {
   LICENSE_PREFIX,
   PRODUCT_ID,
+  TRIAL_LIMIT,
   activationBackupDir,
   createActivationManager,
+  machineIdentity,
   normalizeMachineCode,
   verifyLicenseKey,
 };

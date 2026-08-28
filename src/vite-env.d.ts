@@ -206,6 +206,7 @@ interface Window {
       quality: HardWatermarkQuality,
     ) => Promise<WatermarkColorAnalysisResponse>;
     process: (payload: PdfProcessPayload) => Promise<PdfProcessResponse>;
+    cancelTask: () => Promise<{ ok: boolean; error?: string }>;
     respondProcessPassword: (token: string, password?: string, skip?: boolean) => Promise<{ ok: boolean; error?: string }>;
     onProcessProgress: (callback: (payload: PdfProcessProgress) => void) => () => void;
     onProcessPasswordRequired: (callback: (payload: PdfProcessPasswordRequest) => void) => () => void;
