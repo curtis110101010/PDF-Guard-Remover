@@ -294,7 +294,7 @@ def remove_edit_lock(input_path: str, output_path: str, password: str):
     return remove_signature_lock(output_path)
 
 
-def remove_edit_lock_job(file_path: str, output_path: str, password: str):
+def remove_edit_lock_job(file_path: str, output_path: str, password: str, options: dict = None):
     removed_signatures = remove_edit_lock(file_path, output_path, password)
     message = "已移除编辑限制"
     if removed_signatures:
@@ -1757,7 +1757,7 @@ def run_generic_batch(mode, files, output_dir, options, progress_callback, input
     job_fn_map = {
         "watermark": remove_watermark_job,
         "annotations": remove_annotations_job,
-        "unlock": lambda f, o, p, opt: remove_edit_lock_job(f, o, p),
+        "unlock": remove_edit_lock_job,
     }
 
     def emit_result(index, item, skipped=False):

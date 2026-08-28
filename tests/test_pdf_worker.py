@@ -124,6 +124,117 @@ class TestPdfWorker(unittest.TestCase):
         self.assertEqual(res.get("id"), "test_req_1")
         self.assertTrue(res.get("payload", {}).get("ok"))
 
+    def test_run_unlock_batch(self):
+        pdf_path = self.create_sample_pdf(pages=2)
+        payload = {
+            "mode": "unlock",
+            "files": [pdf_path],
+            "outputDir": self.dir_path,
+            "options": {},
+        }
+        res = worker.run(payload)
+        self.assertTrue(res.get("ok"))
+        items = res.get("items", [])
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0].get("ok"))
+        self.assertTrue(os.path.isfile(items[0].get("output")))
+
+    def test_run_watermark_batch(self):
+        pdf_path = self.create_sample_pdf(pages=2)
+        payload = {
+            "mode": "watermark",
+            "files": [pdf_path],
+            "outputDir": self.dir_path,
+            "options": {},
+        }
+        res = worker.run(payload)
+        self.assertTrue(res.get("ok"))
+        items = res.get("items", [])
+        self.assertEqual(len(items), 1)
+        self.assertFalse(items[0].get("ok"))
+        self.assertIn("未发现可安全自动移除的浮水印", items[0].get("message"))
+
+    def test_run_annotations_batch(self):
+        pdf_path = self.create_sample_pdf(pages=2, add_annotation=True)
+        payload = {
+            "mode": "annotations",
+            "files": [pdf_path],
+            "outputDir": self.dir_path,
+            "options": {},
+        }
+        res = worker.run(payload)
+        self.assertTrue(res.get("ok"))
+        items = res.get("items", [])
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0].get("ok"))
+        self.assertTrue(os.path.isfile(items[0].get("output")))
+
+    def test_run_hard_watermark_batch(self):
+        pdf_path = self.create_hard_watermark_pdf(pages=2)
+        payload = {
+            "mode": "hardWatermark",
+            "files": [pdf_path],
+            "outputDir": self.dir_path,
+            "options": {
+                "hardWatermarkPreset": "standard",
+                "hardWatermarkQuality": "balanced",
+            },
+        }
+        res = worker.run(payload)
+        self.assertTrue(res.get("ok"))
+        items = res.get("items", [])
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0].get("ok"))
+        self.assertTrue(os.path.isfile(items[0].get("output")))
+
+    def test_run_multi_file_batch(self):
+        pdf1 = self.create_sample_pdf("doc1.pdf", pages=1)
+        pdf2 = self.create_sample_pdf("doc2.pdf", pages=1)
+        payload = {
+            "mode": "unlock",
+            "files": [pdf1, pdf2],
+            "outputDir": self.dir_path,
+            "options": {},
+        }
+        res = worker.run(payload)
+        self.assertTrue(res.get("ok"))
+        items = res.get("items", [])
+        self.assertEqual(len(items), 2)
+        self.assertTrue(items[0].get("ok"))
+        self.assertTrue(items[1].get("ok"))
+
+    def test_preview_region(self):
+        pdf_path = self.create_sample_pdf(pages=1)
+        payload = {
+            "mode": "preview-region",
+            "file": pdf_path,
+            "page": 0,
+            "options": {
+                "clip": {"x0": 0.1, "y0": 0.1, "x1": 0.5, "y1": 0.5},
+                "scale": 2.0,
+            },
+        }
+        res = worker.run(payload)
+        self.assertTrue(res.get("ok"))
+        self.assertTrue(res.get("dataUrl").startswith("data:image/png;base64,"))
+
+    def test_analyze_watermark_colors(self):
+        pdf_path = self.create_hard_watermark_pdf(pages=1)
+        payload = {
+            "mode": "analyze-watermark-colors",
+            "file": pdf_path,
+            "page": 0,
+            "options": {
+                "clip": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0},
+                "tolerance": 24,
+            },
+        }
+        res = worker.run(payload)
+        self.assertTrue(res.get("ok"))
+        self.assertIn("colors", res)
+        self.assertGreater(len(res["colors"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -639,3 +639,12 @@
 - 解决方案：主进程获取公告文本后优先尝试 `JSON.parse`，若失败则通过 Node.js `vm.runInNewContext` 沙箱环境安全解析 JSON5 / 对象字面量及 ES 模板字符串；将公告 URL 指向 GitCode raw API 的 `announcement.json5`。
 - 关键代码：`electron/main.cjs` 的 `ANNOUNCEMENT_URL`、`parseAnnouncementData`、`getAnnouncement`。
 - 标签：Electron、公告、JSON5、模板字符串、vm沙箱、GitCode
+
+### ProcessPoolExecutor 批处理传入局部 lambda 导致去权限锁报错
+
+- 问题：去权限锁模式下处理 PDF 立即报错 `Can't get local object 'run_generic_batch.<locals>.<lambda>'`。
+- 原因：`run_generic_batch` 中的 `job_fn_map` 对 `unlock` 使用了局部匿名函数 `lambda f, o, p, opt: remove_edit_lock_job(f, o, p)`；Python `multiprocessing` / `ProcessPoolExecutor` 在序列化（pickle）任务时无法序列化函数内定义的局部 lambda。
+- 解决方案：让顶层函数 `remove_edit_lock_job` 接收可选的 `options` 参数，直接作为 `job_fn_map["unlock"]` 的顶层引用；避免向多进程执行器传递局部 lambda。
+- 关键代码：`scripts/pdf_worker.py` 的 `remove_edit_lock_job`、`run_generic_batch` 的 `job_fn_map`。
+- 标签：Python、ProcessPoolExecutor、multiprocessing、pickle、lambda、去权限锁
+
