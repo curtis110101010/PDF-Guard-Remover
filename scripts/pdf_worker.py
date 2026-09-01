@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import os
 import re
@@ -1743,6 +1744,272 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
     return native_resolution_pages, total_pages - native_resolution_pages, cleanup_options["dpi"]
 
 
+def inspect_pdf_edit_lock(document: fitz.Document) -> dict:
+    perms = int(document.permissions)
+    restrictions = []
+
+    if not (perms & fitz.PDF_PERM_MODIFY):
+        restrictions.append("禁止修改正文与内容")
+    if not (perms & fitz.PDF_PERM_COPY):
+        restrictions.append("禁止复制文本与图像")
+    if not (perms & fitz.PDF_PERM_ANNOTATE):
+        restrictions.append("禁止添加/修改批注")
+    if not (perms & fitz.PDF_PERM_PRINT):
+        restrictions.append("禁止打印文档")
+    if not (perms & fitz.PDF_PERM_ASSEMBLE):
+        restrictions.append("禁止页面插入/删除/旋转")
+    if not (perms & fitz.PDF_PERM_FORM):
+        restrictions.append("禁止填写交互表单")
+
+    if (document.is_encrypted or document.needs_pass) and not restrictions:
+        restrictions.append("设置了权限密码与加密保护")
+
+    has_sig_lock = False
+    try:
+        catalog_xref = document.pdf_catalog()
+        if catalog_xref:
+            catalog_str = document.xref_object(catalog_xref)
+            if "/SigFlags" in catalog_str or "/Perms" in catalog_str:
+                has_sig_lock = True
+                restrictions.append("包含数字签名/只读锁定标记")
+    except Exception:
+        pass
+
+    has_lock = len(restrictions) > 0 or has_sig_lock or document.is_encrypted or (perms not in (-4, 0xFFFFFFFC))
+    if has_lock:
+        details = "、".join(restrictions) if restrictions else "设置了权限密码保护"
+        return {
+            "hasLock": True,
+            "canRemove": True,
+            "restrictions": restrictions,
+            "lockStatus": "locked",
+            "info": f"已检测到编辑锁与权限限制（{details}）。本软件支持 100% 完全去除此编辑锁，处理后将彻底恢复全部编辑、打印与复制权限！",
+        }
+    else:
+        return {
+            "hasLock": False,
+            "canRemove": True,
+            "restrictions": [],
+            "lockStatus": "unlocked",
+            "info": "未检测到编辑锁（当前文档无编辑、打印或复制限制，已具备完整权限）。",
+        }
+
+
+def render_pdf_preview_effect(input_path: str, password: str, page_number: int, process_mode: str, options: dict = None):
+    if not os.path.isfile(input_path):
+        raise RuntimeError("文件不存在")
+    options = options or {}
+    mode = process_mode or "watermark"
+
+    if mode == "unlock":
+        document, page, selected_page = open_pdf_preview_page(input_path, password, page_number)
+        try:
+            lock_info = inspect_pdf_edit_lock(document)
+            page_pixels = page.rect.width * page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
+            render_scale = PDF_PREVIEW_DISPLAY_SCALE
+            if page_pixels > PDF_PREVIEW_DISPLAY_MAX_PIXELS:
+                render_scale *= (PDF_PREVIEW_DISPLAY_MAX_PIXELS / page_pixels) ** 0.5
+            pixmap = page.get_pixmap(
+                matrix=fitz.Matrix(render_scale, render_scale),
+                alpha=False,
+                colorspace=fitz.csRGB,
+            )
+            preview_image = pixmap.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
+            return {
+                "ok": True,
+                "page": selected_page,
+                "pageCount": document.page_count,
+                "width": pixmap.width,
+                "height": pixmap.height,
+                "renderScale": render_scale,
+                "dataUrl": "data:image/jpeg;base64," + base64.b64encode(preview_image).decode("ascii"),
+                "hasLock": lock_info["hasLock"],
+                "canRemove": lock_info["canRemove"],
+                "lockStatus": lock_info["lockStatus"],
+                "restrictions": lock_info["restrictions"],
+                "info": lock_info["info"],
+            }
+        finally:
+            document.close()
+
+    elif mode == "hardWatermark":
+        document, page, selected_page = open_pdf_preview_page(input_path, password, page_number)
+        try:
+            cleanup_options = hard_watermark_options(options)
+            scale = cleanup_options["dpi"] / 72
+            fallback_matrix = fitz.Matrix(scale, scale)
+            matrix = native_scan_page_matrix(page) or fallback_matrix
+            pixmap = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
+            cleaned, removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options)
+            preview_image = cleaned.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
+            info = f"已识别并清理 {removed_pixels:,} 个硬水印像素" if removed_pixels > 0 else "未检测到符合设定阈值的浅色硬水印像素（若水印较深或为彩色，请框选区域分析色阶）"
+            return {
+                "ok": True,
+                "page": selected_page,
+                "pageCount": document.page_count,
+                "width": cleaned.width,
+                "height": cleaned.height,
+                "renderScale": matrix.a,
+                "removedPixels": removed_pixels,
+                "info": info,
+                "dataUrl": "data:image/jpeg;base64," + base64.b64encode(preview_image).decode("ascii"),
+            }
+        finally:
+            document.close()
+
+    elif mode == "annotations":
+        document = fitz.open(input_path)
+        try:
+            if document.needs_pass and not document.authenticate(password or ""):
+                raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+            if document.page_count == 0:
+                raise RuntimeError("PDF 没有可预览页面")
+            selected_page = max(0, min(int(page_number or 0), document.page_count - 1))
+
+            removed_annots = 0
+            for p in document:
+                for annot in list(p.annots() or []):
+                    p.delete_annot(annot)
+                    removed_annots += 1
+
+            clear_header = bool(options.get("clearHeaderText") or options.get("clearHeaderFooterText"))
+            clear_footer = bool(options.get("clearFooterText") or options.get("clearHeaderFooterText"))
+            if clear_header or clear_footer:
+                remove_header_footer_text(
+                    document,
+                    clear_header,
+                    clear_footer,
+                    options.get("headerRange"),
+                    options.get("footerRange"),
+                )
+
+            target_page = document[selected_page]
+            page_pixels = target_page.rect.width * target_page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
+            render_scale = PDF_PREVIEW_DISPLAY_SCALE
+            if page_pixels > PDF_PREVIEW_DISPLAY_MAX_PIXELS:
+                render_scale *= (PDF_PREVIEW_DISPLAY_MAX_PIXELS / page_pixels) ** 0.5
+            pixmap = target_page.get_pixmap(
+                matrix=fitz.Matrix(render_scale, render_scale),
+                alpha=False,
+                colorspace=fitz.csRGB,
+            )
+            preview_image = pixmap.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
+            return {
+                "ok": True,
+                "page": selected_page,
+                "pageCount": document.page_count,
+                "width": pixmap.width,
+                "height": pixmap.height,
+                "renderScale": render_scale,
+                "dataUrl": "data:image/jpeg;base64," + base64.b64encode(preview_image).decode("ascii"),
+                "info": f"已清除 {removed_annots} 个批注/注释" + ("及指定页眉页脚内容" if (clear_header or clear_footer) else ""),
+            }
+        finally:
+            document.close()
+
+    elif mode == "watermark":
+        reader = open_reader(input_path, password)
+        page_count = len(reader.pages)
+        if page_count == 0:
+            raise RuntimeError("PDF 没有可预览页面")
+        selected_page = max(0, min(int(page_number or 0), page_count - 1))
+
+        layer_names = collect_soft_watermark_properties(reader, [])
+        footer_image_xrefs = collect_repeated_footer_image_xrefs(input_path, password)
+        remove_non_primary_images = bool(options.get("removeNonPrimaryImages"))
+        primary_image_xrefs = collect_primary_page_image_xrefs(input_path, password) if remove_non_primary_images else {}
+
+        writer = PdfWriter()
+        removed_content = 0
+        for p_idx, p in enumerate(reader.pages):
+            names_by_xref = page_xobject_names_by_xref(p)
+            footer_image_names = {names_by_xref[xref] for xref in footer_image_xrefs.get(p_idx, set()) if xref in names_by_xref}
+            removable_image_names = set()
+            primary_xref = primary_image_xrefs.get(p_idx)
+            if primary_xref is not None and primary_xref in names_by_xref:
+                primary_name = names_by_xref[primary_xref]
+                removable_image_names = page_image_xobject_names(p) - {primary_name}
+            if filter_content_watermarks(p, layer_names, footer_image_names, removable_image_names):
+                removed_content += 1
+            writer.add_page(p)
+
+        if removed_content > 0:
+            buf = io.BytesIO()
+            writer.write(buf)
+            buf.seek(0)
+            doc = fitz.open("pdf", buf.read())
+            try:
+                page = doc[selected_page]
+                page_pixels = page.rect.width * page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
+                render_scale = PDF_PREVIEW_DISPLAY_SCALE
+                if page_pixels > PDF_PREVIEW_DISPLAY_MAX_PIXELS:
+                    render_scale *= (PDF_PREVIEW_DISPLAY_MAX_PIXELS / page_pixels) ** 0.5
+                pixmap = page.get_pixmap(
+                    matrix=fitz.Matrix(render_scale, render_scale),
+                    alpha=False,
+                    colorspace=fitz.csRGB,
+                )
+                preview_image = pixmap.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
+                return {
+                    "ok": True,
+                    "page": selected_page,
+                    "pageCount": page_count,
+                    "width": pixmap.width,
+                    "height": pixmap.height,
+                    "renderScale": render_scale,
+                    "dataUrl": "data:image/jpeg;base64," + base64.b64encode(preview_image).decode("ascii"),
+                    "info": "已成功移除浮水印图层/对象",
+                }
+            finally:
+                doc.close()
+
+        doc = fitz.open(input_path)
+        try:
+            if doc.needs_pass and not doc.authenticate(password or ""):
+                raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+            removed_annots = 0
+            for p in doc:
+                for annot in list(p.annots() or []):
+                    content = (annot.info or {}).get("content", "")
+                    title = (annot.info or {}).get("title", "")
+                    annot_type = str(annot.type[1] if annot.type else "")
+                    if any(text_matches_hints(value, list(WATERMARK_HINTS)) for value in (content, title, annot_type)):
+                        p.delete_annot(annot)
+                        removed_annots += 1
+            page = doc[selected_page]
+            page_pixels = page.rect.width * page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
+            render_scale = PDF_PREVIEW_DISPLAY_SCALE
+            if page_pixels > PDF_PREVIEW_DISPLAY_MAX_PIXELS:
+                render_scale *= (PDF_PREVIEW_DISPLAY_MAX_PIXELS / page_pixels) ** 0.5
+            pixmap = page.get_pixmap(
+                matrix=fitz.Matrix(render_scale, render_scale),
+                alpha=False,
+                colorspace=fitz.csRGB,
+            )
+            preview_image = pixmap.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
+            if removed_annots > 0:
+                info = f"已移除 {removed_annots} 个水印注释对象"
+                warning = ""
+            else:
+                info = "未发现可安全自动移除的软水印"
+                warning = "此页面未检测到可自动去除的软水印/浮水印图层。如果水印已与正文压平为图片，请切换至【去硬水印】功能。"
+            return {
+                "ok": True,
+                "page": selected_page,
+                "pageCount": doc.page_count,
+                "width": pixmap.width,
+                "height": pixmap.height,
+                "renderScale": render_scale,
+                "dataUrl": "data:image/jpeg;base64," + base64.b64encode(preview_image).decode("ascii"),
+                "info": info,
+                "warning": warning,
+            }
+        finally:
+            doc.close()
+    else:
+        raise RuntimeError(f"不支持的效果预览模式：{mode}")
+
+
 def run_generic_batch(mode, files, output_dir, options, progress_callback, input_callback):
     total_files = len(files)
     results = [None] * total_files
@@ -1865,6 +2132,15 @@ def run(payload, progress_callback=None, input_callback=None):
             payload.get("file") or "",
             options.get("sourcePassword", ""),
             payload.get("page", 0),
+            options,
+        )
+    if mode == "preview-effect":
+        options = payload.get("options") or {}
+        return render_pdf_preview_effect(
+            payload.get("file") or "",
+            options.get("sourcePassword", ""),
+            payload.get("page", 0),
+            payload.get("processMode") or options.get("processMode") or "watermark",
             options,
         )
     files = payload.get("files") or []

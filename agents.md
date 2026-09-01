@@ -1,3 +1,11 @@
+### Python 虚拟环境双轨兼容与纯净打包
+
+- 问题：全局 Python 安装了过多无关第三方库（如 PyTorch、Pandas），导致 PyInstaller 打包臃肿缓慢甚至误包依赖；且不同机器开发环境容易产生库版本冲突。
+- 原因：PyInstaller 默认会分析扫描当前 Python 环境中的全部已安装库；开发时直接依赖全局 Python 会缺乏隔离性。
+- 解决方案：在项目根目录使用 `.venv` 独立虚拟环境管理 `requirements.txt` 和 `pyinstaller`；主进程 `electron/main.cjs` 在开发模式优先查找 `.venv` 中的 Python 启动 worker，缺失时自动回退全局 Python；编写跨平台 `scripts/build-worker.cjs` 与 `scripts/test-worker.cjs` 统一环境查找；`启动软件.bat` 与 `一键打包.bat` 增加自动检测与环境安装。
+- 关键代码：`electron/main.cjs` 的 `getPythonCommand`；`scripts/build-worker.cjs`；`scripts/test-worker.cjs`；`package.json` 的 `build:worker`、`test:worker`；`启动软件.bat`；`一键打包.bat`。
+- 标签：Python、虚拟环境、venv、PyInstaller、Electron、打包优化
+
 ### PDF 软水印/分层浮水印批量处理架构
 
 - 问题：需要制作一个 PDF 工具，支持批量去编辑锁、去软水印、清理注释。
@@ -647,4 +655,13 @@
 - 解决方案：让顶层函数 `remove_edit_lock_job` 接收可选的 `options` 参数，直接作为 `job_fn_map["unlock"]` 的顶层引用；避免向多进程执行器传递局部 lambda。
 - 关键代码：`scripts/pdf_worker.py` 的 `remove_edit_lock_job`、`run_generic_batch` 的 `job_fn_map`。
 - 标签：Python、ProcessPoolExecutor、multiprocessing、pickle、lambda、去权限锁
+
+### 自定义应用 LOGO 与多尺寸图标打包配置
+
+- 问题：应用打包和运行时仍显示 Electron 默认蓝色原子 Logo，且浏览器端 Favicon 与桌面端图标未统一。
+- 原因：`package.json` 中的 `build` 未指定 `win.icon` / `mac.icon`；`electron/main.cjs` 的 `BrowserWindow` 未配置 `icon`；`build/` 目录被 `.gitignore` 忽略导致图标无法纳入版本管理。
+- 解决方案：为“PDF Guard Remover”量身生成现代扁平微质感已解锁图标（PDF 文档 + 弹开锁梁 + 放射光芒），将其处理为多尺寸 `electron/icon.ico`（16~256px）与高分辨率 `electron/icon.png`；`package.json` 配置 `win.icon` 与 `mac.icon`；主进程 `createWindow` 自动探测并加载应用图标；同步更新 `public/` 与 `index.html` 的 Favicon。
+- 关键代码：`electron/icon.ico`；`electron/icon.png`；`electron/main.cjs` 的 `getAppIconPath`；`package.json` 的 `build.win.icon`、`build.mac.icon`；`index.html`。
+- 标签：Electron、App Logo、Icon、ICO、electron-builder、Favicon、UI
+
 

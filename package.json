@@ -1,6 +1,6 @@
 {
   "name": "pdf-guard-remover",
-  "version": "0.1.28",
+  "version": "0.1.29",
   "private": true,
   "description": "Batch PDF guard removal and cleanup utility",
   "author": "大希软件服务",
@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5173 && electron .\"",
     "build": "vite build",
-    "build:worker": "py -3.12 -m PyInstaller --clean --noconfirm --onefile --name pdf-worker --distpath build/worker --workpath build/pyinstaller --specpath build --exclude-module torch --exclude-module torchvision --exclude-module torchaudio --exclude-module pandas --exclude-module scipy --exclude-module matplotlib --exclude-module IPython --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module PySide6 --exclude-module pygame --exclude-module PIL --exclude-module fontTools --exclude-module lxml --exclude-module bs4 --exclude-module psutil scripts/pdf_worker.py || python -m PyInstaller --clean --noconfirm --onefile --name pdf-worker --distpath build/worker --workpath build/pyinstaller --specpath build --exclude-module torch --exclude-module torchvision --exclude-module torchaudio --exclude-module pandas --exclude-module scipy --exclude-module matplotlib --exclude-module IPython --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module PySide6 --exclude-module pygame --exclude-module PIL --exclude-module fontTools --exclude-module lxml --exclude-module bs4 --exclude-module psutil scripts/pdf_worker.py",
+    "build:worker": "node scripts/build-worker.cjs",
     "dist": "npm run build && npm run build:worker && electron-builder",
     "dist:win": "npm run build && npm run build:worker && electron-builder --win --x64",
     "dist:win:x86": "npm run build && npm run build:worker && electron-builder --win --ia32",
@@ -19,7 +19,7 @@
     "build:activation-keygen-ui": "node tools/build-activation-keygen-ui.cjs",
     "start": "electron .",
     "lint": "tsc --noEmit",
-    "test:worker": "py -3.12 -m unittest discover -s tests -p \"test_*.py\" || python -m unittest discover -s tests -p \"test_*.py\"",
+    "test:worker": "node scripts/test-worker.cjs",
     "test:activation": "node tests/test_activation.cjs",
     "test": "npm run test:worker && npm run test:activation && npm run lint"
   },
@@ -65,6 +65,7 @@
       }
     ],
     "win": {
+      "icon": "electron/icon.ico",
       "target": [
         {
           "target": "nsis"
@@ -72,6 +73,7 @@
       ]
     },
     "mac": {
+      "icon": "electron/icon.png",
       "target": [
         "dmg",
         "zip"

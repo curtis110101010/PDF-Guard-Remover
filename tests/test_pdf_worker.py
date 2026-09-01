@@ -235,6 +235,76 @@ class TestPdfWorker(unittest.TestCase):
         self.assertGreater(len(res["colors"]), 0)
 
 
+    def create_locked_pdf(self, name="locked.pdf", pages=2):
+        pdf_path = os.path.join(self.dir_path, name)
+        doc = fitz.open()
+        for i in range(pages):
+            page = doc.new_page(width=595, height=842)
+            page.insert_text((50, 100), f"Locked Doc Page {i + 1}", fontsize=20)
+        doc.save(
+            pdf_path,
+            encryption=fitz.PDF_ENCRYPT_AES_256,
+            owner_pw="owner_pass_test",
+            permissions=fitz.PDF_PERM_PRINT,
+        )
+        doc.close()
+        return pdf_path
+
+    def test_preview_effect_all_modes(self):
+        # 1. Unlock preview - without lock
+        pdf_unlock = self.create_sample_pdf("unlock_sample.pdf", pages=2)
+        res_unlock = worker.render_pdf_preview_effect(pdf_unlock, "", 0, "unlock", {})
+        self.assertTrue(res_unlock["ok"])
+        self.assertEqual(res_unlock["page"], 0)
+        self.assertFalse(res_unlock.get("hasLock"))
+        self.assertTrue(res_unlock.get("canRemove"))
+        self.assertTrue(res_unlock["dataUrl"].startswith("data:image/jpeg;base64,"))
+
+        # 1b. Unlock preview - with lock
+        pdf_locked = self.create_locked_pdf("locked_sample.pdf", pages=2)
+        res_locked = worker.render_pdf_preview_effect(pdf_locked, "", 0, "unlock", {})
+        self.assertTrue(res_locked["ok"])
+        self.assertTrue(res_locked.get("hasLock"))
+        self.assertTrue(res_locked.get("canRemove"))
+        self.assertIn("100% 完全去除", res_locked.get("info", ""))
+        self.assertGreater(len(res_locked.get("restrictions", [])), 0)
+
+        # 2. Hard Watermark preview
+        pdf_hard = self.create_hard_watermark_pdf("hard_sample.pdf", pages=2)
+        res_hard = worker.render_pdf_preview_effect(
+            pdf_hard, "", 0, "hardWatermark", {
+                "hardWatermarkPreset": "standard",
+                "hardWatermarkQuality": "balanced",
+            }
+        )
+        self.assertTrue(res_hard["ok"])
+        self.assertTrue(res_hard["dataUrl"].startswith("data:image/jpeg;base64,"))
+        self.assertIn("个硬水印像素", res_hard.get("info", ""))
+
+        # 3. Annotations preview
+        pdf_annot = self.create_sample_pdf("annot_sample.pdf", pages=2, add_annotation=True)
+        res_annot = worker.render_pdf_preview_effect(pdf_annot, "", 0, "annotations", {})
+        self.assertTrue(res_annot["ok"])
+        self.assertTrue(res_annot["dataUrl"].startswith("data:image/jpeg;base64,"))
+
+        # 4. Soft Watermark preview
+        pdf_wm = self.create_sample_pdf("wm_sample.pdf", pages=2)
+        res_wm = worker.render_pdf_preview_effect(pdf_wm, "", 0, "watermark", {})
+        self.assertTrue(res_wm["ok"])
+        self.assertTrue(res_wm["dataUrl"].startswith("data:image/jpeg;base64,"))
+
+        # 5. Through worker.run payload
+        res_run = worker.run({
+            "mode": "preview-effect",
+            "file": pdf_hard,
+            "page": 0,
+            "processMode": "hardWatermark",
+            "options": {"hardWatermarkPreset": "standard"},
+        })
+        self.assertTrue(res_run["ok"])
+        self.assertTrue(res_run["dataUrl"].startswith("data:image/jpeg;base64,"))
+
+
 if __name__ == "__main__":
     unittest.main()
 

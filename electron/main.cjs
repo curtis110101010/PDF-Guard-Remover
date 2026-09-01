@@ -426,7 +426,21 @@ function revealWindow(win) {
   win.show();
 }
 
+function getAppIconPath() {
+  const candidates = [
+    path.join(__dirname, "icon.ico"),
+    path.join(__dirname, "icon.png"),
+    path.join(__dirname, "../build/icon.ico"),
+    path.join(__dirname, "../build/icon.png"),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  return undefined;
+}
+
 function createWindow() {
+  const appIcon = getAppIconPath();
   const win = new BrowserWindow({
     width: 1280,
     height: 900,
@@ -436,6 +450,7 @@ function createWindow() {
     show: false,
     title: "PDF Guard Remover",
     backgroundColor: "#070a0c",
+    ...(appIcon ? { icon: appIcon } : {}),
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -537,6 +552,7 @@ ipcMain.handle("activation:activate", async (_event, licenseKey) => {
 
 ipcMain.handle("update:metadata", async (_event, force) => getUpdateMetadata(Boolean(force)));
 
+
 ipcMain.handle("announcement:get", getAnnouncement);
 ipcMain.handle("announcement:dismissal:get", getAnnouncementDismissal);
 ipcMain.handle("announcement:dismissal:set", setAnnouncementDismissal);
@@ -559,7 +575,7 @@ function parseWorkerResponse(stdout) {
 }
 
 function loggedWorkerStdout(stdout, scope) {
-  if (scope === "pdf-preview") return `[preview response ${stdout.length} bytes]`;
+  if (scope === "pdf-preview" || scope === "pdf-preview-effect") return `[preview response ${stdout.length} bytes]`;
   if (stdout.length <= 8000) return stdout.trim();
   return `${stdout.slice(0, 2000).trim()}\n...[省略 ${stdout.length - 6000} 字节诊断输出]...\n${stdout.slice(-4000).trim()}`;
 }
@@ -584,10 +600,18 @@ const daemonPendingRequests = new Map();
 let daemonBuffer = "";
 let currentBatchChild = null;
 
+function getPythonCommand() {
+  const venvPythonWin = path.join(__dirname, "../.venv/Scripts/python.exe");
+  const venvPythonPosix = path.join(__dirname, "../.venv/bin/python");
+  if (fs.existsSync(venvPythonWin)) return venvPythonWin;
+  if (fs.existsSync(venvPythonPosix)) return venvPythonPosix;
+  return "python";
+}
+
 function getWorkerPath() {
   const packagedWorkerName = process.platform === "win32" ? "pdf-worker.exe" : "pdf-worker";
   return isDev
-    ? { command: "python", args: [path.join(__dirname, "../scripts/pdf_worker.py")] }
+    ? { command: getPythonCommand(), args: [path.join(__dirname, "../scripts/pdf_worker.py")] }
     : { command: path.join(process.resourcesPath, packagedWorkerName), args: [] };
 }
 
@@ -830,10 +854,29 @@ ipcMain.handle("pdf:analyze-watermark-colors", async (_event, payload) => runDae
   },
 }, "pdf-analyze-watermark-colors"));
 
+ipcMain.handle("pdf:preview-effect", async (_event, payload) => runDaemonWorker({
+  mode: "preview-effect",
+  file: payload?.file,
+  page: payload?.page,
+  processMode: payload?.processMode,
+  options: {
+    sourcePassword: payload?.sourcePassword || "",
+    processMode: payload?.processMode,
+    removeNonPrimaryImages: payload?.options?.removeNonPrimaryImages,
+    hardWatermarkPreset: payload?.options?.hardWatermarkPreset,
+    hardWatermarkQuality: payload?.options?.hardWatermarkQuality,
+    hardWatermarkColors: payload?.options?.hardWatermarkColors,
+    hardWatermarkColorTolerance: payload?.options?.hardWatermarkColorTolerance,
+    clearHeaderText: payload?.options?.clearHeaderText,
+    clearFooterText: payload?.options?.clearFooterText,
+    headerRange: payload?.options?.headerRange,
+    footerRange: payload?.options?.footerRange,
+  },
+}, "pdf-preview-effect"));
+
 ipcMain.handle("pdf:cancel-task", async () => cancelCurrentTask());
 
 ipcMain.handle("pdf:process", async (_event, payload) => {
-  const requestedFiles = Array.isArray(payload?.files) ? payload.files : [];
   await refreshMachineBlacklist();
   const activationState = await getActivationStateWithBlacklist();
   if (activationState.blacklisted) {
@@ -844,40 +887,24 @@ ipcMain.handle("pdf:process", async (_event, payload) => {
       activationState,
     };
   }
-  let reservation = 0;
   if (!activationState.activated) {
-    const available = Math.max(0, activationState.trialRemaining - reservedTrialExports);
-    if (requestedFiles.length > available) {
-      return {
-        ok: false,
-        error: available > 0
-          ? `未激活版本还可导出 ${available} 个文件，请减少本次任务数量或先激活软件`
-          : "未激活版本的 3 个文件导出额度已用完，请先激活软件",
-        items: [],
-        activationState,
-      };
-    }
-    reservation = requestedFiles.length;
-    reservedTrialExports += reservation;
+    return {
+      ok: false,
+      error: "软件未激活，未激活版本不能导出文件，请先激活软件（可使用效果预览功能免费预览）",
+      items: [],
+      activationState,
+    };
   }
 
-  try {
-    const result = await runPdfWorker(
-      { ...payload, streamProgress: true },
-      "pdf",
-      (progress) => {
-        if (!_event.sender.isDestroyed()) _event.sender.send("pdf:progress", progress);
-      },
-      (request) => requestProcessPassword(_event.sender, request),
-    );
-    const successfulExports = (result.items || []).filter((item) => item.ok && item.output).length;
-    const nextActivationState = activationState.activated
-      ? activationState
-      : await activationManager.recordExports(successfulExports).then(() => getActivationStateWithBlacklist());
-    return { ...result, activationState: nextActivationState };
-  } finally {
-    reservedTrialExports = Math.max(0, reservedTrialExports - reservation);
-  }
+  const result = await runPdfWorker(
+    { ...payload, streamProgress: true },
+    "pdf",
+    (progress) => {
+      if (!_event.sender.isDestroyed()) _event.sender.send("pdf:progress", progress);
+    },
+    (request) => requestProcessPassword(_event.sender, request),
+  );
+  return { ...result, activationState };
 });
 
 ipcMain.handle("update:check", async () => {

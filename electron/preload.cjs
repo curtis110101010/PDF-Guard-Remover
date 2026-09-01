@@ -57,6 +57,13 @@ contextBridge.exposeInMainWorld("pdfTool", {
     tolerance,
     quality,
   }),
+  previewPdfEffect: (file, sourcePassword, page, processMode, options) => ipcRenderer.invoke("pdf:preview-effect", {
+    file,
+    sourcePassword,
+    page,
+    processMode,
+    options,
+  }),
   process: (payload) => ipcRenderer.invoke("pdf:process", payload),
   cancelTask: () => ipcRenderer.invoke("pdf:cancel-task"),
   respondProcessPassword: (token, password = "", skip = false) => ipcRenderer.invoke("pdf:process-password-response", {

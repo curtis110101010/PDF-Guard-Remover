@@ -9,7 +9,7 @@ const execFileAsync = promisify(execFile);
 const PRODUCT_ID = "pdf-guard-remover";
 const LICENSE_PREFIX = "PDFGR1";
 const PLAIN_LICENSE_PREFIX = "PLAIN1";
-const TRIAL_LIMIT = 3;
+const TRIAL_LIMIT = 0;
 const PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAfcyDVCbH9FZvXrWpQrt+bAuR1QkUdk7KLUQx1gd7OI0=
 -----END PUBLIC KEY-----`;
@@ -367,7 +367,7 @@ function createActivationManager({ getUserDataPath, getInstallDir = () => "", lo
       hardwareComplete: currentIdentity.hardwareComplete,
       trialLimit: TRIAL_LIMIT,
       trialUsed,
-      trialRemaining: license ? TRIAL_LIMIT : Math.max(0, TRIAL_LIMIT - trialUsed),
+      trialRemaining: 0,
     };
   }
 

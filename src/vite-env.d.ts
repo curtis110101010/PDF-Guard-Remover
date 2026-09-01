@@ -99,6 +99,24 @@ interface PdfPreviewResponse {
   dataUrl?: string;
 }
 
+interface PdfPreviewEffectResponse {
+  ok: boolean;
+  error?: string;
+  page?: number;
+  pageCount?: number;
+  width?: number;
+  height?: number;
+  renderScale?: number;
+  dataUrl?: string;
+  info?: string;
+  warning?: string;
+  removedPixels?: number;
+  hasLock?: boolean;
+  canRemove?: boolean;
+  lockStatus?: "locked" | "unlocked" | "needs_password";
+  restrictions?: string[];
+}
+
 interface PdfPasswordCheckResponse {
   ok: boolean;
   error?: string;
@@ -190,6 +208,13 @@ interface Window {
     setAnnouncementDismissal: (dismissedUntil: string) => Promise<AnnouncementDismissalResponse>;
     checkPdfPassword: (file: string, sourcePassword?: string) => Promise<PdfPasswordCheckResponse>;
     previewPdf: (file: string, sourcePassword: string, page?: number) => Promise<PdfPreviewResponse>;
+    previewPdfEffect: (
+      file: string,
+      sourcePassword: string,
+      page: number,
+      processMode: ProcessMode,
+      options: any,
+    ) => Promise<PdfPreviewEffectResponse>;
     previewPdfRegion: (
       file: string,
       sourcePassword: string,

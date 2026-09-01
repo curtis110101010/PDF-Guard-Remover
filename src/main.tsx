@@ -30,7 +30,6 @@ import {
 } from "@mantine/core";
 import { Dropzone } from "@mantine/dropzone";
 import {
-  FileLock2,
   FileText,
   FolderOpen,
   KeyRound,
@@ -44,6 +43,7 @@ import {
   Wand2,
   DownloadCloud,
   ChevronDown,
+  Eye,
   ImageOff,
   RefreshCw,
   Pipette,
@@ -80,7 +80,7 @@ const modes = [
     value: "unlock",
     label: "去权限锁",
     title: "批量去除 PDF 权限限制",
-    description: "无损去除文档编辑修改、打印限制。不支持去除打开密码，若文件有打开密码，处理时会提示用户输入。",
+    description: "无损去除文档编辑修改、打印限制及签名签章锁定。不支持去除打开密码，若文件有打开密码，处理时会提示用户输入。",
     icon: UnlockKeyhole,
   },
   {
@@ -122,9 +122,9 @@ const pdfTool =
       permanent: false,
       machineCode: "",
       hardwareComplete: false,
-      trialLimit: 3,
+      trialLimit: 0,
       trialUsed: 0,
-      trialRemaining: 3,
+      trialRemaining: 0,
     }),
     activateLicense: async () => ({
       ok: false,
@@ -134,9 +134,9 @@ const pdfTool =
         permanent: false,
         machineCode: "",
         hardwareComplete: false,
-        trialLimit: 3,
+        trialLimit: 0,
         trialUsed: 0,
-        trialRemaining: 3,
+        trialRemaining: 0,
       },
     }),
     onActivationStateChanged: () => () => undefined,
@@ -146,6 +146,7 @@ const pdfTool =
     setAnnouncementDismissal: async () => ({ ok: true }),
     checkPdfPassword: async () => ({ ok: false, error: "密码检测将在处理时进行" }),
     previewPdf: async () => ({ ok: false, error: "请在 Electron 应用中使用取色功能" }),
+    previewPdfEffect: async () => ({ ok: false, error: "请在 Electron 应用中使用效果预览功能" }),
     previewPdfRegion: async () => ({ ok: false, error: "请在 Electron 应用中使用高清预览功能" }),
     analyzeWatermarkColors: async () => ({ ok: false, error: "请在 Electron 应用中使用色阶分析功能" }),
     process: async () => ({ ok: true, items: [] }),
@@ -296,6 +297,21 @@ function App() {
   const [announcementError, setAnnouncementError] = useState("");
   const [announcementDismissedChecked, setAnnouncementDismissedChecked] = useState(false);
   const [taskContextMenu, setTaskContextMenu] = useState<{ x: number; y: number; file: string } | null>(null);
+  const [trialGuideOpened, setTrialGuideOpened] = useState(false);
+  const [effectPreviewOpened, setEffectPreviewOpened] = useState(false);
+  const [effectPreviewFile, setEffectPreviewFile] = useState("");
+  const [effectPreviewPage, setEffectPreviewPage] = useState(0);
+  const [effectPreviewPageInput, setEffectPreviewPageInput] = useState("1");
+  const [effectPreviewOriginal, setEffectPreviewOriginal] = useState<PdfPreviewResponse | null>(null);
+  const [effectPreviewResult, setEffectPreviewResult] = useState<PdfPreviewEffectResponse | null>(null);
+  const [effectPreviewLoading, setEffectPreviewLoading] = useState(false);
+  const [effectPreviewError, setEffectPreviewError] = useState("");
+  const [effectPreviewTab, setEffectPreviewTab] = useState<"effect" | "original">("effect");
+  const [effectPreviewZoom, setEffectPreviewZoom] = useState(100);
+  const [effectPreviewFitZoom, setEffectPreviewFitZoom] = useState(100);
+  const effectPreviewCanvasRef = useRef<HTMLCanvasElement>(null);
+  const effectPreviewContainerRef = useRef<HTMLDivElement>(null);
+  const effectPreviewWheelCleanupRef = useRef<() => void>(() => undefined);
   const previewCanvasRef = useRef<HTMLCanvasElement>(null);
   const previewContainerRef = useRef<HTMLDivElement>(null);
   const previewPageRef = useRef<HTMLDivElement>(null);
@@ -317,10 +333,9 @@ function App() {
     if (item.status === "processing" && item.page && item.pageTotal) return sum + item.page / item.pageTotal;
     return sum;
   }, 0) / files.length * 100 : 0;
-  const trialRemaining = activationState?.trialRemaining ?? 3;
+  const isActivated = Boolean(activationState?.activated);
   const isBlacklisted = Boolean(activationState?.blacklisted);
-  const licenseAllowsRun = !isBlacklisted && (Boolean(activationState?.activated) || files.length <= trialRemaining);
-  const canRun = files.length > 0 && outputDir.length > 0 && licenseAllowsRun;
+  const canRun = files.length > 0 && outputDir.length > 0 && isActivated && !isBlacklisted;
   const currentPageColorSelections = colorAnalysisSelections.filter(
     (selection) => selection.file === previewFile && selection.page === previewPage,
   );
@@ -330,11 +345,9 @@ function App() {
     ? "请先选择至少一个 PDF 文件"
     : !outputDir
       ? "还差一步：请选择输出目录"
-      : !licenseAllowsRun
-        ? trialRemaining > 0
-          ? `未激活版本还可导出 ${trialRemaining} 个文件，请减少任务数量或先激活软件`
-          : "未激活版本的 3 个文件导出额度已用完，请先激活软件"
-      : "";
+      : !isActivated
+        ? "未激活版本仅提供右侧任务列表“效果预览”按钮试用，导出保存文件需先激活软件"
+        : "";
 
   useEffect(() => pdfTool.onFilesDropped((paths) => { addFiles(paths); }), []);
   useEffect(() => pdfTool.onProcessPasswordRequired((request) => {
@@ -679,6 +692,152 @@ function App() {
     });
   };
 
+  const changeEffectPreviewZoom = (nextZoom: number) => {
+    setEffectPreviewZoom(clampColorPickerZoom(nextZoom));
+  };
+
+  const bindEffectPreviewContainer = useCallback((container: HTMLDivElement | null) => {
+    effectPreviewWheelCleanupRef.current();
+    effectPreviewContainerRef.current = container;
+    if (!container) return;
+    const handleWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const containerBounds = container.getBoundingClientRect();
+      const pointerX = event.clientX - containerBounds.left;
+      const pointerY = event.clientY - containerBounds.top;
+      setEffectPreviewZoom((current) => {
+        const next = clampColorPickerZoom(current + (event.deltaY < 0 ? COLOR_PICKER_ZOOM_STEP : -COLOR_PICKER_ZOOM_STEP));
+        if (next === current) return current;
+        const ratio = next / current;
+        const contentX = container.scrollLeft + pointerX;
+        const contentY = container.scrollTop + pointerY;
+        requestAnimationFrame(() => {
+          container.scrollLeft = contentX * ratio - pointerX;
+          container.scrollTop = contentY * ratio - pointerY;
+        });
+        return next;
+      });
+    };
+    container.addEventListener("wheel", handleWheel, { passive: false, capture: true });
+    effectPreviewWheelCleanupRef.current = () => container.removeEventListener("wheel", handleWheel, { capture: true });
+  }, []);
+
+  useEffect(() => () => effectPreviewWheelCleanupRef.current(), []);
+
+  const drawEffectPreviewImage = (event: React.SyntheticEvent<HTMLImageElement>) => {
+    const canvas = effectPreviewCanvasRef.current;
+    const activeData = effectPreviewTab === "effect" ? effectPreviewResult : effectPreviewOriginal;
+    if (!canvas || !activeData?.width || !activeData.height) return;
+    const previewWidth = activeData.width;
+    const previewHeight = activeData.height;
+    canvas.width = previewWidth;
+    canvas.height = previewHeight;
+    canvas.getContext("2d", { willReadFrequently: true })?.drawImage(event.currentTarget, 0, 0);
+    requestAnimationFrame(() => {
+      const container = effectPreviewContainerRef.current;
+      if (!container) return;
+      const availableWidth = Math.max(1, container.clientWidth - 16);
+      const availableHeight = Math.max(1, container.clientHeight - 16);
+      const fitZoom = clampColorPickerZoom(Math.min(100, (availableWidth / previewWidth) * 100, (availableHeight / previewHeight) * 100));
+      setEffectPreviewFitZoom(fitZoom);
+      setEffectPreviewZoom(fitZoom);
+      container.scrollTo({ left: 0, top: 0 });
+    });
+  };
+
+  const loadEffectPreview = async (file: string, page: number) => {
+    if (!file) return;
+    setEffectPreviewLoading(true);
+    setEffectPreviewError("");
+    const options = {
+      sourcePassword: sourcePasswordForFile(file),
+      removeNonPrimaryImages,
+      hardWatermarkPreset,
+      hardWatermarkQuality,
+      hardWatermarkColors: pickedWatermarkColors,
+      hardWatermarkColorTolerance: pickedColorTolerance,
+      clearHeaderText,
+      clearFooterText,
+      headerRange: headerRange || undefined,
+      footerRange: footerRange || undefined,
+    };
+
+    try {
+      const [origRes, effectRes] = await Promise.all([
+        pdfTool.previewPdf(file, sourcePasswordForFile(file), page).catch(
+          (): PdfPreviewResponse => ({ ok: false, error: "无法加载原始 PDF 预览" }),
+        ),
+        pdfTool.previewPdfEffect(file, sourcePasswordForFile(file), page, mode, options).catch(
+          (): PdfPreviewEffectResponse => ({ ok: false, error: "无法生成效果预览" }),
+        ),
+      ]);
+
+      if (origRes.ok) {
+        setEffectPreviewOriginal(origRes);
+      } else {
+        setEffectPreviewOriginal(null);
+      }
+
+      if (effectRes.ok) {
+        setEffectPreviewResult(effectRes);
+        const selectedPage = effectRes.page || 0;
+        setEffectPreviewPage(selectedPage);
+        setEffectPreviewPageInput(String(selectedPage + 1));
+      } else {
+        setEffectPreviewResult(null);
+        setEffectPreviewError(effectRes.error || "无法生成效果预览");
+      }
+    } catch (err: any) {
+      setEffectPreviewError(err?.message || "无法生成效果预览");
+    } finally {
+      setEffectPreviewLoading(false);
+    }
+  };
+
+  const openEffectPreview = () => {
+    const file = effectPreviewFile && files.includes(effectPreviewFile) ? effectPreviewFile : files[0];
+    if (!file) return;
+    setEffectPreviewFile(file);
+    setEffectPreviewTab("effect");
+    setEffectPreviewOpened(true);
+    void loadEffectPreview(file, 0);
+  };
+
+  const openEffectPreviewForFile = (file: string) => {
+    if (!file) return;
+    setEffectPreviewFile(file);
+    setEffectPreviewTab("effect");
+    setEffectPreviewOpened(true);
+    void loadEffectPreview(file, 0);
+  };
+
+  const changeEffectPreviewFile = (file: string | null) => {
+    if (!file) return;
+    setEffectPreviewFile(file);
+    setEffectPreviewPage(0);
+    setEffectPreviewPageInput("1");
+    void loadEffectPreview(file, 0);
+  };
+
+  const changeEffectPreviewPage = (page: number) => {
+    if (!effectPreviewFile || effectPreviewLoading) return;
+    void loadEffectPreview(effectPreviewFile, page);
+  };
+
+  const commitEffectPreviewPageInput = () => {
+    const pageCount = effectPreviewResult?.pageCount || effectPreviewOriginal?.pageCount || 0;
+    if (!pageCount || effectPreviewLoading) {
+      setEffectPreviewPageInput(String(effectPreviewPage + 1));
+      return;
+    }
+    const requestedPage = Number.parseInt(effectPreviewPageInput, 10);
+    const nextPage = Math.max(1, Math.min(pageCount, Number.isFinite(requestedPage) ? requestedPage : effectPreviewPage + 1));
+    setEffectPreviewPageInput(String(nextPage));
+    if (nextPage - 1 !== effectPreviewPage) changeEffectPreviewPage(nextPage - 1);
+  };
+
   const renderHdPreviewViewport = async () => {
     const container = previewContainerRef.current;
     const pageSurface = previewPageRef.current;
@@ -1011,12 +1170,6 @@ function App() {
 
     if (response.activationState) {
       setActivationState(response.activationState);
-      const trialJustEnded = response.ok
-        && response.items?.some((item) => item.ok && item.output)
-        && !response.activationState.activated
-        && !response.activationState.blacklisted
-        && response.activationState.trialRemaining === 0;
-      if (trialJustEnded) setActivationOpened(true);
     }
 
     if (!response.ok) {
@@ -1086,7 +1239,7 @@ function App() {
             disabled={activating}
           />
           <Text size="xs" c="dimmed">
-            未激活可导出 {activationState?.trialLimit ?? 3} 个文件，当前剩余 {trialRemaining} 个；永久激活后不再限制。
+            软件未激活前不支持导出文件，仅支持预览处理效果；激活后可无限制批量导出。
           </Text>
           <Group justify="flex-end">
             <Button variant="subtle" color="gray" onClick={() => setActivationOpened(false)} disabled={activating}>取消</Button>
@@ -1502,27 +1655,280 @@ function App() {
           </Menu.Item>
         </Menu.Dropdown>
       </Menu>
+      <Modal
+        opened={effectPreviewOpened}
+        onClose={() => setEffectPreviewOpened(false)}
+        title="生成效果实时预览"
+        size="min(1200px, calc(100vw - 32px))"
+        centered
+        classNames={{
+          content: "watermark-color-picker-modal",
+          body: "watermark-color-picker-modal-body",
+        }}
+      >
+        <Stack gap="sm" className="effect-preview-layout">
+          <Group justify="space-between" align="flex-end" wrap="wrap">
+            <Group gap="sm" align="flex-end">
+              <Select
+                label="预览文件"
+                data={files.map((file) => ({ value: file, label: fileName(file) }))}
+                value={effectPreviewFile}
+                onChange={changeEffectPreviewFile}
+                allowDeselect={false}
+                searchable
+                className="preview-file-select"
+              />
+              <Badge size="lg" variant="light" color="cyan">
+                {activeMode.label}
+              </Badge>
+            </Group>
+
+            <Group gap="xs">
+              <ActionIcon
+                variant="light"
+                aria-label="上一页"
+                title="上一页"
+                disabled={effectPreviewLoading || effectPreviewPage <= 0}
+                onClick={() => changeEffectPreviewPage(effectPreviewPage - 1)}
+              >
+                <ChevronLeft size={18} />
+              </ActionIcon>
+              <Group gap={6} wrap="nowrap" className="preview-page-jump">
+                <TextInput
+                  aria-label="跳转页码"
+                  title="输入页码后按回车跳转"
+                  value={effectPreviewPageInput}
+                  onChange={(event) => setEffectPreviewPageInput(event.currentTarget.value.replace(/\D/g, ""))}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      commitEffectPreviewPageInput();
+                    }
+                  }}
+                  onBlur={commitEffectPreviewPageInput}
+                  disabled={effectPreviewLoading || !(effectPreviewResult?.pageCount || effectPreviewOriginal?.pageCount)}
+                  size="xs"
+                  className="preview-page-input"
+                />
+                <Text size="sm" className="preview-page-total">
+                  / {effectPreviewResult?.pageCount || effectPreviewOriginal?.pageCount || "-"}
+                </Text>
+              </Group>
+              <ActionIcon
+                variant="light"
+                aria-label="下一页"
+                title="下一页"
+                disabled={
+                  effectPreviewLoading
+                  || !(effectPreviewResult?.pageCount || effectPreviewOriginal?.pageCount)
+                  || effectPreviewPage >= (effectPreviewResult?.pageCount || effectPreviewOriginal?.pageCount || 1) - 1
+                }
+                onClick={() => changeEffectPreviewPage(effectPreviewPage + 1)}
+              >
+                <ChevronRight size={18} />
+              </ActionIcon>
+            </Group>
+          </Group>
+
+          <div className="effect-preview-toggle-bar">
+            <SegmentedControl
+              value={effectPreviewTab}
+              onChange={(val) => setEffectPreviewTab(val as "effect" | "original")}
+              data={[
+                { label: "✨ 处理后效果", value: "effect" },
+                { label: "📄 原始文档", value: "original" },
+              ]}
+            />
+
+            <Group gap="xs" className="preview-zoom-toolbar">
+              <Tooltip label="缩小（Ctrl + 滚轮）">
+                <ActionIcon
+                  variant="light"
+                  aria-label="缩小预览"
+                  disabled={effectPreviewZoom <= COLOR_PICKER_MIN_ZOOM}
+                  onClick={() => changeEffectPreviewZoom(effectPreviewZoom - COLOR_PICKER_ZOOM_STEP)}
+                >
+                  <ZoomOut size={18} />
+                </ActionIcon>
+              </Tooltip>
+              <Text size="sm" className="preview-zoom-value">{Math.round(effectPreviewZoom)}%</Text>
+              <Tooltip label="放大（Ctrl + 滚轮）">
+                <ActionIcon
+                  variant="light"
+                  aria-label="放大预览"
+                  disabled={effectPreviewZoom >= COLOR_PICKER_MAX_ZOOM}
+                  onClick={() => changeEffectPreviewZoom(effectPreviewZoom + COLOR_PICKER_ZOOM_STEP)}
+                >
+                  <ZoomIn size={18} />
+                </ActionIcon>
+              </Tooltip>
+              <Tooltip label="原始像素（1:1）">
+                <ActionIcon variant="subtle" color="gray" aria-label="原始像素预览" onClick={() => changeEffectPreviewZoom(100)}>
+                  <Scan size={17} />
+                </ActionIcon>
+              </Tooltip>
+              <Tooltip label="适应窗口">
+                <ActionIcon variant="subtle" color="gray" aria-label="适应窗口" onClick={() => changeEffectPreviewZoom(effectPreviewFitZoom)}>
+                  <Maximize2 size={17} />
+                </ActionIcon>
+              </Tooltip>
+            </Group>
+          </div>
+
+          {effectPreviewError && <Alert color="red">{effectPreviewError}</Alert>}
+          {mode === "unlock" && effectPreviewResult && (
+            <Alert
+              color={effectPreviewResult.hasLock ? "teal" : "blue"}
+              variant="light"
+              icon={effectPreviewResult.hasLock ? <ShieldCheck size={20} /> : <Info size={20} />}
+              title={effectPreviewResult.hasLock ? "已检测到编辑锁：可 100% 完全去除 ✓" : "未检测到编辑限制"}
+              py="xs"
+            >
+              <Stack gap={4}>
+                <Text size="sm">
+                  {effectPreviewResult.info}
+                </Text>
+                {effectPreviewResult.restrictions && effectPreviewResult.restrictions.length > 0 && (
+                  <Group gap={6} mt={2}>
+                    <Text size="xs" c="dimmed">限制项目：</Text>
+                    {effectPreviewResult.restrictions.map((r, idx) => (
+                      <Badge key={idx} size="xs" color="red" variant="light">{r}</Badge>
+                    ))}
+                  </Group>
+                )}
+              </Stack>
+            </Alert>
+          )}
+          {mode !== "unlock" && effectPreviewResult?.info && (
+            <Alert color="teal" variant="light" icon={<Info size={16} />} py={6}>
+              {effectPreviewResult.info}
+            </Alert>
+          )}
+          {effectPreviewResult?.warning && (
+            <Alert color="yellow" variant="light" icon={<Info size={16} />} py={6}>
+              {effectPreviewResult.warning}
+            </Alert>
+          )}
+
+          <div ref={bindEffectPreviewContainer} className="effect-preview-container">
+            {effectPreviewLoading && <Text c="dimmed" py="xl">正在生成处理后效果预览...</Text>}
+            {((effectPreviewTab === "effect" ? effectPreviewResult?.dataUrl : effectPreviewOriginal?.dataUrl)) && (
+              <img
+                src={(effectPreviewTab === "effect" ? effectPreviewResult?.dataUrl : effectPreviewOriginal?.dataUrl)!}
+                alt=""
+                hidden
+                aria-hidden="true"
+                onLoad={drawEffectPreviewImage}
+              />
+            )}
+            <div
+              className="effect-preview-page"
+              hidden={effectPreviewLoading || !(effectPreviewTab === "effect" ? effectPreviewResult?.dataUrl : effectPreviewOriginal?.dataUrl)}
+              style={{
+                width: `${((effectPreviewTab === "effect" ? effectPreviewResult?.width : effectPreviewOriginal?.width) || 0) * effectPreviewZoom / 100}px`,
+                height: `${((effectPreviewTab === "effect" ? effectPreviewResult?.height : effectPreviewOriginal?.height) || 0) * effectPreviewZoom / 100}px`,
+              }}
+            >
+              <canvas ref={effectPreviewCanvasRef} className="watermark-preview-canvas" />
+            </div>
+          </div>
+
+          <Group justify="space-between" align="center" pt="xs">
+            <Stack gap={2}>
+              <Text size="xs" c="yellow" fw={500}>
+                ⚠️ 提示：预览分辨率不是实际输出分辨率（实际输出文件为无损高清矢量/原图分辨率）。
+              </Text>
+              <Text size="xs" c="dimmed">
+                可自由切换【处理后效果】与【原始文档】进行比对；未激活可无限制预览，激活后支持无限制批量导出。
+              </Text>
+            </Stack>
+            <Group gap="xs">
+              {!isActivated && (
+                <Button
+                  variant="filled"
+                  color="teal"
+                  size="xs"
+                  leftSection={<KeyRound size={14} />}
+                  onClick={() => {
+                    setEffectPreviewOpened(false);
+                    setActivationOpened(true);
+                  }}
+                >
+                  激活软件以批量导出
+                </Button>
+              )}
+              <Button variant="light" color="gray" size="xs" onClick={() => setEffectPreviewOpened(false)}>
+                关闭
+              </Button>
+            </Group>
+          </Group>
+        </Stack>
+      </Modal>
+      <Modal
+        opened={trialGuideOpened}
+        onClose={() => setTrialGuideOpened(false)}
+        title="软件未激活提示"
+        centered
+        size="md"
+      >
+        <Stack gap="md">
+          <Alert color="yellow" variant="light" icon={<KeyRound size={20} />} title="导出文件需要先激活软件">
+            未激活版本不支持直接导出保存处理后的 PDF 文件。
+          </Alert>
+
+          <Stack gap="xs">
+            <Text size="sm">
+              • <strong>免费预览效果</strong>：您可以在右侧任务列表中，点击任意文件的 <Badge size="xs" color="cyan" variant="light">效果预览</Badge> 按钮，免费查看去权限锁、去水印或清理注释后的实际效果。
+            </Text>
+            <Text size="sm">
+              • <strong>批量导出文件</strong>：激活后将解锁全部导出限制，支持永久无限制批量处理并保存所有 PDF 文件。
+            </Text>
+          </Stack>
+
+          <Group justify="flex-end" gap="xs" pt="xs">
+            {files.length > 0 && (
+              <Button
+                variant="light"
+                color="cyan"
+                leftSection={<Eye size={16} />}
+                onClick={() => {
+                  setTrialGuideOpened(false);
+                  openEffectPreviewForFile(files[0]);
+                }}
+              >
+                预览效果
+              </Button>
+            )}
+            <Button
+              variant="filled"
+              color="teal"
+              leftSection={<KeyRound size={16} />}
+              onClick={() => {
+                setTrialGuideOpened(false);
+                setActivationOpened(true);
+              }}
+            >
+              去激活软件
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
       <AppShell header={{ height: 64 }} padding="sm">
         <AppShell.Header className="app-header">
           <Group h="100%" px="lg" justify="space-between">
-            <Group gap="sm">
-              <ThemeIcon size={38} radius="md" variant="gradient" gradient={{ from: "teal", to: "cyan" }}>
-                <FileLock2 size={22} />
-              </ThemeIcon>
-              <div>
-                <Group gap={8} align="center">
-                  <Title order={3}>{appInfo.name || "PDF Guard Remover"}</Title>
+            <div>
+              <Group gap={8} align="center">
+                <Title order={3}>{appInfo.name || "PDF Guard Remover"}</Title>
                   {appInfo.version && (
                     <Badge size="sm" variant="light" color="gray">
                       v{appInfo.version}
                     </Badge>
                   )}
                 </Group>
-                <Text size="sm" c="dimmed">
-                  批处理、去除权限保护、水印清理
-                </Text>
-              </div>
-            </Group>
+              <Text size="sm" c="dimmed">
+                批处理、去除权限保护、水印清理
+              </Text>
+            </div>
             <Group gap="xs">
               <Button
                 size="xs"
@@ -1571,7 +1977,7 @@ function App() {
               <Button
                 size="xs"
                 variant="subtle"
-                color={isBlacklisted ? "red" : "gray"}
+                color={isBlacklisted ? "red" : !activationState?.activated ? "yellow" : "gray"}
                 leftSection={activationState?.activated && !isBlacklisted ? <ShieldCheck size={14} className="rainbow-icon" /> : <KeyRound size={14} />}
                 onClick={() => setActivationOpened(true)}
                 disabled={Boolean(activationState?.activated) || isBlacklisted}
@@ -1582,7 +1988,7 @@ function App() {
                     ? "设备已封禁"
                     : activationState.activated
                       ? <span className="rainbow-text">已永久激活</span>
-                      : "软件激活"
+                      : <span className="shake-activation-text">软件激活</span>
                   : "读取中..."}
               </Button>
               {isBlacklisted && (
@@ -1591,8 +1997,8 @@ function App() {
                 </Badge>
               )}
               {!isBlacklisted && !activationState?.activated && activationState && (
-                <Badge size="sm" variant="light" color={trialRemaining ? "yellow" : "red"}>
-                  试用剩余 {trialRemaining} 个
+                <Badge size="sm" variant="light" color="yellow">
+                  未激活 (预览试用)
                 </Badge>
               )}
               <Badge variant="light" color="teal" leftSection={<ShieldCheck size={14} />}>
@@ -1676,7 +2082,7 @@ function App() {
                     {mode === "watermark" && (
                       <Stack gap={6}>
                         <Checkbox
-                          label="去除主体图片以外的所有水印图片（特殊功能）"
+                          label="去除主体图片以外的所有水印图片（特殊软水印）"
                           description="保留每页覆盖面积最大的主体图片，删除其余水印图片；适合正文为整页图片、水印作为额外图片而非水印层覆盖在主体图片上的 PDF 文件。如果确实是软水印，但默认模式下无法去除，就把这个勾上试试，可能会把其余有用的图片也清掉哦！"
                           checked={removeNonPrimaryImages}
                           onChange={(event) => setRemoveNonPrimaryImages(event.currentTarget.checked)}
@@ -1780,9 +2186,14 @@ function App() {
 
                   </Stack>
 
-                  <Stack gap={4} align="center">
+                  <Stack gap={6} align="center" style={{ width: "100%" }}>
                     <div
                       className={`start-processing-button-shell${!canRun ? " is-disabled" : ""}`}
+                      onClick={() => {
+                        if (!isActivated && files.length > 0 && !isBlacklisted) {
+                          setTrialGuideOpened(true);
+                        }
+                      }}
                     >
                       <Button
                         className="start-processing-button"
@@ -1795,7 +2206,7 @@ function App() {
                       </Button>
                     </div>
                     {!canRun && (
-                      <Text size="xs" c={runBlockedMessage === "未激活版本的 3 个文件导出额度已用完，请先激活软件" ? "red" : "dimmed"}>
+                      <Text size="xs" c={!isActivated && files.length > 0 ? "yellow" : "dimmed"} ta="center" mt={10}>
                         {runBlockedMessage}
                       </Text>
                     )}
@@ -1920,13 +2331,28 @@ function App() {
                               </Table.Td>
                               <Table.Td className="task-output-cell">
                                 {result?.ok ? (
-                                  <Button size="compact-sm" variant="subtle" onClick={() => pdfTool.openPath(result.output)}>
-                                    打开文件
-                                  </Button>
+                                  <Group justify="center" wrap="nowrap">
+                                    <Button size="compact-sm" variant="subtle" onClick={() => pdfTool.openPath(result.output)}>
+                                      打开文件
+                                    </Button>
+                                  </Group>
                                 ) : (
-                                  <Text size="sm" c={result ? "red" : "dimmed"}>
-                                    {result?.message || "-"}
-                                  </Text>
+                                  <Group justify="center" gap={6} wrap="nowrap">
+                                    <Button
+                                      size="compact-xs"
+                                      variant="light"
+                                      color="cyan"
+                                      leftSection={<Eye size={13} />}
+                                      onClick={() => openEffectPreviewForFile(file)}
+                                    >
+                                      效果预览
+                                    </Button>
+                                    {result?.message && (
+                                      <Text size="xs" c="red">
+                                        {result.message}
+                                      </Text>
+                                    )}
+                                  </Group>
                                 )}
                               </Table.Td>
                             </Table.Tr>
@@ -1961,6 +2387,7 @@ function App() {
                       <Text size="sm">2. 选择输出目录，原文件不会被覆盖。</Text>
                       <Text size="sm">3. 如果 PDF 有打开密码，请先填写“源文件打开密码”。</Text>
                       <Text size="sm">4. 点击“开始处理”，完成后可在任务列表中打开输出文件。</Text>
+                      <Text size="sm">Tips: 去除水印先试“去软水印”功能，不行就再用“去硬水印”。</Text>
                     </div>
                   </div>
                 </Stack>
