@@ -304,6 +304,105 @@ class TestPdfWorker(unittest.TestCase):
         self.assertTrue(res_run["ok"])
         self.assertTrue(res_run["dataUrl"].startswith("data:image/jpeg;base64,"))
 
+    def test_screen_annotation_conversion(self):
+        input_pdf = os.path.join(self.temp_dir.name, "screen_input.pdf")
+        output_pdf = os.path.join(self.temp_dir.name, "screen_output.pdf")
+        doc = fitz.open()
+        page = doc.new_page(width=400, height=400)
+        rect = fitz.Rect(50, 50, 250, 150)
+        annot = page.add_stamp_annot(rect)
+        doc.xref_set_key(annot.xref, "Subtype", "/Screen")
+        doc.save(input_pdf)
+        doc.close()
+
+        # 检查 inspect_pdf_edit_lock 检测到 Screen 注释
+        doc_check = fitz.open(input_pdf)
+        lock_info = worker.inspect_pdf_edit_lock(doc_check)
+        doc_check.close()
+        self.assertTrue(any("Screen" in r for r in lock_info.get("restrictions", [])))
+
+        # 执行解锁任务并转换 Screen 注释
+        job_result = worker.remove_edit_lock_job(input_pdf, output_pdf, "", {"convertScreenAnnotations": True})
+        self.assertTrue(job_result["ok"])
+        self.assertIn("Screen 注释", job_result["message"])
+
+        # 验证输出文件
+        out_doc = fitz.open(output_pdf)
+        out_page = out_doc[0]
+        self.assertEqual(len(list(out_page.annots())), 0)
+        self.assertGreaterEqual(len(out_page.get_images()), 1)
+        out_doc.close()
+
+    def test_sanitize_content_operations(self):
+        # 1. Stray Q underflow when depth == 0 should be discarded
+        ops = [
+            ([], b"Q"),
+            ([], b"BT"),
+            ([], b"ET"),
+        ]
+        sanitized = worker.sanitize_content_operations(ops)
+        self.assertEqual(len(sanitized), 2)
+        self.assertEqual(sanitized[0][1], b"BT")
+        self.assertEqual(sanitized[1][1], b"ET")
+
+        # 2. Unclosed q should be closed at the end with Q
+        ops = [
+            ([], b"q"),
+            ([], b"BT"),
+            ([], b"ET"),
+        ]
+        sanitized = worker.sanitize_content_operations(ops)
+        self.assertEqual(len(sanitized), 4)
+        self.assertEqual(sanitized[-1][1], b"Q")
+
+        # 3. Stray EMC and unclosed BDC
+        ops = [
+            ([], b"EMC"),
+            (["/OC", "/Layer1"], b"BDC"),
+        ]
+        sanitized = worker.sanitize_content_operations(ops)
+        self.assertEqual(len(sanitized), 2)
+        self.assertEqual(sanitized[0][1], b"BDC")
+        self.assertEqual(sanitized[1][1], b"EMC")
+
+    def test_expand_block_graphics_state(self):
+        # BDC -> q -> EMC -> Q
+        ops = [
+            (["/Artifact", {"/Subtype": "/Watermark"}], b"BDC"),
+            ([], b"q"),
+            ([], b"EMC"),
+            ([], b"Q"),
+            ([], b"BT"),
+            ([], b"ET"),
+        ]
+        # Initially, artifact block matches (0, 2)
+        start, end = worker.expand_block_graphics_state(ops, 0, 2)
+        self.assertEqual(start, 0)
+        self.assertEqual(end, 3)  # Expands to include Q at index 3
+
+    def test_find_xobject_block_bounds(self):
+        # q -> cm -> Do -> Q
+        ops = [
+            ([], b"q"),
+            ([1, 0, 0, 1, 0, 0], b"cm"),
+            (["/Im1"], b"Do"),
+            ([], b"Q"),
+        ]
+        start, end = worker.find_xobject_block_bounds(ops, 2)
+        self.assertEqual(start, 0)
+        self.assertEqual(end, 3)
+
+        # cm -> Do without Q: should only include cm and Do, never unbalance Q
+        ops2 = [
+            ([1, 0, 0, 1, 0, 0], b"cm"),
+            (["/Im1"], b"Do"),
+            ([], b"BT"),
+            ([], b"ET"),
+        ]
+        start2, end2 = worker.find_xobject_block_bounds(ops2, 1)
+        self.assertEqual(start2, 0)
+        self.assertEqual(end2, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

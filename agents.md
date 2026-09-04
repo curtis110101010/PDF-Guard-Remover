@@ -664,4 +664,22 @@
 - 关键代码：`electron/icon.ico`；`electron/icon.png`；`electron/main.cjs` 的 `getAppIconPath`；`package.json` 的 `build.win.icon`、`build.mac.icon`；`index.html`。
 - 标签：Electron、App Logo、Icon、ICO、electron-builder、Favicon、UI
 
+### 去权限解锁时将 Screen 多媒体注释自动转为普通图片对象
+
+- 问题：部分 PDF 使用 Screen 注释（`/Subtype /Screen`）展示图片或交互内容；阅读器经常弹出“多媒体组件受限/缺少插件”拦截提示，且由于注释和权限保护无法直接作为普通图片编辑、复制、移动或导出。
+- 原因：Screen 注释属于 PDF 多媒体交互体系，通常带有外观流 `/AP`（Form XObject）及播放动作；它独立于页面正文内容流，不能被常规图片编辑工具捕获，且阅读器出于安全策略会阻断。
+- 解决方案：在去权限（解锁）流程中增加 Screen 注释检测与自动转换机制：通过 PyMuPDF 双重识别 `/Subtype /Screen`；自适应分析注释内嵌图像的实际物理分辨率，基准按 300 DPI 结合 `page.rotation` 矩阵渲染包含透明通道（Alpha）的高清位图；调用 `page.insert_image` 将其注册为页面底层的标准 Image XObject（普通图片）；调用 `page.delete_annot` 彻底清理 Screen 注释。前端在“去权限”模式中提供默认开启的开关，并在效果预览中呈现检测与转换提示。
+- 关键代码：`scripts/pdf_worker.py` 的 `is_screen_annotation`、`determine_screen_annot_render_dpi`、`convert_screen_annotations_to_images`、`remove_edit_lock`、`inspect_pdf_edit_lock`；`src/main.tsx` 的 `convertScreenAnnotations` 开关。
+- 标签：PDF、Screen注释、多媒体、去权限、Image XObject、PyMuPDF、自适应DPI、Alpha通道
+
+### 修复去软水印后 Adobe Acrobat 报“本页面存在错误”白屏问题
+
+- 问题：使用去软水印后导出的 PDF，在 Edge、Chrome 等现代浏览器中打开正常，但在 Adobe Acrobat Pro DC 中打开时弹出“An error exists on this page. Acrobat may not display the page correctly”（本页面存在错误。Acrobat 可能无法正确显示页面）警告且显示白屏。
+- 原因：PDF 规范（ISO 32000-1 8.4.2）严格规定图形状态栈为空时禁止执行 `Q`（Restore Graphics State）。现代浏览器有静默容错机制，而 Acrobat 执行严格语法校验，遇到栈下溢（depth < 0）会立即中断渲染。部分 PDF 生成器在 `/Artifact << /Subtype /Watermark >> BDC` 标记块内部执行了 `q`，却在闭合标记 `EMC` 之后才执行 `Q`；原代码按 `(BDC, EMC)` 裁剪导致删除了 `q` 却残留了孤立的 `Q`，使导出 PDF 页面第 0 行即为 `Q` 导致栈下溢；此外 XObject 图元块也存在 `q/Q` 独立删除缺陷。
+- 解决方案：实施“智能边界扩充 + 全局写出语法净化”双重防御：新增 `expand_block_graphics_state`，自动探测标记块内部 `q/Q` 净差，将紧随 `EMC` 的配对 `Q` 纳入裁剪范围；新增 `find_xobject_block_bounds`，严格要求 `q` 与 `Q` 成对存在才删除包装；统一 OCG 图层为块机制；新增 `sanitize_content_operations`，在 `write_content_stream` 写出流前遍历校验图元，丢弃任何 `depth == 0` 下的孤立 `Q`、孤立 `ET` 与孤立 `EMC`，并在流结尾自动补全未闭合的 `Q`、`ET`、`EMC`，确保严格符合 PDF 规范。
+- 关键代码：`scripts/pdf_worker.py` 的 `expand_block_graphics_state`、`find_xobject_block_bounds`、`collect_layer_blocks`、`sanitize_content_operations`、`write_content_stream`、`filter_content_watermarks`。
+- 标签：PDF、软水印、Adobe Acrobat、图形状态栈、q/Q、ISO 32000-1、栈下溢、白屏报错、流净化
+
+
+
 

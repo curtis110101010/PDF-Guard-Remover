@@ -242,11 +242,110 @@ def remove_signature_lock(input_path: str) -> int:
     return removed_signatures
 
 
-def remove_edit_lock(input_path: str, output_path: str, password: str):
+def is_screen_annotation(document: fitz.Document, annot: fitz.Annot) -> bool:
+    try:
+        if annot.type[0] == fitz.PDF_ANNOT_SCREEN:
+            return True
+        if annot.type[1] and str(annot.type[1]).lower() == "screen":
+            return True
+    except Exception:
+        pass
+    try:
+        subtype_type, subtype_val = document.xref_get_key(annot.xref, "Subtype")
+        if subtype_val and subtype_val.strip("/").lower() == "screen":
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def determine_screen_annot_render_dpi(document: fitz.Document, annot: fitz.Annot, rect: fitz.Rect) -> int:
+    base_dpi = 300
+    try:
+        ap_type, ap_val = document.xref_get_key(annot.xref, "AP")
+        if ap_val:
+            import re
+            m = re.search(r"/N\s+(\d+)\s+0\s+R", ap_val)
+            if m:
+                form_xref = int(m.group(1))
+                res_type, res_val = document.xref_get_key(form_xref, "Resources")
+                if res_val:
+                    img_matches = re.findall(r"/(\w+)\s+(\d+)\s+0\s+R", res_val)
+                    max_dim = 0
+                    for _, xref_str in img_matches:
+                        try:
+                            ixref = int(xref_str)
+                            sub_t, sub_v = document.xref_get_key(ixref, "Subtype")
+                            if sub_v and "Image" in sub_v:
+                                wt, wv = document.xref_get_key(ixref, "Width")
+                                ht, hv = document.xref_get_key(ixref, "Height")
+                                if wv and hv:
+                                    w, h = int(wv), int(hv)
+                                    max_dim = max(max_dim, w, h)
+                        except Exception:
+                            continue
+                    if max_dim > 0 and rect.width > 0 and rect.height > 0:
+                        max_pt = max(rect.width, rect.height)
+                        calc_dpi = int((max_dim / max_pt) * 72.0)
+                        return max(300, min(600, calc_dpi))
+    except Exception:
+        pass
+    return base_dpi
+
+
+def convert_screen_annotations_to_images(document: fitz.Document) -> int:
+    converted_count = 0
+    for page in document:
+        try:
+            annots = list(page.annots())
+        except Exception:
+            continue
+        if not annots:
+            continue
+
+        for annot in annots:
+            try:
+                if not is_screen_annotation(document, annot):
+                    continue
+
+                rect = annot.rect
+                if not rect or rect.width <= 0 or rect.height <= 0:
+                    page.delete_annot(annot)
+                    converted_count += 1
+                    continue
+
+                dpi = determine_screen_annot_render_dpi(document, annot, rect)
+                scale = dpi / 72.0
+                mat = fitz.Matrix(scale, scale).prerotate(page.rotation)
+
+                pixmap = None
+                try:
+                    pixmap = annot.get_pixmap(matrix=mat, alpha=True)
+                except Exception:
+                    try:
+                        pixmap = annot.get_pixmap(matrix=mat, alpha=False)
+                    except Exception:
+                        pixmap = None
+
+                if pixmap and pixmap.width > 0 and pixmap.height > 0:
+                    page.insert_image(rect, pixmap=pixmap)
+
+                page.delete_annot(annot)
+                converted_count += 1
+            except Exception:
+                continue
+
+    return converted_count
+
+
+def remove_edit_lock(input_path: str, output_path: str, password: str, convert_screens: bool = True) -> tuple[int, int]:
     document = fitz.open(input_path)
+    converted_screens = 0
     try:
         if document.needs_pass and not document.authenticate(password or ""):
             raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+        if convert_screens:
+            converted_screens = convert_screen_annotations_to_images(document)
         document.save(
             output_path,
             encryption=fitz.PDF_ENCRYPT_NONE,
@@ -272,6 +371,8 @@ def remove_edit_lock(input_path: str, output_path: str, password: str):
             try:
                 if repaired.needs_pass and not repaired.authenticate(password or ""):
                     raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+                if convert_screens:
+                    converted_screens = convert_screen_annotations_to_images(repaired)
                 repaired.save(
                     repaired_path,
                     encryption=fitz.PDF_ENCRYPT_NONE,
@@ -292,14 +393,22 @@ def remove_edit_lock(input_path: str, output_path: str, password: str):
     finally:
         if document is not None:
             document.close()
-    return remove_signature_lock(output_path)
+    removed_signatures = remove_signature_lock(output_path)
+    return removed_signatures, converted_screens
 
 
 def remove_edit_lock_job(file_path: str, output_path: str, password: str, options: dict = None):
-    removed_signatures = remove_edit_lock(file_path, output_path, password)
-    message = "已移除编辑限制"
+    options = options or {}
+    convert_screens = bool(options.get("convertScreenAnnotations", True))
+    removed_signatures, converted_screens = remove_edit_lock(file_path, output_path, password, convert_screens=convert_screens)
+    details = []
     if removed_signatures:
-        message += "，已保留签章外观并移除数字签名验证"
+        details.append("已保留签章外观并移除数字签名验证")
+    if converted_screens:
+        details.append(f"已将 {converted_screens} 个 Screen 注释转换为普通图片")
+    message = "已移除编辑限制"
+    if details:
+        message += f"，{'，'.join(details)}"
     return Result(file_path, True, output_path, message).__dict__
 
 
@@ -323,9 +432,140 @@ def operator_name(operator) -> str:
     return operator.decode("latin1") if isinstance(operator, bytes) else str(operator)
 
 
+def sanitize_content_operations(operations: list) -> list:
+    """Ensure graphics state (q/Q), text (BT/ET), and marked content (BDC/BMC/EMC)
+
+    stacks are strictly balanced and never underflow, avoiding Adobe Acrobat syntax errors.
+    """
+    sanitized = []
+    q_depth = 0
+    in_text = False
+    mc_depth = 0
+
+    for operands, operator in operations:
+        op = operator_name(operator)
+
+        if op == "q":
+            q_depth += 1
+            sanitized.append((operands, operator))
+        elif op == "Q":
+            if q_depth > 0:
+                q_depth -= 1
+                sanitized.append((operands, operator))
+            else:
+                # Underflow! Orphaned Q when depth is 0. Discard to prevent Acrobat crash.
+                continue
+        elif op == "BT":
+            if in_text:
+                sanitized.append(([], b"ET"))
+            in_text = True
+            sanitized.append((operands, operator))
+        elif op == "ET":
+            if in_text:
+                in_text = False
+                sanitized.append((operands, operator))
+            else:
+                continue
+        elif op in {"BDC", "BMC"}:
+            mc_depth += 1
+            sanitized.append((operands, operator))
+        elif op == "EMC":
+            if mc_depth > 0:
+                mc_depth -= 1
+                sanitized.append((operands, operator))
+            else:
+                continue
+        else:
+            sanitized.append((operands, operator))
+
+    if in_text:
+        sanitized.append(([], b"ET"))
+        in_text = False
+
+    while mc_depth > 0:
+        sanitized.append(([], b"EMC"))
+        mc_depth -= 1
+
+    while q_depth > 0:
+        sanitized.append(([], b"Q"))
+        q_depth -= 1
+
+    return sanitized
+
+
+def expand_block_graphics_state(operations: list, start: int, end: int) -> tuple[int, int]:
+    """Expand block range so that any wrapping or unclosed q/Q operators are cleanly enclosed."""
+    q_count = 0
+    Q_count = 0
+    for i in range(start, end + 1):
+        op = operator_name(operations[i][1])
+        if op == "q":
+            q_count += 1
+        elif op == "Q":
+            Q_count += 1
+
+    while q_count > Q_count and end + 1 < len(operations):
+        next_op = operator_name(operations[end + 1][1])
+        if next_op == "Q":
+            end += 1
+            Q_count += 1
+        else:
+            break
+
+    while Q_count > q_count and start - 1 >= 0:
+        prev_op = operator_name(operations[start - 1][1])
+        if prev_op == "q":
+            start -= 1
+            q_count += 1
+        else:
+            break
+
+    if (
+        start - 1 >= 0
+        and operator_name(operations[start - 1][1]) == "q"
+        and end + 1 < len(operations)
+        and operator_name(operations[end + 1][1]) == "Q"
+    ):
+        start -= 1
+        end += 1
+
+    return start, end
+
+
+def find_xobject_block_bounds(operations: list, index: int) -> tuple[int, int]:
+    """Find bounds for an XObject Do operation, safely including q...Q only if both match."""
+    candidate_start = index
+    has_q = False
+    for i in range(index - 1, max(-1, index - 6), -1):
+        prev_op = operator_name(operations[i][1])
+        if prev_op in {"cm", "gs", "rg", "RG", "g", "G"}:
+            candidate_start = i
+            continue
+        if prev_op == "q":
+            candidate_start = i
+            has_q = True
+            break
+        break
+
+    has_Q = False
+    candidate_end = index
+    if index + 1 < len(operations) and operator_name(operations[index + 1][1]) == "Q":
+        candidate_end = index + 1
+        has_Q = True
+
+    if has_q and has_Q:
+        return candidate_start, candidate_end
+
+    if index >= 1 and operator_name(operations[index - 1][1]) == "cm":
+        return index - 1, index
+
+    return index, index
+
+
 def write_content_stream(page, operations):
+    sanitized_operations = sanitize_content_operations(operations)
     content = ContentStream(page.get_contents(), page.pdf)
-    content.operations = operations
+    content.operations = sanitized_operations
     stream = DecodedStreamObject()
     stream.set_data(content.get_data())
     page[NameObject("/Contents")] = stream
@@ -475,6 +715,41 @@ def has_watermark_artifact_metadata(operands) -> bool:
     return "watermark" in text or "水印" in text or "pagination" not in text
 
 
+def collect_layer_blocks(content, layer_names: set[str]) -> list[tuple[int, int]]:
+    if not layer_names:
+        return []
+    blocks: list[tuple[int, int]] = []
+    operations = content.operations
+    index = 0
+    while index < len(operations):
+        operands, operator = operations[index]
+        op = operator_name(operator)
+        starts_matching_layer = (
+            op == "BDC"
+            and len(operands) >= 2
+            and str(operands[0]) == "/OC"
+            and str(operands[1]) in layer_names
+        )
+        if not starts_matching_layer:
+            index += 1
+            continue
+        depth = 1
+        for cursor in range(index + 1, len(operations)):
+            cursor_op = operator_name(operations[cursor][1])
+            if cursor_op in {"BDC", "BMC"}:
+                depth += 1
+            elif cursor_op == "EMC":
+                depth -= 1
+                if depth == 0:
+                    blocks.append(expand_block_graphics_state(operations, index, cursor))
+                    index = cursor + 1
+                    break
+        else:
+            index += 1
+            continue
+    return blocks
+
+
 def collect_watermark_artifact_blocks(content) -> list[tuple[int, int]]:
     blocks: list[tuple[int, int]] = []
     operations = content.operations
@@ -493,7 +768,7 @@ def collect_watermark_artifact_blocks(content) -> list[tuple[int, int]]:
             elif cursor_op == "EMC":
                 depth -= 1
                 if depth == 0:
-                    blocks.append((index, cursor))
+                    blocks.append(expand_block_graphics_state(operations, index, cursor))
                     index = cursor + 1
                     break
         else:
@@ -659,13 +934,7 @@ def collect_transparent_xobject_blocks(content, low_alpha_states: set[str], wate
         xobject_name = str(operands[0])
         if watermark_xobjects and xobject_name not in watermark_xobjects:
             continue
-        start = index
-        end = index
-        if index >= 2 and operator_name(operations[index - 1][1]) == "cm" and (is_rotated_matrix(operations[index - 1][0]) or is_large_matrix(operations[index - 1][0])):
-            start = index - 2 if operator_name(operations[index - 2][1]) == "q" else index - 1
-        if start < index and index + 1 < len(operations) and operator_name(operations[index + 1][1]) == "Q":
-            end = index + 1
-        blocks.append((start, end))
+        blocks.append(find_xobject_block_bounds(operations, index))
     return blocks if len(blocks) >= 2 or watermark_xobjects else []
 
 
@@ -677,15 +946,7 @@ def collect_footer_image_blocks(content, footer_image_names: set[str]) -> list[t
     for index, (operands, operator) in enumerate(operations):
         if operator_name(operator) != "Do" or not operands or str(operands[0]) not in footer_image_names:
             continue
-        start = index
-        end = index
-        if index >= 1 and operator_name(operations[index - 1][1]) == "cm":
-            start = index - 1
-        if start >= 1 and operator_name(operations[start - 1][1]) == "q":
-            start -= 1
-        if index + 1 < len(operations) and operator_name(operations[index + 1][1]) == "Q":
-            end = index + 1
-        blocks.append((start, end))
+        blocks.append(find_xobject_block_bounds(operations, index))
     return blocks
 
 
@@ -829,7 +1090,7 @@ def collect_named_xobject_blocks(content, names: set[str]) -> list[tuple[int, in
     if not names:
         return []
     return [
-        (index, index)
+        find_xobject_block_bounds(content.operations, index)
         for index, (operands, operator) in enumerate(content.operations)
         if operator_name(operator) == "Do" and operands and str(operands[0]) in names
     ]
@@ -961,6 +1222,7 @@ def filter_content_watermarks(
     watermark_xobjects = collect_watermark_xobjects(page)
     tiled_form_xobjects = collect_tiled_form_watermark_xobjects(page)
     blocks: list[tuple[int, int]] = []
+    blocks.extend(collect_layer_blocks(content, layer_names))
     blocks.extend(collect_watermark_artifact_blocks(content))
     blocks.extend(collect_pagination_header_vector_watermark_blocks(content, page))
     blocks.extend(collect_repeated_transparent_text_blocks(content, low_alpha_states))
@@ -969,44 +1231,20 @@ def filter_content_watermarks(
     blocks.extend(collect_footer_image_blocks(content, footer_image_names or set()))
     blocks.extend(collect_footer_image_blocks(content, removable_image_names or set()))
 
-    if layer_names:
-        filtered = []
-        skip_depth = 0
-        changed = False
-        for operands, operator in content.operations:
-            op = operator_name(operator)
-            starts_matching_layer = (
-                op == "BDC"
-                and len(operands) >= 2
-                and str(operands[0]) == "/OC"
-                and str(operands[1]) in layer_names
-            )
-            if starts_matching_layer:
-                skip_depth = 1
-                changed = True
-                continue
-            if skip_depth:
-                if op in {"BDC", "BMC"}:
-                    skip_depth += 1
-                elif op == "EMC":
-                    skip_depth -= 1
-                continue
-            filtered.append((operands, operator))
-        if changed:
-            content.operations = filtered
-
-    if not blocks and len(content.operations) == len(ContentStream(contents, page.pdf).operations):
+    if not blocks:
         return False
 
     skip_indexes = set()
     for start, end in blocks:
         skip_indexes.update(range(start, end + 1))
-    if skip_indexes:
-        content.operations = [operation for index, operation in enumerate(content.operations) if index not in skip_indexes]
-        remove_xobject_resource_entries(
-            page,
-            (footer_image_names or set()) | (removable_image_names or set()) | tiled_form_xobjects,
-        )
+    if not skip_indexes:
+        return False
+
+    content.operations = [operation for index, operation in enumerate(content.operations) if index not in skip_indexes]
+    remove_xobject_resource_entries(
+        page,
+        (footer_image_names or set()) | (removable_image_names or set()) | tiled_form_xobjects,
+    )
 
     write_content_stream(page, content.operations)
     return True
@@ -1775,6 +2013,18 @@ def inspect_pdf_edit_lock(document: fitz.Document) -> dict:
     except Exception:
         pass
 
+    screen_annot_count = 0
+    try:
+        for p in document:
+            for a in p.annots():
+                if is_screen_annotation(document, a):
+                    screen_annot_count += 1
+    except Exception:
+        pass
+
+    if screen_annot_count > 0:
+        restrictions.append(f"包含 {screen_annot_count} 个 Screen 多媒体注释（将转为普通图片）")
+
     has_lock = len(restrictions) > 0 or has_sig_lock or document.is_encrypted or (perms not in (-4, 0xFFFFFFFC))
     if has_lock:
         details = "、".join(restrictions) if restrictions else "设置了权限密码保护"
@@ -1805,6 +2055,11 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
         document, page, selected_page = open_pdf_preview_page(input_path, password, page_number)
         try:
             lock_info = inspect_pdf_edit_lock(document)
+            if options.get("convertScreenAnnotations", True):
+                try:
+                    convert_screen_annotations_to_images(document)
+                except Exception:
+                    pass
             page_pixels = page.rect.width * page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
             render_scale = PDF_PREVIEW_DISPLAY_SCALE
             if page_pixels > PDF_PREVIEW_DISPLAY_MAX_PIXELS:

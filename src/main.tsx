@@ -237,6 +237,7 @@ function App() {
   const [passwordError, setPasswordError] = useState("");
   const [passwordChecking, setPasswordChecking] = useState(false);
   const [processPasswordRequest, setProcessPasswordRequest] = useState<PdfProcessPasswordRequest | null>(null);
+  const [convertScreenAnnotations, setConvertScreenAnnotations] = useState(true);
   const [removeNonPrimaryImages, setRemoveNonPrimaryImages] = useState(false);
   const [hardWatermarkPreset, setHardWatermarkPreset] = useState<HardWatermarkPreset>("standard");
   const [hardWatermarkQuality, setHardWatermarkQuality] = useState<HardWatermarkQuality>("balanced");
@@ -753,6 +754,7 @@ function App() {
     setEffectPreviewError("");
     const options = {
       sourcePassword: sourcePasswordForFile(file),
+      convertScreenAnnotations,
       removeNonPrimaryImages,
       hardWatermarkPreset,
       hardWatermarkQuality,
@@ -1156,6 +1158,7 @@ function App() {
       outputDir,
       options: {
         sourcePasswords,
+        convertScreenAnnotations,
         removeNonPrimaryImages,
         hardWatermarkPreset,
         hardWatermarkQuality,
@@ -2079,6 +2082,17 @@ function App() {
                   <Divider />
 
                   <Stack gap="sm">
+                    {mode === "unlock" && (
+                      <Stack gap={6}>
+                        <Checkbox
+                          label="自动将 Screen 注释转换为普通图片"
+                          description="自动识别文档中的 Screen 多媒体/交互注释，将其以印刷级高清图像直接嵌入页面，并彻底移除原注释对象，避免阅读器弹出插件提示或限制编辑。"
+                          checked={convertScreenAnnotations}
+                          onChange={(event) => setConvertScreenAnnotations(event.currentTarget.checked)}
+                        />
+                      </Stack>
+                    )}
+
                     {mode === "watermark" && (
                       <Stack gap={6}>
                         <Checkbox
