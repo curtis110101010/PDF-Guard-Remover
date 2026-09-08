@@ -6,17 +6,22 @@ import {
   AppShell,
   Badge,
   Button,
+  Card,
+  Center,
   Checkbox,
   Container,
   Divider,
   Group,
+  Loader,
   MantineProvider,
   Menu,
   Modal,
+  Paper,
   PasswordInput,
   Progress,
   Select,
   SegmentedControl,
+  SimpleGrid,
   Slider,
   Stack,
   Table,
@@ -45,6 +50,7 @@ import {
   ChevronDown,
   Eye,
   ImageOff,
+  Images,
   RefreshCw,
   Pipette,
   ChevronLeft,
@@ -55,6 +61,11 @@ import {
   X,
   ZoomIn,
   ZoomOut,
+  SlidersHorizontal,
+  Layers,
+  Type,
+  FileImage,
+  MessageSquareQuote,
 } from "lucide-react";
 import "@mantine/core/styles.css";
 import "@mantine/dropzone/styles.css";
@@ -149,6 +160,8 @@ const pdfTool =
     previewPdfEffect: async () => ({ ok: false, error: "请在 Electron 应用中使用效果预览功能" }),
     previewPdfRegion: async () => ({ ok: false, error: "请在 Electron 应用中使用高清预览功能" }),
     analyzeWatermarkColors: async () => ({ ok: false, error: "请在 Electron 应用中使用色阶分析功能" }),
+    analyzeSoftWatermarkTargets: async () => ({ ok: false, error: "请在 Electron 应用中使用水印目标分析功能" }),
+    extractNonPrimaryImages: async () => ({ ok: false, error: "请在 Electron 应用中使用非主体图片提取功能" }),
     process: async () => ({ ok: true, items: [] }),
     cancelTask: async () => ({ ok: false }),
     respondProcessPassword: async () => ({ ok: false, error: "请在 Electron 应用中输入 PDF 密码" }),
@@ -239,6 +252,23 @@ function App() {
   const [processPasswordRequest, setProcessPasswordRequest] = useState<PdfProcessPasswordRequest | null>(null);
   const [convertScreenAnnotations, setConvertScreenAnnotations] = useState(true);
   const [removeNonPrimaryImages, setRemoveNonPrimaryImages] = useState(false);
+  const [selectedNonPrimaryImageXrefs, setSelectedNonPrimaryImageXrefs] = useState<number[]>([]);
+  const [selectedNonPrimaryImageHashes, setSelectedNonPrimaryImageHashes] = useState<string[]>([]);
+  const [nonPrimaryImagesModalOpened, setNonPrimaryImagesModalOpened] = useState(false);
+  const [nonPrimaryImagesList, setNonPrimaryImagesList] = useState<NonPrimaryImageItem[]>([]);
+  const [nonPrimaryImagesLoading, setNonPrimaryImagesLoading] = useState(false);
+  const [nonPrimaryImagesError, setNonPrimaryImagesError] = useState("");
+  const [tempSelectedXrefs, setTempSelectedXrefs] = useState<number[]>([]);
+  const [removeTiledText, setRemoveTiledText] = useState(true);
+  const [removeOcgLayers, setRemoveOcgLayers] = useState(true);
+  const [removeFooterImages, setRemoveFooterImages] = useState(true);
+  const [removeWatermarkAnnots, setRemoveWatermarkAnnots] = useState(true);
+  const [softWatermarkCustomTargets, setSoftWatermarkCustomTargets] = useState(false);
+  const [softWatermarkAnalysisTargets, setSoftWatermarkAnalysisTargets] = useState<SoftWatermarkTargetItem[]>([]);
+  const [softWatermarkAnalysisLoading, setSoftWatermarkAnalysisLoading] = useState(false);
+  const [activeTargetModalKey, setActiveTargetModalKey] = useState<string | null>(null);
+  const [tempSelectedTargetItemIds, setTempSelectedTargetItemIds] = useState<string[]>([]);
+  const [selectedTargetItemIds, setSelectedTargetItemIds] = useState<Record<string, string[]>>({});
   const [hardWatermarkPreset, setHardWatermarkPreset] = useState<HardWatermarkPreset>("standard");
   const [hardWatermarkQuality, setHardWatermarkQuality] = useState<HardWatermarkQuality>("balanced");
   const [pickedWatermarkColors, setPickedWatermarkColors] = useState<PickedWatermarkColor[]>([]);
@@ -748,14 +778,72 @@ function App() {
     });
   };
 
-  const loadEffectPreview = async (file: string, page: number) => {
+  const loadEffectPreview = async (
+    file: string,
+    page: number,
+    optionsOverride?: {
+      removeTiledText?: boolean;
+      removeOcgLayers?: boolean;
+      removeFooterImages?: boolean;
+      removeWatermarkAnnots?: boolean;
+      removeNonPrimaryImages?: boolean;
+      removeImageXrefs?: number[];
+      removeImageHashes?: string[];
+      selectedFooterImageXrefs?: number[];
+      selectedOcgLayers?: string[];
+      selectedWatermarkAnnotIds?: string[];
+      selectedTiledTextIds?: string[];
+      removeArtifacts?: boolean;
+      softWatermarkCustomTargets?: boolean;
+    },
+  ) => {
     if (!file) return;
     setEffectPreviewLoading(true);
     setEffectPreviewError("");
+    const isCustom = optionsOverride?.softWatermarkCustomTargets ?? softWatermarkCustomTargets;
     const options = {
       sourcePassword: sourcePasswordForFile(file),
       convertScreenAnnotations,
-      removeNonPrimaryImages,
+      removeNonPrimaryImages: optionsOverride?.removeNonPrimaryImages ?? removeNonPrimaryImages,
+      removeImageXrefs: optionsOverride?.removeImageXrefs ?? (selectedNonPrimaryImageXrefs.length > 0 ? selectedNonPrimaryImageXrefs : undefined),
+      removeImageHashes: optionsOverride?.removeImageHashes ?? (selectedNonPrimaryImageHashes.length > 0 ? selectedNonPrimaryImageHashes : undefined),
+      removeTiledText: optionsOverride?.removeTiledText ?? (isCustom ? removeTiledText : true),
+      removeOcgLayers: optionsOverride?.removeOcgLayers ?? (isCustom ? removeOcgLayers : true),
+      removeFooterImages: optionsOverride?.removeFooterImages ?? (isCustom ? removeFooterImages : true),
+      removeWatermarkAnnots: optionsOverride?.removeWatermarkAnnots ?? (isCustom ? removeWatermarkAnnots : true),
+      selectedFooterImageXrefs: optionsOverride?.selectedFooterImageXrefs ?? (
+        selectedTargetItemIds["removeFooterImages"]
+          ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
+              ? undefined
+              : selectedTargetItemIds["removeFooterImages"].map(Number).filter((n) => !isNaN(n)))
+          : undefined
+      ),
+      selectedOcgLayers: optionsOverride?.selectedOcgLayers ?? (
+        selectedTargetItemIds["removeOcgLayers"]
+          ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers")
+              ? undefined
+              : selectedTargetItemIds["removeOcgLayers"].filter((id) => id.startsWith("ocg_")).map((id) => id.slice(4)))
+          : undefined
+      ),
+      selectedWatermarkAnnotIds: optionsOverride?.selectedWatermarkAnnotIds ?? (
+        selectedTargetItemIds["removeWatermarkAnnots"]
+          ? (selectedTargetItemIds["removeWatermarkAnnots"].includes("removeWatermarkAnnots")
+              ? undefined
+              : selectedTargetItemIds["removeWatermarkAnnots"])
+          : undefined
+      ),
+      selectedTiledTextIds: optionsOverride?.selectedTiledTextIds ?? (
+        selectedTargetItemIds["removeTiledText"]
+          ? (selectedTargetItemIds["removeTiledText"].includes("removeTiledText")
+              ? undefined
+              : selectedTargetItemIds["removeTiledText"])
+          : undefined
+      ),
+      removeArtifacts: optionsOverride?.removeArtifacts ?? (
+        selectedTargetItemIds["removeOcgLayers"]
+          ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers") || selectedTargetItemIds["removeOcgLayers"].includes("artifact_blocks"))
+          : true
+      ),
       hardWatermarkPreset,
       hardWatermarkQuality,
       hardWatermarkColors: pickedWatermarkColors,
@@ -765,6 +853,20 @@ function App() {
       headerRange: headerRange || undefined,
       footerRange: footerRange || undefined,
     };
+
+    if (mode === "watermark") {
+      setSoftWatermarkAnalysisLoading(true);
+      void pdfTool.analyzeSoftWatermarkTargets(file, sourcePasswordForFile(file), page)
+        .then((res) => {
+          if (res.ok && res.targets) {
+            setSoftWatermarkAnalysisTargets(res.targets);
+          } else {
+            setSoftWatermarkAnalysisTargets([]);
+          }
+        })
+        .catch(() => setSoftWatermarkAnalysisTargets([]))
+        .finally(() => setSoftWatermarkAnalysisLoading(false));
+    }
 
     try {
       const [origRes, effectRes] = await Promise.all([
@@ -821,6 +923,164 @@ function App() {
     setEffectPreviewPage(0);
     setEffectPreviewPageInput("1");
     void loadEffectPreview(file, 0);
+  };
+
+  const openNonPrimaryImagesModal = async (fileToUse?: string, pageToUse?: number) => {
+    const targetFile = fileToUse || effectPreviewFile || files[0];
+    if (!targetFile) return;
+    const targetPage = pageToUse ?? effectPreviewPage ?? 0;
+    setNonPrimaryImagesModalOpened(true);
+    setNonPrimaryImagesLoading(true);
+    setNonPrimaryImagesError("");
+
+    try {
+      const res = await pdfTool.extractNonPrimaryImages(
+        targetFile,
+        sourcePasswordForFile(targetFile),
+        targetPage,
+      );
+      if (res.ok && res.images) {
+        setNonPrimaryImagesList(res.images);
+        if (selectedNonPrimaryImageXrefs.length > 0) {
+          const validXrefs = selectedNonPrimaryImageXrefs.filter((x) =>
+            res.images!.some((img) => img.xref === x),
+          );
+          setTempSelectedXrefs(validXrefs.length > 0 ? validXrefs : res.images.map((i) => i.xref));
+        } else {
+          setTempSelectedXrefs(res.images.map((i) => i.xref));
+        }
+      } else {
+        setNonPrimaryImagesList([]);
+        setTempSelectedXrefs([]);
+        if (!res.ok) {
+          setNonPrimaryImagesError(res.error || "无法提取非主体图片");
+        }
+      }
+    } catch (err: any) {
+      setNonPrimaryImagesList([]);
+      setTempSelectedXrefs([]);
+      const rawMsg = err?.message || "";
+      if (rawMsg.includes("No handler registered") || rawMsg.includes("extract-non-primary-images")) {
+        setNonPrimaryImagesError("检测到软件主进程通信接口已更新，请将软件完全退出并重新启动即可正常使用。");
+      } else {
+        setNonPrimaryImagesError(rawMsg || "提取非主体图片失败");
+      }
+    } finally {
+      setNonPrimaryImagesLoading(false);
+    }
+  };
+
+  const applyNonPrimaryImagesSelection = () => {
+    setSelectedNonPrimaryImageXrefs(tempSelectedXrefs);
+    const hashes = nonPrimaryImagesList
+      .filter((i) => tempSelectedXrefs.includes(i.xref))
+      .map((i) => i.hash)
+      .filter(Boolean);
+    setSelectedNonPrimaryImageHashes(hashes);
+    const willRemove = tempSelectedXrefs.length > 0;
+    setRemoveNonPrimaryImages(willRemove);
+    setNonPrimaryImagesModalOpened(false);
+
+    if (effectPreviewOpened && effectPreviewFile) {
+      void loadEffectPreview(effectPreviewFile, effectPreviewPage, {
+        removeNonPrimaryImages: willRemove,
+        removeImageXrefs: tempSelectedXrefs,
+        removeImageHashes: hashes,
+      });
+    }
+  };
+
+  const getTargetItem = (key: string) => softWatermarkAnalysisTargets.find((t) => t.key === key);
+  const getTargetItems = (target: SoftWatermarkTargetItem | undefined): SoftWatermarkDetailItem[] => {
+    if (!target) return [];
+    if (target.items && target.items.length > 0) return target.items;
+    if (target.detected && target.count > 0) {
+      return [
+        {
+          id: target.key,
+          title: target.name,
+          text: target.detail || target.name,
+          detail: target.detail,
+          count: target.count,
+          pages: [effectPreviewPage + 1],
+        },
+      ];
+    }
+    return [];
+  };
+
+  const isTargetDetected = (key: string) => {
+    const target = getTargetItem(key);
+    if (!target) return false;
+    return Boolean(target.detected && ((target.count && target.count > 0) || (target.items && target.items.length > 0)));
+  };
+
+  const openTargetModal = (key: string) => {
+    if (!isTargetDetected(key)) return;
+    const target = getTargetItem(key);
+    if (!target) return;
+    const items = getTargetItems(target);
+    if (items.length === 0) return;
+    const existing = selectedTargetItemIds[key];
+    if (existing && existing.length > 0) {
+      const validIds = existing.filter((id) => items.some((it) => it.id === id));
+      setTempSelectedTargetItemIds(validIds.length > 0 ? validIds : items.map((it) => it.id));
+    } else {
+      setTempSelectedTargetItemIds(items.map((it) => it.id));
+    }
+    setActiveTargetModalKey(key);
+  };
+
+  const applyTargetModalSelection = () => {
+    if (!activeTargetModalKey) return;
+    const key = activeTargetModalKey;
+    const target = getTargetItem(key);
+    const items = getTargetItems(target);
+    const selectedIds = tempSelectedTargetItemIds;
+    const isEnabled = selectedIds.length > 0;
+
+    setSelectedTargetItemIds((prev) => ({
+      ...prev,
+      [key]: selectedIds,
+    }));
+
+    if (key === "removeTiledText") {
+      setRemoveTiledText(isEnabled);
+    } else if (key === "removeOcgLayers") {
+      setRemoveOcgLayers(isEnabled);
+    } else if (key === "removeFooterImages") {
+      setRemoveFooterImages(isEnabled);
+    } else if (key === "removeWatermarkAnnots") {
+      setRemoveWatermarkAnnots(isEnabled);
+    }
+
+    setActiveTargetModalKey(null);
+
+    const override: any = {};
+    if (key === "removeTiledText") {
+      override.removeTiledText = isEnabled;
+      override.selectedTiledTextIds = selectedIds.includes(key) ? undefined : selectedIds;
+    } else if (key === "removeOcgLayers") {
+      override.removeOcgLayers = isEnabled;
+      const ocgNames = items
+        .filter((i) => selectedIds.includes(i.id) && i.name && i.type === "OCG 隐藏图层")
+        .map((i) => i.name!);
+      override.selectedOcgLayers = ocgNames.length > 0 ? ocgNames : undefined;
+      override.removeArtifacts = selectedIds.includes("artifact_blocks") || selectedIds.includes(key);
+    } else if (key === "removeFooterImages") {
+      override.removeFooterImages = isEnabled;
+      const xrefs = items
+        .filter((i) => selectedIds.includes(i.id) && i.xref != null)
+        .map((i) => i.xref!);
+      override.selectedFooterImageXrefs = xrefs.length > 0 ? xrefs : undefined;
+    } else if (key === "removeWatermarkAnnots") {
+      override.removeWatermarkAnnots = isEnabled;
+      override.selectedWatermarkAnnotIds = selectedIds.includes(key) ? undefined : selectedIds;
+    }
+
+    if (effectPreviewOpened && effectPreviewFile) {
+      void loadEffectPreview(effectPreviewFile, effectPreviewPage, override);
+    }
   };
 
   const changeEffectPreviewPage = (page: number) => {
@@ -1160,6 +1420,35 @@ function App() {
         sourcePasswords,
         convertScreenAnnotations,
         removeNonPrimaryImages,
+        removeImageXrefs: selectedNonPrimaryImageXrefs.length > 0 ? selectedNonPrimaryImageXrefs : undefined,
+        removeImageHashes: selectedNonPrimaryImageHashes.length > 0 ? selectedNonPrimaryImageHashes : undefined,
+        removeTiledText: softWatermarkCustomTargets ? removeTiledText : true,
+        removeOcgLayers: softWatermarkCustomTargets ? removeOcgLayers : true,
+        removeFooterImages: softWatermarkCustomTargets ? removeFooterImages : true,
+        removeWatermarkAnnots: softWatermarkCustomTargets ? removeWatermarkAnnots : true,
+        selectedFooterImageXrefs: selectedTargetItemIds["removeFooterImages"]
+          ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
+              ? undefined
+              : selectedTargetItemIds["removeFooterImages"].map(Number).filter((n) => !isNaN(n)))
+          : undefined,
+        selectedOcgLayers: selectedTargetItemIds["removeOcgLayers"]
+          ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers")
+              ? undefined
+              : selectedTargetItemIds["removeOcgLayers"].filter((id) => id.startsWith("ocg_")).map((id) => id.slice(4)))
+          : undefined,
+        selectedWatermarkAnnotIds: selectedTargetItemIds["removeWatermarkAnnots"]
+          ? (selectedTargetItemIds["removeWatermarkAnnots"].includes("removeWatermarkAnnots")
+              ? undefined
+              : selectedTargetItemIds["removeWatermarkAnnots"])
+          : undefined,
+        selectedTiledTextIds: selectedTargetItemIds["removeTiledText"]
+          ? (selectedTargetItemIds["removeTiledText"].includes("removeTiledText")
+              ? undefined
+              : selectedTargetItemIds["removeTiledText"])
+          : undefined,
+        removeArtifacts: selectedTargetItemIds["removeOcgLayers"]
+          ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers") || selectedTargetItemIds["removeOcgLayers"].includes("artifact_blocks"))
+          : true,
         hardWatermarkPreset,
         hardWatermarkQuality,
         hardWatermarkColors: pickedWatermarkColors,
@@ -1813,6 +2102,318 @@ function App() {
             </Alert>
           )}
 
+          {mode === "watermark" && (
+            <Paper withBorder p="xs" radius="md" style={{ background: "rgba(255, 255, 255, 0.03)" }}>
+              <Stack gap={6}>
+                <Group justify="space-between" align="center" wrap="wrap">
+                  <Group gap={8}>
+                    <Text size="xs" fw={700}>软水印智能识别与目标控制：</Text>
+                    {softWatermarkAnalysisLoading ? (
+                      <Group gap={4}>
+                        <Loader size={12} />
+                        <Text size="xs" c="dimmed">正在分析本页水印目标...</Text>
+                      </Group>
+                    ) : softWatermarkAnalysisTargets.length > 0 ? (
+                      <Badge size="xs" color="teal" variant="light">
+                        已检测到 {softWatermarkAnalysisTargets.length} 项疑似目标
+                      </Badge>
+                    ) : (
+                      <Badge size="xs" color="gray" variant="light">
+                        未检测到明显结构化特征
+                      </Badge>
+                    )}
+                  </Group>
+                  <Group gap={8}>
+                    <SegmentedControl
+                      size="xs"
+                      value={softWatermarkCustomTargets ? "custom" : "auto"}
+                      onChange={(val) => {
+                        const isCustom = val === "custom";
+                        setSoftWatermarkCustomTargets(isCustom);
+                        if (isCustom) {
+                          const hasTiled = isTargetDetected("removeTiledText");
+                          const hasOcg = isTargetDetected("removeOcgLayers");
+                          const hasFooter = isTargetDetected("removeFooterImages");
+                          const hasAnnots = isTargetDetected("removeWatermarkAnnots");
+                          setRemoveTiledText(hasTiled);
+                          setRemoveOcgLayers(hasOcg);
+                          setRemoveFooterImages(hasFooter);
+                          setRemoveWatermarkAnnots(hasAnnots);
+                        }
+                        void loadEffectPreview(effectPreviewFile, effectPreviewPage, { softWatermarkCustomTargets: isCustom });
+                      }}
+                      data={[
+                        { label: "智能全自动", value: "auto" },
+                        { label: "手动勾选目标", value: "custom" },
+                      ]}
+                    />
+                  </Group>
+                </Group>
+
+                {softWatermarkAnalysisTargets.length > 0 && (
+                  <Group gap={6} wrap="wrap">
+                    <Text size="xs" c="dimmed">识别详情：</Text>
+                    {softWatermarkAnalysisTargets.map((target, idx) => (
+                      <Tooltip key={idx} label={target.detail || target.name}>
+                        <Badge
+                          size="xs"
+                          variant={target.detected ? "light" : "outline"}
+                          color={target.detected ? (target.safe ? "teal" : "yellow") : "gray"}
+                        >
+                          {target.name} {target.count ? `(${target.count})` : (target.detected ? "(已检测)" : "(无)")}
+                        </Badge>
+                      </Tooltip>
+                    ))}
+                  </Group>
+                )}
+
+                <Group gap="md" wrap="wrap" pt={2}>
+                  {(() => {
+                    const key = "removeTiledText";
+                    const detected = isTargetDetected(key);
+                    const target = getTargetItem(key);
+                    const items = getTargetItems(target);
+                    const totalCount = items.length || target?.count || 0;
+                    const currentSelected = selectedTargetItemIds[key] ?? items.map((i) => i.id);
+                    const selectedCount = currentSelected.length;
+                    const checked = softWatermarkCustomTargets ? (detected && removeTiledText) : true;
+
+                    return (
+                      <Group gap={6} align="center">
+                        <Checkbox
+                          size="xs"
+                          label="平铺半透明文字水印"
+                          checked={checked}
+                          disabled={!softWatermarkCustomTargets || !detected}
+                          onChange={(e) => {
+                            if (!softWatermarkCustomTargets || !detected) return;
+                            const nextChecked = e.currentTarget.checked;
+                            setRemoveTiledText(nextChecked);
+                            if (nextChecked) {
+                              openTargetModal(key);
+                            } else {
+                              void loadEffectPreview(effectPreviewFile, effectPreviewPage, { removeTiledText: false });
+                            }
+                          }}
+                        />
+                        {!detected ? (
+                          <Badge size="xs" color="gray" variant="light">未检测到</Badge>
+                        ) : softWatermarkCustomTargets ? (
+                          checked ? (
+                            <Button
+                              size="compact-xs"
+                              variant="light"
+                              color="teal"
+                              leftSection={<SlidersHorizontal size={12} />}
+                              onClick={() => openTargetModal(key)}
+                            >
+                              {selectedCount > 0 ? `已选去除 ${selectedCount}/${totalCount} 项 [点击筛选]` : "点击筛选"}
+                            </Button>
+                          ) : (
+                            <Badge size="xs" color="gray" variant="outline">已停用</Badge>
+                          )
+                        ) : null}
+                      </Group>
+                    );
+                  })()}
+
+                  {(() => {
+                    const key = "removeOcgLayers";
+                    const detected = isTargetDetected(key);
+                    const target = getTargetItem(key);
+                    const items = getTargetItems(target);
+                    const totalCount = items.length || target?.count || 0;
+                    const currentSelected = selectedTargetItemIds[key] ?? items.map((i) => i.id);
+                    const selectedCount = currentSelected.length;
+                    const checked = softWatermarkCustomTargets ? (detected && removeOcgLayers) : true;
+
+                    return (
+                      <Group gap={6} align="center">
+                        <Checkbox
+                          size="xs"
+                          label="分层 OCG / Artifact 图层"
+                          checked={checked}
+                          disabled={!softWatermarkCustomTargets || !detected}
+                          onChange={(e) => {
+                            if (!softWatermarkCustomTargets || !detected) return;
+                            const nextChecked = e.currentTarget.checked;
+                            setRemoveOcgLayers(nextChecked);
+                            if (nextChecked) {
+                              openTargetModal(key);
+                            } else {
+                              void loadEffectPreview(effectPreviewFile, effectPreviewPage, { removeOcgLayers: false });
+                            }
+                          }}
+                        />
+                        {!detected ? (
+                          <Badge size="xs" color="gray" variant="light">未检测到</Badge>
+                        ) : softWatermarkCustomTargets ? (
+                          checked ? (
+                            <Button
+                              size="compact-xs"
+                              variant="light"
+                              color="teal"
+                              leftSection={<SlidersHorizontal size={12} />}
+                              onClick={() => openTargetModal(key)}
+                            >
+                              {selectedCount > 0 ? `已选去除 ${selectedCount}/${totalCount} 项 [点击筛选]` : "点击筛选"}
+                            </Button>
+                          ) : (
+                            <Badge size="xs" color="gray" variant="outline">已停用</Badge>
+                          )
+                        ) : null}
+                      </Group>
+                    );
+                  })()}
+
+                  {(() => {
+                    const key = "removeFooterImages";
+                    const detected = isTargetDetected(key);
+                    const target = getTargetItem(key);
+                    const items = getTargetItems(target);
+                    const totalCount = items.length || target?.count || 0;
+                    const currentSelected = selectedTargetItemIds[key] ?? items.map((i) => i.id);
+                    const selectedCount = currentSelected.length;
+                    const checked = softWatermarkCustomTargets ? (detected && removeFooterImages) : true;
+
+                    return (
+                      <Group gap={6} align="center">
+                        <Checkbox
+                          size="xs"
+                          label="扫描页脚软件标识"
+                          checked={checked}
+                          disabled={!softWatermarkCustomTargets || !detected}
+                          onChange={(e) => {
+                            if (!softWatermarkCustomTargets || !detected) return;
+                            const nextChecked = e.currentTarget.checked;
+                            setRemoveFooterImages(nextChecked);
+                            if (nextChecked) {
+                              openTargetModal(key);
+                            } else {
+                              void loadEffectPreview(effectPreviewFile, effectPreviewPage, { removeFooterImages: false });
+                            }
+                          }}
+                        />
+                        {!detected ? (
+                          <Badge size="xs" color="gray" variant="light">未检测到</Badge>
+                        ) : softWatermarkCustomTargets ? (
+                          checked ? (
+                            <Button
+                              size="compact-xs"
+                              variant="light"
+                              color="teal"
+                              leftSection={<SlidersHorizontal size={12} />}
+                              onClick={() => openTargetModal(key)}
+                            >
+                              {selectedCount > 0 ? `已选去除 ${selectedCount}/${totalCount} 项 [点击筛选]` : "点击筛选"}
+                            </Button>
+                          ) : (
+                            <Badge size="xs" color="gray" variant="outline">已停用</Badge>
+                          )
+                        ) : null}
+                      </Group>
+                    );
+                  })()}
+
+                  {(() => {
+                    const key = "removeWatermarkAnnots";
+                    const detected = isTargetDetected(key);
+                    const target = getTargetItem(key);
+                    const items = getTargetItems(target);
+                    const totalCount = items.length || target?.count || 0;
+                    const currentSelected = selectedTargetItemIds[key] ?? items.map((i) => i.id);
+                    const selectedCount = currentSelected.length;
+                    const checked = softWatermarkCustomTargets ? (detected && removeWatermarkAnnots) : true;
+
+                    return (
+                      <Group gap={6} align="center">
+                        <Checkbox
+                          size="xs"
+                          label="注释型水印"
+                          checked={checked}
+                          disabled={!softWatermarkCustomTargets || !detected}
+                          onChange={(e) => {
+                            if (!softWatermarkCustomTargets || !detected) return;
+                            const nextChecked = e.currentTarget.checked;
+                            setRemoveWatermarkAnnots(nextChecked);
+                            if (nextChecked) {
+                              openTargetModal(key);
+                            } else {
+                              void loadEffectPreview(effectPreviewFile, effectPreviewPage, { removeWatermarkAnnots: false });
+                            }
+                          }}
+                        />
+                        {!detected ? (
+                          <Badge size="xs" color="gray" variant="light">未检测到</Badge>
+                        ) : softWatermarkCustomTargets ? (
+                          checked ? (
+                            <Button
+                              size="compact-xs"
+                              variant="light"
+                              color="teal"
+                              leftSection={<SlidersHorizontal size={12} />}
+                              onClick={() => openTargetModal(key)}
+                            >
+                              {selectedCount > 0 ? `已选去除 ${selectedCount}/${totalCount} 项 [点击筛选]` : "点击筛选"}
+                            </Button>
+                          ) : (
+                            <Badge size="xs" color="gray" variant="outline">已停用</Badge>
+                          )
+                        ) : null}
+                      </Group>
+                    );
+                  })()}
+
+                  {(() => {
+                    const key = "removeNonPrimaryImages";
+                    const detected = isTargetDetected(key);
+                    return (
+                      <Group gap={6} align="center">
+                        <Checkbox
+                          size="xs"
+                          label="清理非主体图片型水印"
+                          color="red"
+                          checked={detected && removeNonPrimaryImages}
+                          disabled={!detected}
+                          onChange={(e) => {
+                            if (!detected) return;
+                            const checked = e.currentTarget.checked;
+                            if (checked) {
+                              setRemoveNonPrimaryImages(true);
+                              void openNonPrimaryImagesModal();
+                            } else {
+                              setRemoveNonPrimaryImages(false);
+                              void loadEffectPreview(effectPreviewFile, effectPreviewPage, {
+                                removeNonPrimaryImages: false,
+                                removeImageXrefs: [],
+                                removeImageHashes: [],
+                              });
+                            }
+                          }}
+                        />
+                        {!detected ? (
+                          <Badge size="xs" color="gray" variant="light">未检测到</Badge>
+                        ) : removeNonPrimaryImages ? (
+                          <Button
+                            size="compact-xs"
+                            variant="light"
+                            color="red"
+                            leftSection={<Images size={12} />}
+                            onClick={() => void openNonPrimaryImagesModal()}
+                          >
+                            {selectedNonPrimaryImageXrefs.length > 0
+                              ? `已选去除 ${selectedNonPrimaryImageXrefs.length} 张 [点击修改]`
+                              : "点击选择图片"}
+                          </Button>
+                        ) : null}
+                      </Group>
+                    );
+                  })()}
+                </Group>
+              </Stack>
+            </Paper>
+          )}
+
           <div ref={bindEffectPreviewContainer} className="effect-preview-container">
             {effectPreviewLoading && <Text c="dimmed" py="xl">正在生成处理后效果预览...</Text>}
             {((effectPreviewTab === "effect" ? effectPreviewResult?.dataUrl : effectPreviewOriginal?.dataUrl)) && (
@@ -1837,10 +2438,15 @@ function App() {
           </div>
 
           <Group justify="space-between" align="center" pt="xs">
-            <Stack gap={2}>
+            <Stack gap={3}>
               <Text size="xs" c="yellow" fw={500}>
                 ⚠️ 提示：预览分辨率不是实际输出分辨率（实际输出文件为无损高清矢量/原图分辨率）。
               </Text>
+              {mode === "watermark" && (
+                <Text size="xs" c="teal.3" fw={500}>
+                  💡 手动勾选使用说明：切换至【手动勾选目标】后可针对各类别单独开关；点击类别旁的【点击筛选】或【点击修改】可在弹窗中逐项勾选要去除的切片/图层/图片，未勾选的项目将完整保留，有效防止误删印章、徽标与正文。
+                </Text>
+              )}
               <Text size="xs" c="dimmed">
                 可自由切换【处理后效果】与【原始文档】进行比对；未激活可无限制预览，激活后支持无限制批量导出。
               </Text>
@@ -1862,6 +2468,374 @@ function App() {
               )}
               <Button variant="light" color="gray" size="xs" onClick={() => setEffectPreviewOpened(false)}>
                 关闭
+              </Button>
+            </Group>
+          </Group>
+        </Stack>
+      </Modal>
+      <Modal
+        opened={Boolean(activeTargetModalKey)}
+        onClose={() => setActiveTargetModalKey(null)}
+        title={
+          <Group gap="xs">
+            <ThemeIcon size={28} radius="md" color="teal" variant="light">
+              {activeTargetModalKey === "removeTiledText" && <Type size={16} />}
+              {activeTargetModalKey === "removeOcgLayers" && <Layers size={16} />}
+              {activeTargetModalKey === "removeFooterImages" && <FileImage size={16} />}
+              {activeTargetModalKey === "removeWatermarkAnnots" && <MessageSquareQuote size={16} />}
+            </ThemeIcon>
+            <Text fw={700} size="md">
+              选择要去除的【{getTargetItem(activeTargetModalKey || "")?.name || "水印目标"}】
+            </Text>
+          </Group>
+        }
+        size="lg"
+        centered
+      >
+        {(() => {
+          const target = getTargetItem(activeTargetModalKey || "");
+          const items = getTargetItems(target);
+          return (
+            <Stack gap="sm">
+              <Alert color="blue" variant="light" py="xs" icon={<Info size={16} />}>
+                <Text size="xs">
+                  系统已检测到文档中的 <strong>{items.length}</strong> 处【{target?.name}】目标。
+                  请<strong>勾选需要去除的目标项</strong>；<strong>未勾选的项将完整保留不变</strong>。
+                </Text>
+              </Alert>
+
+              <Group justify="space-between" align="center" px={2}>
+                <Badge size="sm" variant="light" color={tempSelectedTargetItemIds.length > 0 ? "red" : "gray"}>
+                  已勾选 {tempSelectedTargetItemIds.length} / {items.length} 项将被去除
+                </Badge>
+                <Group gap={6}>
+                  <Button
+                    size="compact-xs"
+                    variant="subtle"
+                    color="red"
+                    onClick={() => setTempSelectedTargetItemIds(items.map((i) => i.id))}
+                  >
+                    全选去除
+                  </Button>
+                  <Button
+                    size="compact-xs"
+                    variant="subtle"
+                    color="gray"
+                    onClick={() => setTempSelectedTargetItemIds([])}
+                  >
+                    全部保留
+                  </Button>
+                </Group>
+              </Group>
+
+              <div style={{ maxHeight: 420, overflowY: "auto", paddingRight: 4 }}>
+                <SimpleGrid cols={{ base: 2, sm: 3 }} spacing="sm">
+                  {items.map((item) => {
+                    const isSelected = tempSelectedTargetItemIds.includes(item.id);
+                    const toggleSelection = () => {
+                      if (isSelected) {
+                        setTempSelectedTargetItemIds(tempSelectedTargetItemIds.filter((id) => id !== item.id));
+                      } else {
+                        setTempSelectedTargetItemIds([...tempSelectedTargetItemIds, item.id]);
+                      }
+                    };
+
+                    return (
+                      <Card
+                        key={item.id}
+                        withBorder
+                        padding="xs"
+                        radius="md"
+                        onClick={toggleSelection}
+                        style={{
+                          cursor: "pointer",
+                          borderColor: isSelected ? "#fa5252" : "rgba(255, 255, 255, 0.12)",
+                          borderWidth: isSelected ? 2 : 1,
+                          background: isSelected ? "rgba(250, 82, 82, 0.08)" : "rgba(255, 255, 255, 0.02)",
+                          boxShadow: isSelected ? "0 0 0 1px rgba(250, 82, 82, 0.3)" : "none",
+                          transition: "all 0.15s ease",
+                        }}
+                      >
+                        <Group justify="space-between" align="center" mb={6}>
+                          <Badge size="xs" color={isSelected ? "red" : "teal"} variant={isSelected ? "filled" : "light"}>
+                            {isSelected ? "将被删除" : "保留不变"}
+                          </Badge>
+                          <Checkbox
+                            size="xs"
+                            color="red"
+                            checked={isSelected}
+                            onChange={() => {}}
+                            tabIndex={-1}
+                            style={{ pointerEvents: "none" }}
+                          />
+                        </Group>
+
+                        <div
+                          style={{
+                            height: 110,
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            background: "repeating-conic-gradient(rgba(255,255,255,0.06) 0% 25%, rgba(0,0,0,0.2) 0% 50%) 50% / 16px 16px",
+                            borderRadius: 6,
+                            overflow: "hidden",
+                            margin: "4px 0",
+                            border: "1px solid rgba(255, 255, 255, 0.08)",
+                            padding: 6,
+                          }}
+                        >
+                          {item.thumbnail ? (
+                            <img
+                              src={item.thumbnail}
+                              alt=""
+                              style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain" }}
+                            />
+                          ) : item.text ? (
+                            <div style={{ textAlign: "center", width: "100%" }}>
+                              <Text
+                                size="xs"
+                                fw={700}
+                                c="dimmed"
+                                style={{
+                                  transform: "rotate(-10deg)",
+                                  wordBreak: "break-all",
+                                  lineHeight: 1.3,
+                                  background: "rgba(255, 255, 255, 0.06)",
+                                  padding: "6px 8px",
+                                  borderRadius: 4,
+                                  border: "1px dashed rgba(255, 255, 255, 0.2)",
+                                }}
+                              >
+                                {item.text.length > 28 ? `${item.text.slice(0, 28)}...` : item.text}
+                              </Text>
+                            </div>
+                          ) : (
+                            <Stack align="center" gap={4}>
+                              {item.type === "OCG 隐藏图层" ? (
+                                <Layers size={28} opacity={0.6} />
+                              ) : (
+                                <FileImage size={28} opacity={0.6} />
+                              )}
+                              <Text size="xs" c="dimmed" fw={500}>{item.type || "水印图层"}</Text>
+                            </Stack>
+                          )}
+                        </div>
+
+                        <Stack gap={2} mt={4}>
+                          <Text size="xs" fw={700} truncate title={item.title}>
+                            {item.title}
+                          </Text>
+                          {item.detail && (
+                            <Text size="xs" c="dimmed" truncate title={item.detail}>
+                              {item.detail}
+                            </Text>
+                          )}
+                          {item.pages && item.pages.length > 0 && (
+                            <Group justify="space-between">
+                              <Text size="xs" c="dimmed">出现页面</Text>
+                              <Text size="xs" fw={500}>
+                                {item.pages.length > 3
+                                  ? `第 ${item.pages.slice(0, 3).join(", ")}... 页 (共 ${item.pages.length} 页)`
+                                  : `第 ${item.pages.join(", ")} 页`}
+                              </Text>
+                            </Group>
+                          )}
+                        </Stack>
+                      </Card>
+                    );
+                  })}
+                </SimpleGrid>
+              </div>
+
+              <Group justify="space-between" align="center" pt="xs" style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)" }}>
+                <Text size="xs" c="dimmed">
+                  💡 提示：勾选要去除的项，点击【确定并应用】将即刻在预览中生效。
+                </Text>
+                <Group gap="xs">
+                  <Button variant="default" size="xs" onClick={() => setActiveTargetModalKey(null)}>
+                    取消
+                  </Button>
+                  <Button variant="filled" color="teal" size="xs" onClick={applyTargetModalSelection}>
+                    确定并应用
+                  </Button>
+                </Group>
+              </Group>
+            </Stack>
+          );
+        })()}
+      </Modal>
+      <Modal
+        opened={nonPrimaryImagesModalOpened}
+        onClose={() => setNonPrimaryImagesModalOpened(false)}
+        title={
+          <Group gap="xs">
+            <ThemeIcon size={28} radius="md" color="red" variant="light">
+              <Images size={16} />
+            </ThemeIcon>
+            <Text fw={700} size="md">选择要清理的非主体图片型水印</Text>
+          </Group>
+        }
+        size="lg"
+        centered
+      >
+        <Stack gap="sm">
+          <Alert color="blue" variant="light" py="xs" icon={<Info size={16} />}>
+            <Text size="xs">
+              系统已扫描文档中的全部非主体内嵌图片（如水印、Logo、贴片等）。
+              请<strong>勾选需要去除的图片</strong>；<strong>未勾选的图片（如公章、签名、公文徽标、条形码等）将完整保留</strong>不变。
+            </Text>
+          </Alert>
+
+          {nonPrimaryImagesLoading && (
+            <Center py="xl">
+              <Stack align="center" gap="xs">
+                <Loader size="md" color="red" />
+                <Text size="sm" c="dimmed">正在分析并提取文档内嵌图片缩略图...</Text>
+              </Stack>
+            </Center>
+          )}
+
+          {!nonPrimaryImagesLoading && nonPrimaryImagesError && (
+            <Alert color="red" variant="light">
+              {nonPrimaryImagesError}
+            </Alert>
+          )}
+
+          {!nonPrimaryImagesLoading && !nonPrimaryImagesError && nonPrimaryImagesList.length === 0 && (
+            <Alert color="gray" variant="light" title="未检测到独立小图">
+              当前文档未检测到除主体底图之外的非主体图片对象。
+            </Alert>
+          )}
+
+          {!nonPrimaryImagesLoading && !nonPrimaryImagesError && nonPrimaryImagesList.length > 0 && (
+            <Stack gap="xs">
+              <Group justify="space-between" align="center" px={2}>
+                <Badge size="sm" variant="light" color={tempSelectedXrefs.length > 0 ? "red" : "gray"}>
+                  已勾选 {tempSelectedXrefs.length} / {nonPrimaryImagesList.length} 张图片将被去除
+                </Badge>
+                <Group gap={6}>
+                  <Button
+                    size="compact-xs"
+                    variant="subtle"
+                    color="red"
+                    onClick={() => setTempSelectedXrefs(nonPrimaryImagesList.map((i) => i.xref))}
+                  >
+                    全选去除
+                  </Button>
+                  <Button
+                    size="compact-xs"
+                    variant="subtle"
+                    color="gray"
+                    onClick={() => setTempSelectedXrefs([])}
+                  >
+                    全部保留
+                  </Button>
+                </Group>
+              </Group>
+
+              <div style={{ maxHeight: 420, overflowY: "auto", paddingRight: 4 }}>
+                <SimpleGrid cols={{ base: 2, sm: 3 }} spacing="sm">
+                  {nonPrimaryImagesList.map((item) => {
+                    const isSelected = tempSelectedXrefs.includes(item.xref);
+                    const toggleSelection = () => {
+                      if (isSelected) {
+                        setTempSelectedXrefs(tempSelectedXrefs.filter((x) => x !== item.xref));
+                      } else {
+                        setTempSelectedXrefs([...tempSelectedXrefs, item.xref]);
+                      }
+                    };
+
+                    return (
+                      <Card
+                        key={item.xref}
+                        withBorder
+                        padding="xs"
+                        radius="md"
+                        onClick={toggleSelection}
+                        style={{
+                          cursor: "pointer",
+                          borderColor: isSelected ? "#fa5252" : "rgba(255, 255, 255, 0.12)",
+                          borderWidth: isSelected ? 2 : 1,
+                          background: isSelected ? "rgba(250, 82, 82, 0.08)" : "rgba(255, 255, 255, 0.02)",
+                          boxShadow: isSelected ? "0 0 0 1px rgba(250, 82, 82, 0.3)" : "none",
+                          transition: "all 0.15s ease",
+                        }}
+                      >
+                        <Group justify="space-between" align="center" mb={6}>
+                          <Badge size="xs" color={isSelected ? "red" : "teal"} variant={isSelected ? "filled" : "light"}>
+                            {isSelected ? "将被删除" : "保留不变"}
+                          </Badge>
+                          <Checkbox
+                            size="xs"
+                            color="red"
+                            checked={isSelected}
+                            onChange={() => {}}
+                            tabIndex={-1}
+                            style={{ pointerEvents: "none" }}
+                          />
+                        </Group>
+
+                        <div
+                          style={{
+                            height: 110,
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            background: "repeating-conic-gradient(rgba(255,255,255,0.06) 0% 25%, rgba(0,0,0,0.2) 0% 50%) 50% / 16px 16px",
+                            borderRadius: 6,
+                            overflow: "hidden",
+                            margin: "4px 0",
+                            border: "1px solid rgba(255, 255, 255, 0.08)",
+                          }}
+                        >
+                          {item.thumbnail ? (
+                            <img
+                              src={item.thumbnail}
+                              alt=""
+                              style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain" }}
+                            />
+                          ) : (
+                            <Text size="xs" c="dimmed">无缩略图</Text>
+                          )}
+                        </div>
+
+                        <Stack gap={2} mt={4}>
+                          <Group justify="space-between">
+                            <Text size="xs" c="dimmed">尺寸</Text>
+                            <Text size="xs" fw={500}>{item.width} × {item.height} px</Text>
+                          </Group>
+                          <Group justify="space-between">
+                            <Text size="xs" c="dimmed">出现页面</Text>
+                            <Text size="xs" fw={500}>
+                              {item.pages.length > 3
+                                ? `第 ${item.pages.slice(0, 3).join(", ")}... 页 (共 ${item.pages.length} 页)`
+                                : `第 ${item.pages.join(", ")} 页`}
+                            </Text>
+                          </Group>
+                        </Stack>
+                      </Card>
+                    );
+                  })}
+                </SimpleGrid>
+              </div>
+            </Stack>
+          )}
+
+          <Group justify="space-between" align="center" pt="xs" style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)" }}>
+            <Text size="xs" c="dimmed">
+              💡 提示：公章、签名与徽标请勿勾选，仅勾选水印图片。
+            </Text>
+            <Group gap="xs">
+              <Button variant="default" size="xs" onClick={() => setNonPrimaryImagesModalOpened(false)}>
+                取消
+              </Button>
+              <Button
+                color="teal"
+                size="xs"
+                disabled={nonPrimaryImagesLoading || nonPrimaryImagesList.length === 0}
+                onClick={applyNonPrimaryImagesSelection}
+              >
+                确认并应用 ({tempSelectedXrefs.length} 项)
               </Button>
             </Group>
           </Group>
@@ -2093,21 +3067,6 @@ function App() {
                       </Stack>
                     )}
 
-                    {mode === "watermark" && (
-                      <Stack gap={6}>
-                        <Checkbox
-                          label="去除主体图片以外的所有水印图片（特殊软水印）"
-                          description="保留每页覆盖面积最大的主体图片，删除其余水印图片；适合正文为整页图片、水印作为额外图片而非水印层覆盖在主体图片上的 PDF 文件。如果确实是软水印，但默认模式下无法去除，就把这个勾上试试，可能会把其余有用的图片也清掉哦！"
-                          checked={removeNonPrimaryImages}
-                          onChange={(event) => setRemoveNonPrimaryImages(event.currentTarget.checked)}
-                        />
-                        {removeNonPrimaryImages && (
-                          <Alert color="yellow" variant="light" icon={<Info size={16} />}>
-                            此选项会同时删除页眉标识、二维码、插图等非主体图片。无法可靠识别主体图片的页面会跳过该规则。
-                          </Alert>
-                        )}
-                      </Stack>
-                    )}
 
                     {mode === "hardWatermark" && (
                       <Stack gap="sm">
@@ -2401,7 +3360,7 @@ function App() {
                       <Text size="sm">2. 选择输出目录，原文件不会被覆盖。</Text>
                       <Text size="sm">3. 如果 PDF 有打开密码，请先填写“源文件打开密码”。</Text>
                       <Text size="sm">4. 点击“开始处理”，完成后可在任务列表中打开输出文件。</Text>
-                      <Text size="sm">Tips: 去除水印先试“去软水印”功能，不行就再用“去硬水印”。</Text>
+                      <Text size="sm">Tips: 去除水印先试“去软水印”功能，软水印的更多高级功能在效果预览窗口里，实在去不了就再用“去硬水印”功能。</Text>
                     </div>
                   </div>
                 </Stack>

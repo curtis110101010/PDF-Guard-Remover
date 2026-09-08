@@ -599,6 +599,7 @@ let daemonRequestId = 0;
 const daemonPendingRequests = new Map();
 let daemonBuffer = "";
 let currentBatchChild = null;
+let daemonWorkerScriptMtime = 0;
 
 function getPythonCommand() {
   const venvPythonWin = path.join(__dirname, "../.venv/Scripts/python.exe");
@@ -616,6 +617,20 @@ function getWorkerPath() {
 }
 
 function getDaemonWorker() {
+  if (isDev) {
+    const scriptPath = path.join(__dirname, "../scripts/pdf_worker.py");
+    try {
+      const mtime = fs.statSync(scriptPath).mtimeMs;
+      if (daemonWorker && daemonWorkerScriptMtime && mtime > daemonWorkerScriptMtime) {
+        appendLog("daemon-worker:restarting-due-to-script-change", { scriptPath });
+        try {
+          daemonWorker.kill();
+        } catch {}
+        daemonWorker = null;
+      }
+      daemonWorkerScriptMtime = mtime;
+    } catch {}
+  }
   if (daemonWorker && !daemonWorker.killed && daemonWorker.exitCode === null) {
     return daemonWorker;
   }
@@ -854,23 +869,33 @@ ipcMain.handle("pdf:analyze-watermark-colors", async (_event, payload) => runDae
   },
 }, "pdf-analyze-watermark-colors"));
 
+ipcMain.handle("pdf:analyze-soft-watermark-targets", async (_event, payload) => runDaemonWorker({
+  mode: "analyze-soft-watermark-targets",
+  file: payload?.file,
+  page: payload?.page,
+  options: {
+    sourcePassword: payload?.sourcePassword || "",
+  },
+}, "pdf-analyze-soft-watermark-targets"));
+
+ipcMain.handle("pdf:extract-non-primary-images", async (_event, payload) => runDaemonWorker({
+  mode: "extract-non-primary-images",
+  file: payload?.file,
+  page: payload?.page,
+  options: {
+    sourcePassword: payload?.sourcePassword || "",
+  },
+}, "pdf-extract-non-primary-images"));
+
 ipcMain.handle("pdf:preview-effect", async (_event, payload) => runDaemonWorker({
   mode: "preview-effect",
   file: payload?.file,
   page: payload?.page,
   processMode: payload?.processMode,
   options: {
-    sourcePassword: payload?.sourcePassword || "",
+    ...(payload?.options || {}),
+    sourcePassword: payload?.sourcePassword || payload?.options?.sourcePassword || "",
     processMode: payload?.processMode,
-    removeNonPrimaryImages: payload?.options?.removeNonPrimaryImages,
-    hardWatermarkPreset: payload?.options?.hardWatermarkPreset,
-    hardWatermarkQuality: payload?.options?.hardWatermarkQuality,
-    hardWatermarkColors: payload?.options?.hardWatermarkColors,
-    hardWatermarkColorTolerance: payload?.options?.hardWatermarkColorTolerance,
-    clearHeaderText: payload?.options?.clearHeaderText,
-    clearFooterText: payload?.options?.clearFooterText,
-    headerRange: payload?.options?.headerRange,
-    footerRange: payload?.options?.footerRange,
   },
 }, "pdf-preview-effect"));
 

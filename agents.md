@@ -680,6 +680,66 @@
 - 关键代码：`scripts/pdf_worker.py` 的 `expand_block_graphics_state`、`find_xobject_block_bounds`、`collect_layer_blocks`、`sanitize_content_operations`、`write_content_stream`、`filter_content_watermarks`。
 - 标签：PDF、软水印、Adobe Acrobat、图形状态栈、q/Q、ISO 32000-1、栈下溢、白屏报错、流净化
 
+### 智能识别并去除基于 Tm 文本矩阵旋转的平铺半透明矢量浮水印
 
+- 问题：部分 PDF（如带个人身份防伪水印的政务证明、公证书）的水印使用正文级小字号（如 10pt）、中度半透明（如 `/ca 0.4`），且通过 `Tm` 文本矩阵微旋转并在单个 `q BT ... ET Q` 容器内高频平铺，现有的 `cm` 矩阵与大字号（>=28pt）规则无法识别，导致去软水印时报错“未发现可安全自动移除的浮水印”。
+- 原因：原 `low_alpha_graphics_states` 判定上限设为 `<= 0.35`（40% 不透明度被跳过）；原 `collect_repeated_transparent_text_blocks` 仅针对单个包装带 `cm` 旋转矩阵的大字号 `q cm ... Q` 块，无法捕获在独立容器内使用 `Tm` 变换矩阵、小字号且连续平铺重复的文本水印。
+- 解决方案：将 `low_alpha_graphics_states` 判定上限放宽至 `<= 0.50`；新增 `collect_tiled_rotated_text_blocks`，多重交叉约束判定：容器内存在半透明 ExtGState、容器内 100% 文本均在旋转 `Tm` 矩阵下绘制、旋转文本片段在块内或页面内高频平铺重复（$\ge 3$ 次且有重复字符串），将该独立容器整体剔除；同时为 `collect_transparent_xobject_blocks` 补全 `q/Q` 图形状态栈维护，防止水印块内的半透明状态泄露至后续正常不透明图片（如徽章、条码），确保完全不误伤正常正文与公文图片。
+- 关键代码：`scripts/pdf_worker.py` 的 `low_alpha_graphics_states`、`collect_tiled_rotated_text_blocks`、`collect_transparent_xobject_blocks`、`filter_content_watermarks`；`tests/test_pdf_worker.py` 的 `create_tiled_rotated_watermark_pdf` 与 `test_remove_tiled_rotated_text_watermark`。
+- 标签：PDF、软水印、Tm矩阵、平铺水印、ExtGState、半透明文本、图形状态栈、防误删
 
+### 软水印疑似目标智能分析与精细化人机交互勾选体系
 
+- 问题：部分用户遇到复杂 PDF（如政务公文、带徽章证件），需要去除平铺浮水印但担心误伤公文徽章、印章或条码；且用户希望知道页面具体检测出了哪些疑似水印，并能由自己决定哪些目标清除、哪些目标保留。
+- 原因：PDF 内部图元（文字、图片、图层、注释）结构多样，全黑盒自动处理缺乏透明度；虽然已有严密防御机制（如 `gs_stack` 图形状态隔离），但当用户希望对特殊图片、注释或平铺文字进行差异化控制时，需要提供可视化检测报告与细粒度勾选能力。
+- 解决方案：
+  1. 后端架构：在 `scripts/pdf_worker.py` 中新增 `analyze_soft_watermark_targets`，综合扫描页面并输出包含 key、名称、是否检测到、命中次数、文本示例/尺寸详情、安全等级、默认状态的结构化目标清单；
+  2. 规则解耦：`filter_content_watermarks` 接收 `options` 参数（`removeTiledText`、`removeOcgLayers`、`removeFooterImages`、`removeWatermarkAnnots`、`removeNonPrimaryImages`），严格按勾选项执行裁剪；
+  3. IPC 通道：`preload.cjs` 与 `main.cjs` 增加 `pdf:analyze-soft-watermark-targets` 双向通道，并将 `options` 透传至 `pdf:preview-effect`；
+  4. 前端交互：主界面保持智能极简与一键处理风格，不放置冗长勾选列表；在“生成效果实时预览”弹窗内嵌入“软水印智能识别与目标控制”卡片，展示检测到的目标徽标与 Tooltip 详情，用户可在预览弹窗内勾选/取消勾选任意目标，实时无缝重载渲染，让用户在导出前即可 100% 确认徽章与正文完好无损。
+- 关键代码：`scripts/pdf_worker.py` 的 `analyze_soft_watermark_targets`、`filter_content_watermarks`；`electron/preload.cjs`；`electron/main.cjs`；`src/vite-env.d.ts`；`src/main.tsx` 的 `softWatermarkAnalysisTargets`、`softWatermarkCustomTargets`、`loadEffectPreview`。
+- 标签：PDF、软水印、智能检测、精细化勾选、人机交互、效果预览、徽章保护、防误删
+
+### 非主体图片缩略图列表可视化筛选去除机制
+
+- 问题：直接全量清理非主体图片属于粗粒度操作，可能会误删页面上合法的公章、签名、公文徽标或二维码。
+- 原因：部分 PDF 水印是独立的小图片贴片，与公章、徽标在 PDF 内部同属 Image XObject，程序仅凭单页覆盖面积无法 100% 区分哪张小图是水印、哪张是真实印章。
+- 解决方案：
+  1. 后端：新增 `extract_non_primary_images`，识别除主体底图以外的所有非主体图片，提取其分辨率、页面分布、面积占比、MD5 图像哈希并生成 PNG 缩略图 DataURL；
+  2. 规则精细化：`remove_soft_watermark` 与 `render_pdf_preview_effect` 支持 `removeImageXrefs` 与 `removeImageHashes`，精确只删除选中的图片 XObject，未勾选的图片 100% 原样保留；
+  3. 前端交互：在预览弹窗内勾选“清理非主体图片”时，自动弹出可视化缩略图列表选择弹窗；卡片直观展示透明棋盘格缩略图、尺寸与出现页码，支持一键全选去除 / 全部保留；用户勾选指定水印图片并确认后，预览画布即时对比更新，并在批量导出时严格遵循该精细化选择。
+- 关键代码：`scripts/pdf_worker.py` 的 `extract_non_primary_images`、`resolve_selected_image_xrefs`；`electron/main.cjs` 的 `pdf:extract-non-primary-images`；`src/main.tsx` 的 `openNonPrimaryImagesModal`、`nonPrimaryImagesModalOpened`。
+- 标签：PDF、非主体图片、缩略图列表、公章保护、徽标保护、精确删除、防误删
+
+### 多类型水印细粒度目标缩略图筛选与未检测防触发机制
+
+- 问题：平铺文字水印、OCG/Artifact图层、页脚扫描标识、批注水印等分类此前只能整体开/关，无法像“清理非主体图片”那样弹窗勾选缩略图进行逐项筛选；且当文档中根本没有检测到某类特征时，若允许点击或弹出空列表会困扰用户。
+- 原因：不同水印类型的图元（文字、图层、批注、页脚图片）表现形式各异；若未做预先检出状态拦截，用户点击未检出分类容易触发空弹窗或无效交互。
+- 解决方案：
+  1. 防触发拦截：前端与后端均对 4 类水印目标（`removeTiledText`、`removeOcgLayers`、`removeFooterImages`、`removeWatermarkAnnots`）及非主体图片严格校验 `isTargetDetected`；若未检出，复选框强制置灰禁用，旁边标注灰色 `未检测到` 徽标，任何点击事件严禁触发弹窗；
+  2. 弹窗缩略图筛选：检出特征时，勾选复选框立即触发统一的目标筛选弹窗；对页脚图片、水印批注、平铺文字切片生成高清缩略图，对图层/结构体展示规范标签；卡片展示出现页码、全选去除、全部保留，支持“将被删除”与“保留不变”自由切换；
+  3. 后端精准裁剪：`scripts/pdf_worker.py` 的 `remove_soft_watermark`、`filter_content_watermarks`、`remove_watermark_annotations` 全面支持 `selectedFooterImageXrefs`、`selectedOcgLayers`、`selectedWatermarkAnnotIds`，只删除用户勾选的具体目标项；
+  4. 实时响应闭环：用户在弹窗中点击“确定并应用”后，所选项即时联动复选框并触发 `loadEffectPreview` 刷新效果预览，批量处理时同步生效。
+- 关键代码：`scripts/pdf_worker.py` 的 `analyze_soft_watermark_targets`、`filter_content_watermarks`、`remove_soft_watermark`、`remove_watermark_annotations`；`src/vite-env.d.ts`；`src/main.tsx` 的 `isTargetDetected`、`openTargetModal`、`applyTargetModalSelection`、`activeTargetModalKey` 弹窗。
+- 标签：PDF、软水印、缩略图列表、弹窗筛选、未检测拦截、OCG、页脚水印、批注水印、防误删
+
+### 水印细粒度目标筛选弹窗保底唤起与守护进程热重启机制
+
+- 问题：在效果预览中已检测到水印并显示【点击筛选】按钮，但点击按钮后没有弹出目标筛选弹窗；且开发模式下修改 Python worker 代码后，运行中的 Electron 无法自动载入最新 Python 逻辑。
+- 原因：前端 `openTargetModal` 原有逻辑对 `target.items` 数组强依赖，如果由于历史常驻 Python 守护进程未重启导致返回的 `target.items` 暂时缺失或为空，会直接静默 `return` 阻断弹窗；此外 Electron 常驻的单例 `daemonWorker` 进程在开发模式下不会因 `pdf_worker.py` 文件修改而自动销毁重建。
+- 解决方案：
+  1. 前端兜底弹窗：实现 `getTargetItems` 兜底解析函数，如果 `target.items` 不存在或为空，但 `target.detected && target.count > 0`，自动基于分类属性构造单项目标卡片，确保【点击筛选】100% 正常弹出；
+  2. 选项安全兼容：当使用兜底分类 ID 时，透传配置自动将其作为全局规则处理，不因空数组误过滤掉正规水印；
+  3. 主进程热检测：在 `electron/main.cjs` 的 `getDaemonWorker()` 中加入 `isDev` 时对 `scripts/pdf_worker.py` 的 `mtimeMs` 检测，脚本变动时自动终止旧进程并无缝拉起新 worker；并在 `pdf:preview-effect` 中完整透传 `options` 里的细粒度选中项（`selectedFooterImageXrefs`、`selectedOcgLayers` 等）。
+
+### 签名签章只读锁定在去权限效果预览中的精准识别与提示
+
+- 问题：带有电子签章或数字签名锁定的 PDF 文档，在“去权限”功能的效果预览窗口中显示“未检测到编辑限制”，未提示签名签章锁定。
+- 原因：原 `inspect_pdf_edit_lock` 只在根目录 Catalog 对象字符串中简单正则搜索 `"/SigFlags"` 与 `"/Perms"`；而现实中绝大多数由 Adobe、福昕、各类电子签章系统导出的 PDF，`/SigFlags` 与字段均存放在间接对象 `/AcroForm` 字典中，Catalog 根对象仅包含 `/AcroForm X 0 R` 间接引用，导致匹配完全失效；同时未对页面上的数字签名 Widget 注释、DocMDP 认证锁定及锁定状态的电子图章进行综合扫描。
+- 解决方案：
+  1. 深度检测：通过 `document.get_sigflags()` 获取文档签名标志位；解析 Catalog 的 `/AcroForm` 间接对象，检测 `/SigFlags` 及 `/Fields` 中的 `/FT /Sig`；
+  2. 认证锁解析：深入解析 `/Perms` 字典，精准识别 `DocMDP` 认证签名锁定（禁止修改）、`FieldMDP` 字段锁定及 `UR/UR3` Reader 权限扩展锁；
+  3. 页面级图元扫描：遍历页面 Widgets 与 Annotations，统计数字签名表单项（`PDF_WIDGET_TYPE_SIGNATURE`）、带 `/Lock` 锁定的电子图章以及 Screen 签章注释；
+  4. 友好提示：效果预览明确输出检测到的签名签章数量及保护类型（如“包含 X 处电子签章/数字签名锁定”、“DocMDP 认证签名锁定”等），并向用户说明“本软件支持 100% 完全解除此限制（处理后将保留签章外观并移除数字签名验证锁定）”。
+- 关键代码：`scripts/pdf_worker.py` 的 `inspect_pdf_edit_lock`、`render_pdf_preview_effect`；`tests/test_pdf_worker.py` 的 `test_signature_and_stamp_lock_inspection`。
+- 标签：PDF、去权限、电子签章、数字签名、DocMDP、SigFlags、AcroForm、效果预览

@@ -50,6 +50,78 @@ class TestPdfWorker(unittest.TestCase):
         doc.close()
         return pdf_path
 
+    def create_tiled_rotated_watermark_pdf(self, name="tiled_wm.pdf", pages=2):
+        import io
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import DictionaryObject, FloatObject, NameObject, DecodedStreamObject
+
+        pdf_path = os.path.join(self.dir_path, name)
+        doc = fitz.open()
+        for i in range(pages):
+            page = doc.new_page(width=595, height=842)
+            page.insert_text((85, 200), f"Legitimate Document Content {i + 1}", fontsize=18)
+            pix1 = fitz.Pixmap(fitz.csRGB, (0, 0, 50, 50), 0)
+            pix1.clear_with(200)
+            page.insert_image(fitz.Rect(100, 50, 150, 100), pixmap=pix1)
+            pix2 = fitz.Pixmap(fitz.csRGB, (0, 0, 40, 40), 0)
+            pix2.clear_with(150)
+            page.insert_image(fitz.Rect(100, 300, 140, 340), pixmap=pix2)
+        pdf_bytes = doc.tobytes()
+        doc.close()
+
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        writer = PdfWriter()
+        for p in reader.pages:
+            gs1 = DictionaryObject({NameObject("/ca"): FloatObject(0.4), NameObject("/Type"): NameObject("/ExtGState")})
+            res = p["/Resources"].get_object()
+            if "/ExtGState" not in res:
+                res[NameObject("/ExtGState")] = DictionaryObject()
+            ext = res["/ExtGState"].get_object() if hasattr(res["/ExtGState"], "get_object") else res["/ExtGState"]
+            ext[NameObject("/GS1")] = gs1
+
+            wm_ops = """q
+BT
+/GS1 gs
+/Helvetica 10 Tf
+0.5 0.5 0.5 rg
+0.93969 0.34202 -0.34202 0.93969 100 500 Tm
+(TILED WATERMARK) Tj
+0.93969 0.34202 -0.34202 0.93969 100 400 Tm
+(TILED WATERMARK) Tj
+0.93969 0.34202 -0.34202 0.93969 100 300 Tm
+(TILED WATERMARK) Tj
+ET
+S
+Q
+"""
+            orig_content = p.get_contents().get_data().decode("latin1")
+            new_stream = DecodedStreamObject()
+            new_stream.set_data((wm_ops + orig_content).encode("latin1"))
+            p[NameObject("/Contents")] = new_stream
+            writer.add_page(p)
+
+        with open(pdf_path, "wb") as f:
+            writer.write(f)
+        return pdf_path
+
+    def test_remove_tiled_rotated_text_watermark(self):
+        pdf_path = self.create_tiled_rotated_watermark_pdf(pages=2)
+        out_path = os.path.join(self.dir_path, "out_no_tiled_wm.pdf")
+        res = worker.remove_soft_watermark(pdf_path, out_path, "", {})
+        self.assertEqual(res, 0)
+        self.assertTrue(os.path.isfile(out_path))
+
+        doc = fitz.open(out_path)
+        try:
+            self.assertEqual(len(doc), 2)
+            for page in doc:
+                text = page.get_text()
+                self.assertNotIn("TILED WATERMARK", text)
+                self.assertIn("Legitimate Document Content", text)
+                self.assertEqual(len(page.get_images()), 2)
+        finally:
+            doc.close()
+
     def test_worker_concurrency_configured(self):
         self.assertGreaterEqual(worker.DEFAULT_CONCURRENCY, 1)
         self.assertLessEqual(worker.DEFAULT_CONCURRENCY, 8)
@@ -333,6 +405,26 @@ class TestPdfWorker(unittest.TestCase):
         self.assertGreaterEqual(len(out_page.get_images()), 1)
         out_doc.close()
 
+    def test_signature_and_stamp_lock_inspection(self):
+        input_pdf = os.path.join(self.temp_dir.name, "signed_indirect_acro.pdf")
+        doc = fitz.open()
+        page = doc.new_page()
+        catalog = doc.pdf_catalog()
+        sig_field_xref = doc.get_new_xref()
+        doc.update_object(sig_field_xref, "<< /FT /Sig /T (Sign_1) /V << /Type /Sig >> >>")
+        acro_xref = doc.get_new_xref()
+        doc.update_object(acro_xref, f"<< /SigFlags 3 /Fields [ {sig_field_xref} 0 R ] >>")
+        doc.xref_set_key(catalog, "AcroForm", f"{acro_xref} 0 R")
+        doc.save(input_pdf)
+        doc.close()
+
+        doc_check = fitz.open(input_pdf)
+        lock_info = worker.inspect_pdf_edit_lock(doc_check, input_path=input_pdf)
+        doc_check.close()
+        self.assertTrue(lock_info.get("hasLock"))
+        self.assertEqual(lock_info.get("lockStatus"), "locked")
+        self.assertTrue(any("签名" in r or "SigFlags" in r for r in lock_info.get("restrictions", [])))
+
     def test_sanitize_content_operations(self):
         # 1. Stray Q underflow when depth == 0 should be discarded
         ops = [
@@ -402,6 +494,94 @@ class TestPdfWorker(unittest.TestCase):
         start2, end2 = worker.find_xobject_block_bounds(ops2, 1)
         self.assertEqual(start2, 0)
         self.assertEqual(end2, 1)
+
+    def test_extract_and_selective_remove_non_primary_images(self):
+        pdf_path = self.create_tiled_rotated_watermark_pdf("two_images.pdf", pages=1)
+        res = worker.extract_non_primary_images(pdf_path, "")
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["images"]), 2)
+        img1 = res["images"][0]
+        img2 = res["images"][1]
+        self.assertTrue(img1["thumbnail"].startswith("data:image/png;base64,"))
+        self.assertTrue(img2["thumbnail"].startswith("data:image/png;base64,"))
+        self.assertTrue(bool(img1["hash"]))
+
+        # Selectively remove ONLY the first image
+        out_path = os.path.join(self.dir_path, "out_selected_img.pdf")
+        ret = worker.remove_soft_watermark(
+            pdf_path,
+            out_path,
+            "",
+            {"removeNonPrimaryImages": True, "removeImageXrefs": [img1["xref"]]},
+        )
+        self.assertEqual(ret, 1)
+
+        doc = fitz.open(out_path)
+        try:
+            p = doc[0]
+            remaining_imgs = p.get_images()
+            self.assertEqual(len(remaining_imgs), 1)
+            # The remaining image should be img2 (width & height match)
+            self.assertEqual(remaining_imgs[0][2], img2["width"])
+            self.assertEqual(remaining_imgs[0][3], img2["height"])
+        finally:
+            doc.close()
+
+    def test_soft_watermark_targets_analysis_and_selective_removal(self):
+        # 1. Test analysis on tiled rotated watermark PDF
+        pdf_path = self.create_tiled_rotated_watermark_pdf("analysis_test.pdf", pages=2)
+        res = worker.analyze_soft_watermark_targets(pdf_path, "", 0)
+        self.assertTrue(res["ok"])
+        self.assertIn("targets", res)
+        targets_by_key = {t["key"]: t for t in res["targets"]}
+
+        # Check that the 4 soft watermark keys are present
+        for expected_key in ("removeTiledText", "removeOcgLayers", "removeFooterImages", "removeWatermarkAnnots"):
+            self.assertIn(expected_key, targets_by_key)
+            target = targets_by_key[expected_key]
+            self.assertIn("detected", target)
+            self.assertIn("count", target)
+            self.assertIn("items", target)
+            if target["detected"]:
+                self.assertGreater(target["count"], 0)
+                self.assertGreater(len(target["items"]), 0)
+                for item in target["items"]:
+                    self.assertIn("id", item)
+                    self.assertIn("title", item)
+                    self.assertIn("pages", item)
+            else:
+                self.assertEqual(target["count"], 0)
+                self.assertEqual(len(target["items"]), 0)
+
+        # 2. Test selective watermark annotations removal
+        doc = fitz.open()
+        p = doc.new_page()
+        # Add 2 watermark annotations
+        a1 = p.add_text_annot((50, 50), "watermark 1")
+        a1.set_info({"title": "Watermark", "content": "CONFIDENTIAL"})
+        a2 = p.add_text_annot((100, 100), "watermark 2")
+        a2.set_info({"title": "Watermark", "content": "DO NOT COPY"})
+        annot_pdf = os.path.join(self.dir_path, "annot_test.pdf")
+        doc.save(annot_pdf)
+        doc.close()
+
+        annot_analysis = worker.analyze_soft_watermark_targets(annot_pdf, "", 0)
+        annot_target = next(t for t in annot_analysis["targets"] if t["key"] == "removeWatermarkAnnots")
+        self.assertTrue(annot_target["detected"])
+        self.assertEqual(annot_target["count"], 2)
+        self.assertEqual(len(annot_target["items"]), 2)
+        selected_id = annot_target["items"][0]["id"]
+
+        # Only remove the first annotation
+        out_annot_pdf = os.path.join(self.dir_path, "annot_out.pdf")
+        ret = worker.remove_watermark_annotations(annot_pdf, out_annot_pdf, "", {"selectedWatermarkAnnotIds": [selected_id]})
+        self.assertTrue(ret)
+
+        verify_doc = fitz.open(out_annot_pdf)
+        remaining = list(verify_doc[0].annots())
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(remaining[0].info.get("content"), "DO NOT COPY")
+        verify_doc.close()
 
 
 if __name__ == "__main__":

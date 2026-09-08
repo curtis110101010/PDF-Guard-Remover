@@ -26,7 +26,19 @@ interface PdfProcessPayload {
     sourcePassword?: string;
     sourcePasswords?: Record<string, string>;
     convertScreenAnnotations?: boolean;
+    removeTiledText?: boolean;
+    removeLargeRotatedText?: boolean;
+    removeOcgLayers?: boolean;
+    removeArtifacts?: boolean;
+    removeFooterImages?: boolean;
+    removeWatermarkAnnots?: boolean;
     removeNonPrimaryImages?: boolean;
+    removeImageXrefs?: number[];
+    removeImageHashes?: string[];
+    selectedFooterImageXrefs?: number[];
+    selectedOcgLayers?: string[];
+    selectedWatermarkAnnotIds?: string[];
+    selectedTiledTextIds?: string[];
     hardWatermarkPreset?: HardWatermarkPreset;
     hardWatermarkQuality?: HardWatermarkQuality;
     hardWatermarkColors?: PickedWatermarkColor[];
@@ -152,6 +164,59 @@ interface WatermarkColorAnalysisResponse {
   analysisHeight?: number;
 }
 
+interface SoftWatermarkDetailItem {
+  id: string;
+  title: string;
+  text?: string;
+  detail?: string;
+  count?: number;
+  pages?: number[];
+  thumbnail?: string;
+  width?: number;
+  height?: number;
+  name?: string;
+  type?: string;
+  xref?: number;
+}
+
+interface SoftWatermarkTargetItem {
+  key: string;
+  name: string;
+  detected: boolean;
+  count: number;
+  detail: string;
+  safe: boolean;
+  default: boolean;
+  items?: SoftWatermarkDetailItem[];
+}
+
+interface SoftWatermarkAnalysisResponse {
+  ok: boolean;
+  error?: string;
+  page?: number;
+  pageCount?: number;
+  targets?: SoftWatermarkTargetItem[];
+}
+
+interface NonPrimaryImageItem {
+  xref: number;
+  hash: string;
+  width: number;
+  height: number;
+  pages: number[];
+  maxCoverage: number;
+  thumbnail: string;
+  rectWidth?: number;
+  rectHeight?: number;
+}
+
+interface ExtractNonPrimaryImagesResponse {
+  ok: boolean;
+  error?: string;
+  images?: NonPrimaryImageItem[];
+  pageCount?: number;
+}
+
 interface UpdateStatusPayload {
   status: "checking" | "available" | "not-available" | "downloading" | "downloaded" | "error";
   message?: string;
@@ -231,6 +296,16 @@ interface Window {
       tolerance: number,
       quality: HardWatermarkQuality,
     ) => Promise<WatermarkColorAnalysisResponse>;
+    analyzeSoftWatermarkTargets: (
+      file: string,
+      sourcePassword: string,
+      page?: number,
+    ) => Promise<SoftWatermarkAnalysisResponse>;
+    extractNonPrimaryImages: (
+      file: string,
+      sourcePassword: string,
+      page?: number,
+    ) => Promise<ExtractNonPrimaryImagesResponse>;
     process: (payload: PdfProcessPayload) => Promise<PdfProcessResponse>;
     cancelTask: () => Promise<{ ok: boolean; error?: string }>;
     respondProcessPassword: (token: string, password?: string, skip?: boolean) => Promise<{ ok: boolean; error?: string }>;

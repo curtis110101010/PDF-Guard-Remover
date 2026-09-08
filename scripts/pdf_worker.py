@@ -1,10 +1,12 @@
 import base64
+import hashlib
 import io
 import json
 import os
 import re
 import sys
 import tempfile
+from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
@@ -609,7 +611,7 @@ def collect_soft_watermark_properties(reader: PdfReader, extra_hints: list[str])
     return matches
 
 
-def low_alpha_graphics_states(page) -> set[str]:
+def low_alpha_graphics_states(page, max_alpha: float = 0.50) -> set[str]:
     resources = page.get("/Resources") or {}
     states = resources.get("/ExtGState") or {}
     states = states.get_object() if hasattr(states, "get_object") else states
@@ -621,7 +623,7 @@ def low_alpha_graphics_states(page) -> set[str]:
             state = value
         fill_alpha = state.get("/ca")
         stroke_alpha = state.get("/CA")
-        if (fill_alpha is not None and float(fill_alpha) <= 0.35) or (stroke_alpha is not None and float(stroke_alpha) <= 0.35):
+        if (fill_alpha is not None and float(fill_alpha) <= max_alpha) or (stroke_alpha is not None and float(stroke_alpha) <= max_alpha):
             matches.add(str(name))
     return matches
 
@@ -702,6 +704,89 @@ def collect_repeated_transparent_text_blocks(content, low_alpha_states: set[str]
         index += 1
 
     return blocks if len(blocks) >= 3 else []
+
+
+def collect_tiled_rotated_text_blocks(content, low_alpha_states: set[str]) -> list[tuple[int, int]]:
+    if not low_alpha_states:
+        return []
+    blocks: list[tuple[int, int]] = []
+    operations = content.operations
+    gs_stack: list[bool] = [False]
+    active_low_alpha = False
+    index = 0
+
+    while index < len(operations):
+        operands, operator = operations[index]
+        op = operator_name(operator)
+
+        if op == "q":
+            gs_stack.append(active_low_alpha)
+        elif op == "Q":
+            if len(gs_stack) > 1:
+                active_low_alpha = gs_stack.pop()
+            else:
+                active_low_alpha = False
+        elif op == "gs":
+            active_low_alpha = bool(operands and str(operands[0]) in low_alpha_states)
+
+        matched_candidate = False
+        candidate_containers = ["q"] if op == "q" else (["BT"] if op == "BT" else [])
+        for container_type in candidate_containers:
+            close_op = "Q" if container_type == "q" else "ET"
+            depth = 1
+            cursor = index + 1
+            end = None
+            while cursor < len(operations):
+                cur_operands, cur_operator = operations[cursor]
+                cur_op = operator_name(cur_operator)
+                if cur_op == container_type:
+                    depth += 1
+                elif cur_op == close_op:
+                    depth -= 1
+                    if depth == 0:
+                        end = cursor
+                        break
+                cursor += 1
+
+            if end is not None:
+                sub_ops = operations[index : end + 1]
+                has_alpha = active_low_alpha
+                total_text_ops = 0
+                rotated_text_ops = 0
+                text_tokens: list[str] = []
+                current_rotated = False
+
+                for sub_operands, sub_operator in sub_ops:
+                    sub_op = operator_name(sub_operator)
+                    if sub_op == "gs" and sub_operands and str(sub_operands[0]) in low_alpha_states:
+                        has_alpha = True
+                    elif sub_op == "Tm":
+                        current_rotated = is_rotated_matrix(sub_operands)
+                    elif sub_op in {"Tj", "TJ", "'", '"'}:
+                        total_text_ops += 1
+                        if current_rotated:
+                            rotated_text_ops += 1
+                            if sub_operands:
+                                val = sub_operands[0]
+                                if isinstance(val, list):
+                                    text_tokens.append("".join(str(x) for x in val if isinstance(x, (str, bytes))))
+                                else:
+                                    text_tokens.append(str(val))
+
+                if has_alpha and rotated_text_ops >= 3 and rotated_text_ops == total_text_ops:
+                    counts = Counter(text_tokens)
+                    if any(c >= 2 for c in counts.values()):
+                        blocks.append((index, end))
+                        if container_type == "q" and len(gs_stack) > 1:
+                            active_low_alpha = gs_stack.pop()
+                        index = end + 1
+                        matched_candidate = True
+                        break
+
+        if not matched_candidate:
+            index += 1
+
+    return blocks
 
 
 def has_watermark_artifact_metadata(operands) -> bool:
@@ -924,10 +1009,15 @@ def collect_transparent_xobject_blocks(content, low_alpha_states: set[str], wate
         return []
     blocks: list[tuple[int, int]] = []
     operations = content.operations
+    gs_stack: list[bool] = [False]
     active_low_alpha = False
     for index, (operands, operator) in enumerate(operations):
         op = operator_name(operator)
-        if op == "gs":
+        if op == "q":
+            gs_stack.append(active_low_alpha)
+        elif op == "Q":
+            active_low_alpha = gs_stack.pop() if len(gs_stack) > 1 else False
+        elif op == "gs":
             active_low_alpha = bool(operands and str(operands[0]) in low_alpha_states)
         if not active_low_alpha or op != "Do" or not operands:
             continue
@@ -1207,12 +1297,151 @@ def collect_primary_page_image_xrefs(input_path: str, password: str) -> dict[int
     return primary_by_page
 
 
+def resolve_selected_image_xrefs(input_path: str, password: str, options: dict) -> set[int] | None:
+    remove_image_xrefs = options.get("removeImageXrefs")
+    remove_image_hashes = options.get("removeImageHashes")
+    if remove_image_xrefs is None and remove_image_hashes is None:
+        return None
+    selected_xrefs: set[int] = set()
+    if remove_image_xrefs:
+        selected_xrefs.update(int(x) for x in remove_image_xrefs)
+    if remove_image_hashes:
+        target_hashes = set(remove_image_hashes)
+        doc = fitz.open(input_path)
+        try:
+            if doc.needs_pass:
+                doc.authenticate(password or "")
+            for p in doc:
+                for img_info in p.get_image_info(xrefs=True):
+                    xr = int(img_info.get("xref") or 0)
+                    if xr > 0 and xr not in selected_xrefs:
+                        try:
+                            ext = doc.extract_image(xr)
+                            if ext and ext.get("image"):
+                                h = hashlib.md5(ext["image"]).hexdigest()
+                                if h in target_hashes:
+                                    selected_xrefs.add(xr)
+                        except Exception:
+                            pass
+        finally:
+            doc.close()
+    return selected_xrefs
+
+
+def extract_non_primary_images(input_path: str, password: str, current_page: int | None = None) -> dict:
+    doc = fitz.open(input_path)
+    try:
+        if doc.needs_pass:
+            if not doc.authenticate(password or ""):
+                raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+
+        total_pages = doc.page_count
+        if total_pages == 0:
+            return {"ok": True, "images": [], "pageCount": 0}
+
+        primary_by_page: dict[int, int] = {}
+        for page_index, page in enumerate(doc):
+            page_area = max(page.rect.get_area(), 1e-9)
+            candidates: dict[int, float] = {}
+            for img_info in page.get_image_info(xrefs=True):
+                xref = int(img_info.get("xref") or 0)
+                if xref <= 0:
+                    continue
+                rect = fitz.Rect(img_info.get("bbox")) & page.rect
+                if rect.is_empty:
+                    continue
+                coverage = rect.get_area() / page_area
+                candidates[xref] = max(candidates.get(xref, 0.0), coverage)
+            if candidates:
+                primary_xref, coverage = max(candidates.items(), key=lambda item: item[1])
+                if coverage >= 0.65:
+                    primary_by_page[page_index] = primary_xref
+
+        image_map: dict[int, dict] = {}
+        for page_index, page in enumerate(doc):
+            primary_xref = primary_by_page.get(page_index)
+            page_area = max(page.rect.get_area(), 1e-9)
+            for img_info in page.get_image_info(xrefs=True):
+                xref = int(img_info.get("xref") or 0)
+                if xref <= 0 or xref == primary_xref:
+                    continue
+                rect = fitz.Rect(img_info.get("bbox")) & page.rect
+                coverage = (rect.get_area() / page_area) if not rect.is_empty else 0.0
+
+                if xref not in image_map:
+                    image_map[xref] = {
+                        "xref": xref,
+                        "pages": [page_index + 1],
+                        "width": int(img_info.get("width") or 0),
+                        "height": int(img_info.get("height") or 0),
+                        "maxCoverage": round(coverage * 100, 1),
+                        "rectWidth": round(rect.width, 1) if not rect.is_empty else 0,
+                        "rectHeight": round(rect.height, 1) if not rect.is_empty else 0,
+                    }
+                else:
+                    if (page_index + 1) not in image_map[xref]["pages"]:
+                        image_map[xref]["pages"].append(page_index + 1)
+                    image_map[xref]["maxCoverage"] = max(image_map[xref]["maxCoverage"], round(coverage * 100, 1))
+
+        images = []
+        for xref, item in image_map.items():
+            img_hash = ""
+            thumb_data_url = ""
+            try:
+                extracted = doc.extract_image(xref)
+                if extracted and extracted.get("image"):
+                    img_hash = hashlib.md5(extracted["image"]).hexdigest()
+
+                pix = fitz.Pixmap(doc, xref)
+                if pix.colorspace != fitz.csRGB or pix.n >= 5:
+                    pix = fitz.Pixmap(fitz.csRGB, pix)
+
+                while max(pix.width, pix.height) > 240:
+                    pix.shrink(1)
+
+                thumb_bytes = pix.tobytes("png")
+                thumb_data_url = "data:image/png;base64," + base64.b64encode(thumb_bytes).decode("ascii")
+            except Exception:
+                pass
+
+            item["hash"] = img_hash
+            item["thumbnail"] = thumb_data_url
+            images.append(item)
+
+        curr_page_1based = (int(current_page or 0) + 1)
+        images.sort(key=lambda img: (
+            0 if curr_page_1based in img["pages"] else 1,
+            img["pages"][0] if img["pages"] else 99999,
+            img["xref"],
+        ))
+
+        return {
+            "ok": True,
+            "images": images,
+            "pageCount": total_pages,
+        }
+    finally:
+        doc.close()
+
+
 def filter_content_watermarks(
     page,
     layer_names: set[str],
     footer_image_names: set[str] | None = None,
     removable_image_names: set[str] | None = None,
+    options: dict | None = None,
 ) -> bool:
+    options = options or {}
+    remove_tiled_text = options.get("removeTiledText", True)
+    remove_large_rotated_text = options.get("removeLargeRotatedText", True)
+    remove_ocg_layers = options.get("removeOcgLayers", True)
+    remove_artifacts = options.get("removeArtifacts", True)
+    remove_footer_images = options.get("removeFooterImages", True)
+
+    selected_ocg = options.get("selectedOcgLayers")
+    if selected_ocg is not None:
+        layer_names = {n for n in layer_names if n in set(selected_ocg)}
+
     contents = page.get_contents()
     if contents is None:
         return False
@@ -1222,14 +1451,24 @@ def filter_content_watermarks(
     watermark_xobjects = collect_watermark_xobjects(page)
     tiled_form_xobjects = collect_tiled_form_watermark_xobjects(page)
     blocks: list[tuple[int, int]] = []
-    blocks.extend(collect_layer_blocks(content, layer_names))
-    blocks.extend(collect_watermark_artifact_blocks(content))
-    blocks.extend(collect_pagination_header_vector_watermark_blocks(content, page))
-    blocks.extend(collect_repeated_transparent_text_blocks(content, low_alpha_states))
+
+    if remove_ocg_layers and layer_names:
+        blocks.extend(collect_layer_blocks(content, layer_names))
+    if remove_artifacts:
+        blocks.extend(collect_watermark_artifact_blocks(content))
+        blocks.extend(collect_pagination_header_vector_watermark_blocks(content, page))
+    if remove_large_rotated_text:
+        blocks.extend(collect_repeated_transparent_text_blocks(content, low_alpha_states))
+    if remove_tiled_text:
+        blocks.extend(collect_tiled_rotated_text_blocks(content, low_alpha_states))
+
     blocks.extend(collect_transparent_xobject_blocks(content, low_alpha_states, watermark_xobjects))
     blocks.extend(collect_named_xobject_blocks(content, tiled_form_xobjects))
-    blocks.extend(collect_footer_image_blocks(content, footer_image_names or set()))
-    blocks.extend(collect_footer_image_blocks(content, removable_image_names or set()))
+
+    if remove_footer_images and footer_image_names:
+        blocks.extend(collect_footer_image_blocks(content, footer_image_names))
+    if removable_image_names:
+        blocks.extend(collect_footer_image_blocks(content, removable_image_names))
 
     if not blocks:
         return False
@@ -1241,25 +1480,36 @@ def filter_content_watermarks(
         return False
 
     content.operations = [operation for index, operation in enumerate(content.operations) if index not in skip_indexes]
-    remove_xobject_resource_entries(
-        page,
-        (footer_image_names or set()) | (removable_image_names or set()) | tiled_form_xobjects,
-    )
+    clean_xobjects = set()
+    if remove_footer_images and footer_image_names:
+        clean_xobjects.update(footer_image_names)
+    if removable_image_names:
+        clean_xobjects.update(removable_image_names)
+    clean_xobjects.update(tiled_form_xobjects)
+
+    remove_xobject_resource_entries(page, clean_xobjects)
 
     write_content_stream(page, content.operations)
     return True
 
 
-def remove_watermark_annotations(input_path: str, output_path: str, password: str) -> bool:
+def remove_watermark_annotations(input_path: str, output_path: str, password: str, options: dict = None) -> bool:
     doc = fitz.open(input_path)
     if doc.needs_pass:
         if not doc.authenticate(password or ""):
             raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
 
+    options = options or {}
+    selected_annot_ids = options.get("selectedWatermarkAnnotIds")
+    selected_annot_set = set(selected_annot_ids) if selected_annot_ids is not None else None
+
     removed = 0
-    for page in doc:
+    for p_idx, page in enumerate(doc):
         annotations = list(page.annots() or [])
-        for annot in annotations:
+        for annot_idx, annot in enumerate(annotations):
+            annot_id = f"annot_{p_idx}_{annot_idx}"
+            if selected_annot_set is not None and annot_id not in selected_annot_set:
+                continue
             content = (annot.info or {}).get("content", "")
             title = (annot.info or {}).get("title", "")
             annot_type = str(annot.type[1] if annot.type else "")
@@ -1403,9 +1653,20 @@ def remove_header_footer_text(
 def remove_soft_watermark(input_path: str, output_path: str, password: str, options: dict) -> int:
     reader = open_reader(input_path, password)
     layer_names = collect_soft_watermark_properties(reader, [])
+    if options.get("selectedOcgLayers") is not None:
+        layer_names = {n for n in layer_names if n in set(options["selectedOcgLayers"])}
+
     footer_image_xrefs = collect_repeated_footer_image_xrefs(input_path, password)
+    if options.get("selectedFooterImageXrefs") is not None:
+        allowed_footer_set = set(options["selectedFooterImageXrefs"])
+        footer_image_xrefs = {p: {x for x in xrefs if x in allowed_footer_set} for p, xrefs in footer_image_xrefs.items()}
+    elif not options.get("removeFooterImages", True):
+        footer_image_xrefs = {}
+
     remove_non_primary_images = bool(options.get("removeNonPrimaryImages"))
-    primary_image_xrefs = collect_primary_page_image_xrefs(input_path, password) if remove_non_primary_images else {}
+    selected_specific_xrefs = resolve_selected_image_xrefs(input_path, password, options)
+    has_specific_selection = (selected_specific_xrefs is not None)
+    primary_image_xrefs = collect_primary_page_image_xrefs(input_path, password) if (remove_non_primary_images and not has_specific_selection) else {}
     writer = PdfWriter()
     removed_content = 0
     non_primary_image_pages = 0
@@ -1414,13 +1675,22 @@ def remove_soft_watermark(input_path: str, output_path: str, password: str, opti
         names_by_xref = page_xobject_names_by_xref(page)
         footer_image_names = {names_by_xref[xref] for xref in footer_image_xrefs.get(page_index, set()) if xref in names_by_xref}
         removable_image_names: set[str] = set()
-        primary_xref = primary_image_xrefs.get(page_index)
-        if primary_xref is not None and primary_xref in names_by_xref:
-            primary_name = names_by_xref[primary_xref]
-            removable_image_names = page_image_xobject_names(page) - {primary_name}
+        if has_specific_selection:
+            removable_image_names = {
+                names_by_xref[xref]
+                for xref in selected_specific_xrefs
+                if xref in names_by_xref
+            }
             if removable_image_names:
                 non_primary_image_pages += 1
-        if filter_content_watermarks(page, layer_names, footer_image_names, removable_image_names):
+        elif remove_non_primary_images:
+            primary_xref = primary_image_xrefs.get(page_index)
+            if primary_xref is not None and primary_xref in names_by_xref:
+                primary_name = names_by_xref[primary_xref]
+                removable_image_names = page_image_xobject_names(page) - {primary_name}
+                if removable_image_names:
+                    non_primary_image_pages += 1
+        if filter_content_watermarks(page, layer_names, footer_image_names, removable_image_names, options):
             removed_content += 1
         writer.add_page(page)
 
@@ -1432,7 +1702,7 @@ def remove_soft_watermark(input_path: str, output_path: str, password: str, opti
             writer.write(file)
         return non_primary_image_pages
 
-    if remove_watermark_annotations(input_path, output_path, password):
+    if options.get("removeWatermarkAnnots", True) and remove_watermark_annotations(input_path, output_path, password, options):
         return non_primary_image_pages
 
     raise RuntimeError("未发现可安全自动移除的浮水印")
@@ -1803,6 +2073,262 @@ def analyze_watermark_colors(input_path: str, password: str, page_number: int, o
         document.close()
 
 
+def analyze_soft_watermark_targets(input_path: str, password: str, page_number: int, options: dict = None) -> dict:
+    if not os.path.isfile(input_path):
+        raise RuntimeError("文件不存在")
+    reader = open_reader(input_path, password)
+    page_count = len(reader.pages)
+    if page_count == 0:
+        raise RuntimeError("PDF 没有可分析页面")
+    selected_page_idx = max(0, min(int(page_number or 0), page_count - 1))
+    page = reader.pages[selected_page_idx]
+
+    doc = fitz.open(input_path)
+    try:
+        if doc.needs_pass and not doc.authenticate(password or ""):
+            raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+        fitz_page = doc[selected_page_idx]
+
+        layer_names = collect_soft_watermark_properties(reader, [])
+        footer_image_xrefs = collect_repeated_footer_image_xrefs(input_path, password)
+        names_by_xref = page_xobject_names_by_xref(page)
+        footer_image_names = {names_by_xref[xref] for xref in footer_image_xrefs.get(selected_page_idx, set()) if xref in names_by_xref}
+
+        contents = page.get_contents()
+        tiled_text_count = 0
+        large_rotated_count = 0
+        artifact_count = 0
+        layer_count = 0
+
+        if contents is not None:
+            content = ContentStream(contents, page.pdf)
+            low_alpha_states = low_alpha_graphics_states(page)
+            tiled_blocks = collect_tiled_rotated_text_blocks(content, low_alpha_states)
+            if tiled_blocks:
+                for s, e in tiled_blocks:
+                    for opnd, op in content.operations[s : e + 1]:
+                        if operator_name(op) in {"Tj", "TJ"}:
+                            tiled_text_count += 1
+
+            large_blocks = collect_repeated_transparent_text_blocks(content, low_alpha_states)
+            large_rotated_count = len(large_blocks)
+
+            layer_blocks = collect_layer_blocks(content, layer_names)
+            layer_count = len(layer_blocks)
+
+            art_blocks = collect_watermark_artifact_blocks(content)
+            artifact_count = len(art_blocks)
+
+        fitz_blocks = fitz_page.get_text("blocks")
+        text_list = [b[4].strip() for b in fitz_blocks if b[4].strip() and len(b[4].strip()) <= 40]
+        text_counts = Counter(text_list)
+        repeated_samples = [t for t, c in text_counts.items() if c >= 2]
+        sample_str = "、".join(repeated_samples[:2]) if repeated_samples else ""
+
+        raw_images = fitz_page.get_images()
+        image_items = []
+        for img in raw_images:
+            name = img[7] or f"xref{img[0]}"
+            w, h = img[2], img[3]
+            image_items.append(f"{name} ({w}×{h})")
+
+        watermark_annots_count = 0
+        for annot in list(fitz_page.annots() or []):
+            content_str = (annot.info or {}).get("content", "")
+            title_str = (annot.info or {}).get("title", "")
+            annot_type = str(annot.type[1] if annot.type else "")
+            if any(text_matches_hints(v, list(WATERMARK_HINTS)) for v in (content_str, title_str, annot_type)):
+                watermark_annots_count += 1
+
+        tiled_items = []
+        if repeated_samples:
+            for idx, s in enumerate(repeated_samples[:8]):
+                thumb = ""
+                for b in fitz_blocks:
+                    if b[4].strip() == s:
+                        try:
+                            clip = (fitz.Rect(b[0], b[1], b[2], b[3]) + (-6, -4, 6, 4)) & fitz_page.rect
+                            if clip.width > 4 and clip.height > 4:
+                                pix = fitz_page.get_pixmap(clip=clip, dpi=120)
+                                if pix.width > 0 and pix.height > 0:
+                                    thumb = "data:image/png;base64," + base64.b64encode(pix.tobytes("png")).decode("ascii")
+                                    break
+                        except Exception:
+                            pass
+                tiled_items.append({
+                    "id": f"tiled_{idx}",
+                    "title": f"平铺文字样本 #{idx + 1}",
+                    "text": s,
+                    "detail": f"内容：\"{s}\"（重复约 {text_counts[s]} 次）",
+                    "count": text_counts[s],
+                    "pages": [selected_page_idx + 1],
+                    "thumbnail": thumb,
+                })
+        elif tiled_text_count > 0 or large_rotated_count > 0:
+            cnt = tiled_text_count or large_rotated_count
+            tiled_items.append({
+                "id": "tiled_text_blocks",
+                "title": "半透明倾斜旋转文字水印",
+                "text": sample_str or "半透明倾斜文字",
+                "detail": f"检测到约 {cnt} 处半透明倾斜文本水印图元",
+                "count": cnt,
+                "pages": [selected_page_idx + 1],
+            })
+
+        layer_items = []
+        for idx, name in enumerate(sorted(layer_names)):
+            layer_items.append({
+                "id": f"ocg_{name}",
+                "title": f"OCG 分层: {name}",
+                "name": name,
+                "type": "OCG 隐藏图层",
+                "detail": f"图层属性键: {name}",
+                "pages": list(range(1, min(page_count + 1, 6))),
+            })
+        if artifact_count > 0:
+            layer_items.append({
+                "id": "artifact_blocks",
+                "title": "Artifact 水印标记结构",
+                "name": "Artifact",
+                "type": "Artifact 标记",
+                "detail": f"包含 {artifact_count} 处结构化 Artifact 标记",
+                "pages": [selected_page_idx + 1],
+            })
+
+        footer_items = []
+        all_footer_xrefs = set()
+        for p_idx, xrefs in footer_image_xrefs.items():
+            all_footer_xrefs.update(xrefs)
+        for xref in sorted(all_footer_xrefs):
+            pages = [p_idx + 1 for p_idx, xrefs in footer_image_xrefs.items() if xref in xrefs]
+            thumb = ""
+            w, h = 0, 0
+            try:
+                pix = fitz.Pixmap(doc, xref)
+                w, h = pix.width, pix.height
+                if pix.colorspace != fitz.csRGB or pix.n >= 5:
+                    pix = fitz.Pixmap(fitz.csRGB, pix)
+                while max(pix.width, pix.height) > 240:
+                    pix.shrink(1)
+                thumb = "data:image/png;base64," + base64.b64encode(pix.tobytes("png")).decode("ascii")
+            except Exception:
+                pass
+            footer_items.append({
+                "id": str(xref),
+                "xref": xref,
+                "title": f"页脚扫描软件标识 (XRef {xref})",
+                "detail": f"尺寸 {w} × {h} px，出现在第 {', '.join(map(str, pages[:3]))} 页",
+                "thumbnail": thumb,
+                "width": w,
+                "height": h,
+                "pages": pages,
+            })
+
+        annot_items = []
+        for p_idx in range(doc.page_count):
+            p = doc[p_idx]
+            for annot_idx, annot in enumerate(list(p.annots() or [])):
+                content_str = (annot.info or {}).get("content", "")
+                title_str = (annot.info or {}).get("title", "")
+                annot_type = str(annot.type[1] if annot.type else "")
+                if any(text_matches_hints(v, list(WATERMARK_HINTS)) for v in (content_str, title_str, annot_type)):
+                    thumb = ""
+                    try:
+                        rect = annot.rect
+                        if not rect.is_empty and rect.width > 2 and rect.height > 2:
+                            clip = rect + (-4, -4, 4, 4) & p.rect
+                            pix = p.get_pixmap(clip=clip, dpi=120)
+                            if pix.width > 0 and pix.height > 0:
+                                thumb = "data:image/png;base64," + base64.b64encode(pix.tobytes("png")).decode("ascii")
+                    except Exception:
+                        pass
+                    annot_items.append({
+                        "id": f"annot_{p_idx}_{annot_idx}",
+                        "title": title_str or f"{annot_type} 水印",
+                        "type": annot_type,
+                        "text": content_str,
+                        "detail": f"类型: {annot_type}" + (f"，内容: {content_str[:30]}" if content_str else ""),
+                        "pages": [p_idx + 1],
+                        "thumbnail": thumb,
+                    })
+
+        targets = []
+        tiled_detected = len(tiled_items) > 0
+        total_text_wm = sum(i.get("count", 1) for i in tiled_items) if tiled_items else (tiled_text_count or large_rotated_count)
+        sample_hint = f"（文字示例：{sample_str}）" if sample_str else ""
+        tiled_detail = f"检测到约 {total_text_wm} 处平铺倾斜文字{sample_hint}" if tiled_detected else "未检测到平铺倾斜文字"
+        targets.append({
+            "key": "removeTiledText",
+            "name": "平铺半透明文字水印",
+            "detected": tiled_detected,
+            "count": len(tiled_items),
+            "detail": tiled_detail,
+            "safe": True,
+            "default": True,
+            "items": tiled_items,
+        })
+
+        ocg_detected = len(layer_items) > 0
+        ocg_detail = f"检测到 {len(layer_items)} 处分层水印图元" if ocg_detected else "未检测到 OCG 分层或 Artifact 标记"
+        targets.append({
+            "key": "removeOcgLayers",
+            "name": "分层 OCG / Artifact 图层",
+            "detected": ocg_detected,
+            "count": len(layer_items),
+            "detail": ocg_detail,
+            "safe": True,
+            "default": True,
+            "items": layer_items,
+        })
+
+        footer_detected = len(footer_items) > 0
+        footer_detail = f"检测到 {len(footer_items)} 处跨页重复页脚小图" if footer_detected else "未检测到重复页脚软件标识"
+        targets.append({
+            "key": "removeFooterImages",
+            "name": "扫描页脚软件标识",
+            "detected": footer_detected,
+            "count": len(footer_items),
+            "detail": footer_detail,
+            "safe": True,
+            "default": True,
+            "items": footer_items,
+        })
+
+        annots_detected = len(annot_items) > 0
+        annots_detail = f"检测到 {len(annot_items)} 处水印图章/批注" if annots_detected else "未检测到水印批注对象"
+        targets.append({
+            "key": "removeWatermarkAnnots",
+            "name": "注释型水印",
+            "detected": annots_detected,
+            "count": len(annot_items),
+            "detail": annots_detail,
+            "safe": True,
+            "default": True,
+            "items": annot_items,
+        })
+
+        img_count = len(image_items)
+        img_detail = f"包含 {img_count} 张非主体图片（{', '.join(image_items[:2])}），默认保留以防误删公文徽标/条码" if img_count > 0 else "无内嵌图片"
+        targets.append({
+            "key": "removeNonPrimaryImages",
+            "name": "清理非主体图片型水印",
+            "detected": img_count > 0,
+            "count": img_count,
+            "detail": img_detail,
+            "safe": False,
+            "default": False,
+        })
+
+        return {
+            "ok": True,
+            "page": selected_page_idx,
+            "pageCount": page_count,
+            "targets": targets,
+        }
+    finally:
+        doc.close()
+
+
 def relative_difference(first: float, second: float) -> float:
     return abs(first - second) / max(abs(first), abs(second), 1e-9)
 
@@ -1982,7 +2508,7 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
     return native_resolution_pages, total_pages - native_resolution_pages, cleanup_options["dpi"]
 
 
-def inspect_pdf_edit_lock(document: fitz.Document) -> dict:
+def inspect_pdf_edit_lock(document: fitz.Document, input_path: str = None, password: str = None) -> dict:
     perms = int(document.permissions)
     restrictions = []
 
@@ -2002,38 +2528,172 @@ def inspect_pdf_edit_lock(document: fitz.Document) -> dict:
     if (document.is_encrypted or document.needs_pass) and not restrictions:
         restrictions.append("设置了权限密码与加密保护")
 
-    has_sig_lock = False
+    sig_flags = 0
+    try:
+        sig_flags = int(document.get_sigflags() or 0)
+    except Exception:
+        sig_flags = 0
+
+    has_acro_sigflags = False
+    has_perms_lock = False
+    perms_types = []
+    acro_fields_sigs = 0
+
     try:
         catalog_xref = document.pdf_catalog()
         if catalog_xref:
-            catalog_str = document.xref_object(catalog_xref)
-            if "/SigFlags" in catalog_str or "/Perms" in catalog_str:
-                has_sig_lock = True
-                restrictions.append("包含数字签名/只读锁定标记")
+            catalog_obj = document.xref_object(catalog_xref)
+            if "/Perms" in catalog_obj:
+                has_perms_lock = True
+            _, acro_val = document.xref_get_key(catalog_xref, "AcroForm")
+            if acro_val and acro_val != "null":
+                import re
+                m = re.search(r"(\d+)\s+0\s+R", acro_val)
+                if m:
+                    acro_xref = int(m.group(1))
+                    acro_obj = document.xref_object(acro_xref)
+                    if "/SigFlags" in acro_obj:
+                        has_acro_sigflags = True
+                    _, f_val = document.xref_get_key(acro_xref, "Fields")
+                    if f_val:
+                        for fx in re.findall(r"(\d+)\s+0\s+R", f_val):
+                            try:
+                                f_obj = document.xref_object(int(fx))
+                                if "/FT /Sig" in f_obj or "/Type /Sig" in f_obj:
+                                    acro_fields_sigs += 1
+                            except Exception:
+                                pass
+                elif "/SigFlags" in acro_val:
+                    has_acro_sigflags = True
+
+            _, perms_val = document.xref_get_key(catalog_xref, "Perms")
+            if perms_val and perms_val != "null":
+                has_perms_lock = True
+                import re
+                pm = re.search(r"(\d+)\s+0\s+R", perms_val)
+                perms_text = document.xref_object(int(pm.group(1))) if pm else perms_val
+                if "DocMDP" in perms_text:
+                    perms_types.append("DocMDP 认证签名锁定（禁止后续修改）")
+                if "FieldMDP" in perms_text:
+                    perms_types.append("FieldMDP 表单字段签名锁定")
+                if "UR" in perms_text or "UR3" in perms_text:
+                    perms_types.append("UR 扩展权限保护")
     except Exception:
         pass
+
+    sig_count = 0
+    signed_count = 0
+    locked_stamps_count = 0
+    try:
+        for p in document:
+            try:
+                widgets = list(p.widgets())
+            except Exception:
+                widgets = []
+            for w in widgets:
+                if getattr(w, "field_type", None) == getattr(fitz, "PDF_WIDGET_TYPE_SIGNATURE", 6) or getattr(w, "is_signed", False):
+                    sig_count += 1
+                    if getattr(w, "is_signed", False):
+                        signed_count += 1
+
+            try:
+                annots = list(p.annots() or [])
+            except Exception:
+                annots = []
+            for a in annots:
+                a_type = a.type[0] if a.type else None
+                if a_type == getattr(fitz, "PDF_ANNOT_WIDGET", 21):
+                    try:
+                        _, ft_val = document.xref_get_key(a.xref, "FT")
+                        if ft_val == "/Sig":
+                            sig_count += 1
+                    except Exception:
+                        pass
+                elif a_type == getattr(fitz, "PDF_ANNOT_STAMP", 13):
+                    try:
+                        _, lock_val = document.xref_get_key(a.xref, "Lock")
+                        if lock_val and lock_val != "null":
+                            locked_stamps_count += 1
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    pypdf_sigs = 0
+    if input_path and os.path.isfile(input_path):
+        try:
+            reader = open_reader(input_path, password)
+            root = reader.trailer.get("/Root")
+            if root:
+                root_obj = root.get_object() if hasattr(root, "get_object") else root
+                if "/Perms" in root_obj:
+                    has_perms_lock = True
+                acro = root_obj.get("/AcroForm")
+                if acro:
+                    acro_obj = acro.get_object() if hasattr(acro, "get_object") else acro
+                    if hasattr(acro_obj, "get"):
+                        if "/SigFlags" in acro_obj:
+                            has_acro_sigflags = True
+                        fields = acro_obj.get("/Fields") or []
+                        for f_ref in fields:
+                            f = f_ref.get_object() if hasattr(f_ref, "get_object") else f_ref
+                            if is_signature_field(f):
+                                pypdf_sigs += 1
+            for page in reader.pages:
+                annots = page.get("/Annots") or []
+                for annot_ref in annots:
+                    annot = annot_ref.get_object() if hasattr(annot_ref, "get_object") else annot_ref
+                    if is_signature_field(annot):
+                        pypdf_sigs += 1
+        except Exception:
+            pass
 
     screen_annot_count = 0
     try:
         for p in document:
-            for a in p.annots():
+            for a in (p.annots() or []):
                 if is_screen_annotation(document, a):
                     screen_annot_count += 1
     except Exception:
         pass
 
+    total_sigs = max(sig_count, signed_count, acro_fields_sigs, pypdf_sigs)
+
+    if total_sigs > 0:
+        restrictions.append(f"包含 {total_sigs} 处电子签章/数字签名锁定")
+    elif has_perms_lock or has_acro_sigflags or (sig_flags > 0):
+        restrictions.append("包含数字签名/只读锁定标记 (SigFlags/Perms)")
+
+    if perms_types:
+        for pt in perms_types:
+            if pt not in restrictions:
+                restrictions.append(pt)
+
+    if locked_stamps_count > 0:
+        restrictions.append(f"包含 {locked_stamps_count} 处锁定状态的电子印章/图章")
+
     if screen_annot_count > 0:
-        restrictions.append(f"包含 {screen_annot_count} 个 Screen 多媒体注释（将转为普通图片）")
+        restrictions.append(f"包含 {screen_annot_count} 个 Screen 签章注释（将转为普通图片）")
+
+    has_sig_lock = (
+        total_sigs > 0
+        or has_perms_lock
+        or has_acro_sigflags
+        or (sig_flags > 0)
+        or (locked_stamps_count > 0)
+        or (screen_annot_count > 0)
+    )
 
     has_lock = len(restrictions) > 0 or has_sig_lock or document.is_encrypted or (perms not in (-4, 0xFFFFFFFC))
     if has_lock:
-        details = "、".join(restrictions) if restrictions else "设置了权限密码保护"
+        details = "、".join(restrictions) if restrictions else "设置了权限或签章保护"
+        extra_note = "（处理后将保留签章外观并移除数字签名验证锁定）" if has_sig_lock else ""
         return {
             "hasLock": True,
             "canRemove": True,
             "restrictions": restrictions,
             "lockStatus": "locked",
-            "info": f"已检测到编辑锁与权限限制（{details}）。本软件支持 100% 完全去除此编辑锁，处理后将彻底恢复全部编辑、打印与复制权限！",
+            "info": f"已检测到编辑锁与限制（{details}）。本软件支持 100% 完全去除此限制{extra_note}，恢复全部编辑、打印与复制权限！",
         }
     else:
         return {
@@ -2054,7 +2714,7 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
     if mode == "unlock":
         document, page, selected_page = open_pdf_preview_page(input_path, password, page_number)
         try:
-            lock_info = inspect_pdf_edit_lock(document)
+            lock_info = inspect_pdf_edit_lock(document, input_path=input_path, password=password)
             if options.get("convertScreenAnnotations", True):
                 try:
                     convert_screen_annotations_to_images(document)
@@ -2170,9 +2830,20 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
         selected_page = max(0, min(int(page_number or 0), page_count - 1))
 
         layer_names = collect_soft_watermark_properties(reader, [])
+        if options.get("selectedOcgLayers") is not None:
+            layer_names = {n for n in layer_names if n in set(options["selectedOcgLayers"])}
+
         footer_image_xrefs = collect_repeated_footer_image_xrefs(input_path, password)
+        if options.get("selectedFooterImageXrefs") is not None:
+            allowed_footer_set = set(options["selectedFooterImageXrefs"])
+            footer_image_xrefs = {p: {x for x in xrefs if x in allowed_footer_set} for p, xrefs in footer_image_xrefs.items()}
+        elif not options.get("removeFooterImages", True):
+            footer_image_xrefs = {}
+
         remove_non_primary_images = bool(options.get("removeNonPrimaryImages"))
-        primary_image_xrefs = collect_primary_page_image_xrefs(input_path, password) if remove_non_primary_images else {}
+        selected_specific_xrefs = resolve_selected_image_xrefs(input_path, password, options)
+        has_specific_selection = (selected_specific_xrefs is not None)
+        primary_image_xrefs = collect_primary_page_image_xrefs(input_path, password) if (remove_non_primary_images and not has_specific_selection) else {}
 
         writer = PdfWriter()
         removed_content = 0
@@ -2180,11 +2851,18 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
             names_by_xref = page_xobject_names_by_xref(p)
             footer_image_names = {names_by_xref[xref] for xref in footer_image_xrefs.get(p_idx, set()) if xref in names_by_xref}
             removable_image_names = set()
-            primary_xref = primary_image_xrefs.get(p_idx)
-            if primary_xref is not None and primary_xref in names_by_xref:
-                primary_name = names_by_xref[primary_xref]
-                removable_image_names = page_image_xobject_names(p) - {primary_name}
-            if filter_content_watermarks(p, layer_names, footer_image_names, removable_image_names):
+            if has_specific_selection:
+                removable_image_names = {
+                    names_by_xref[xref]
+                    for xref in selected_specific_xrefs
+                    if xref in names_by_xref
+                }
+            elif remove_non_primary_images:
+                primary_xref = primary_image_xrefs.get(p_idx)
+                if primary_xref is not None and primary_xref in names_by_xref:
+                    primary_name = names_by_xref[primary_xref]
+                    removable_image_names = page_image_xobject_names(p) - {primary_name}
+            if filter_content_watermarks(p, layer_names, footer_image_names, removable_image_names, options):
                 removed_content += 1
             writer.add_page(p)
 
@@ -2223,14 +2901,20 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
             if doc.needs_pass and not doc.authenticate(password or ""):
                 raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
             removed_annots = 0
-            for p in doc:
-                for annot in list(p.annots() or []):
-                    content = (annot.info or {}).get("content", "")
-                    title = (annot.info or {}).get("title", "")
-                    annot_type = str(annot.type[1] if annot.type else "")
-                    if any(text_matches_hints(value, list(WATERMARK_HINTS)) for value in (content, title, annot_type)):
-                        p.delete_annot(annot)
-                        removed_annots += 1
+            if options.get("removeWatermarkAnnots", True):
+                selected_annot_ids = options.get("selectedWatermarkAnnotIds")
+                selected_annot_set = set(selected_annot_ids) if selected_annot_ids is not None else None
+                for p_idx, p in enumerate(doc):
+                    for annot_idx, annot in enumerate(list(p.annots() or [])):
+                        annot_id = f"annot_{p_idx}_{annot_idx}"
+                        if selected_annot_set is not None and annot_id not in selected_annot_set:
+                            continue
+                        content = (annot.info or {}).get("content", "")
+                        title = (annot.info or {}).get("title", "")
+                        annot_type = str(annot.type[1] if annot.type else "")
+                        if any(text_matches_hints(value, list(WATERMARK_HINTS)) for value in (content, title, annot_type)):
+                            p.delete_annot(annot)
+                            removed_annots += 1
             page = doc[selected_page]
             page_pixels = page.rect.width * page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
             render_scale = PDF_PREVIEW_DISPLAY_SCALE
@@ -2388,6 +3072,21 @@ def run(payload, progress_callback=None, input_callback=None):
             options.get("sourcePassword", ""),
             payload.get("page", 0),
             options,
+        )
+    if mode == "analyze-soft-watermark-targets":
+        options = payload.get("options") or {}
+        return analyze_soft_watermark_targets(
+            payload.get("file") or "",
+            options.get("sourcePassword", ""),
+            payload.get("page", 0),
+            options,
+        )
+    if mode == "extract-non-primary-images":
+        options = payload.get("options") or {}
+        return extract_non_primary_images(
+            payload.get("file") or "",
+            options.get("sourcePassword", ""),
+            payload.get("page", 0),
         )
     if mode == "preview-effect":
         options = payload.get("options") or {}

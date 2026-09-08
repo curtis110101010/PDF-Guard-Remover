@@ -57,6 +57,16 @@ contextBridge.exposeInMainWorld("pdfTool", {
     tolerance,
     quality,
   }),
+  analyzeSoftWatermarkTargets: (file, sourcePassword, page = 0) => ipcRenderer.invoke("pdf:analyze-soft-watermark-targets", {
+    file,
+    sourcePassword,
+    page,
+  }),
+  extractNonPrimaryImages: (file, sourcePassword, page = 0) => ipcRenderer.invoke("pdf:extract-non-primary-images", {
+    file,
+    sourcePassword,
+    page,
+  }),
   previewPdfEffect: (file, sourcePassword, page, processMode, options) => ipcRenderer.invoke("pdf:preview-effect", {
     file,
     sourcePassword,
