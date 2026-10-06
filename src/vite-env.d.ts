@@ -25,6 +25,9 @@ interface PdfProcessPayload {
   options: {
     sourcePassword?: string;
     sourcePasswords?: Record<string, string>;
+    preserveDirStructure?: boolean;
+    replaceOriginal?: boolean;
+    appendSuffix?: boolean;
     convertScreenAnnotations?: boolean;
     removeTiledText?: boolean;
     removeLargeRotatedText?: boolean;
@@ -36,6 +39,7 @@ interface PdfProcessPayload {
     removeImageXrefs?: number[];
     removeImageHashes?: string[];
     selectedFooterImageXrefs?: number[];
+    selectedEdgeVectorIds?: string[];
     selectedOcgLayers?: string[];
     selectedWatermarkAnnotIds?: string[];
     selectedTiledTextIds?: string[];
@@ -73,6 +77,8 @@ interface ActivationState {
   trialLimit: number;
   trialUsed: number;
   trialRemaining: number;
+  licensedAt?: string;
+  licenseKey?: string;
   blacklisted?: boolean;
   blacklistCheckedAt?: number;
   blacklistSource?: "none" | "network" | "error";
@@ -267,6 +273,7 @@ interface Window {
     notifyStartupReady: () => void;
     getActivationState: () => Promise<ActivationState>;
     activateLicense: (licenseKey: string) => Promise<ActivationResponse>;
+    readClipboard?: () => Promise<string>;
     onActivationStateChanged: (callback: (payload: ActivationState) => void) => () => void;
     getUpdateMetadata: (force?: boolean) => Promise<UpdateMetadataResponse>;
     getAnnouncement: () => Promise<AnnouncementResponse>;

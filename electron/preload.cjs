@@ -31,6 +31,7 @@ contextBridge.exposeInMainWorld("pdfTool", {
   notifyStartupReady: () => ipcRenderer.send("app:startup-ready"),
   getActivationState: () => ipcRenderer.invoke("activation:get-state"),
   activateLicense: (licenseKey) => ipcRenderer.invoke("activation:activate", licenseKey),
+  readClipboard: () => ipcRenderer.invoke("clipboard:read-text"),
   onActivationStateChanged: (callback) => {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on("activation:state-changed", listener);

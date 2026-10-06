@@ -10,6 +10,7 @@ from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
+import uuid
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8")
@@ -88,6 +89,61 @@ def safe_output_path(input_path: str, output_dir: str, suffix: str, reserved_pat
     return str(candidate)
 
 
+def get_output_subfolder_map(files: list[str]) -> dict[str, str]:
+    """Computes a mapping from each input file path to its relative subfolder under output_dir
+
+    when preserving original directory structure.
+    """
+    if not files:
+        return {}
+    abs_files = [os.path.abspath(f) for f in files]
+    parent_dirs = [os.path.dirname(f) for f in abs_files]
+    unique_parents = list(dict.fromkeys(parent_dirs))
+
+    if len(unique_parents) == 1:
+        folder_name = os.path.basename(unique_parents[0]) or "root"
+        return {f: folder_name for f in files}
+
+    try:
+        common_root = os.path.commonpath(parent_dirs)
+        is_drive_root = os.path.splitdrive(common_root)[1] in ("\\", "/", "")
+        subfolder_map = {}
+        for f, p in zip(files, parent_dirs):
+            if is_drive_root:
+                rel = os.path.relpath(p, common_root)
+            else:
+                rel = os.path.relpath(p, common_root)
+                if rel == ".":
+                    rel = os.path.basename(common_root)
+            subfolder_map[f] = rel
+        return subfolder_map
+    except ValueError:
+        # Files span multiple drives (Windows)
+        by_drive = {}
+        for f in files:
+            d, _ = os.path.splitdrive(os.path.abspath(f))
+            by_drive.setdefault(d.upper(), []).append(f)
+        subfolder_map = {}
+        has_name_collision = len(set(os.path.basename(p) for p in parent_dirs)) < len(unique_parents)
+        for drive, drive_files in by_drive.items():
+            d_parents = [os.path.dirname(os.path.abspath(f)) for f in drive_files]
+            d_common = os.path.commonpath(d_parents) if len(d_parents) > 1 else d_parents[0]
+            is_root = os.path.splitdrive(d_common)[1] in ("\\", "/", "")
+            for f in drive_files:
+                p = os.path.dirname(os.path.abspath(f))
+                if is_root:
+                    rel = os.path.relpath(p, d_common)
+                else:
+                    rel = os.path.relpath(p, d_common)
+                    if rel == ".":
+                        rel = os.path.basename(d_common)
+                if has_name_collision:
+                    drive_tag = drive.rstrip(":")
+                    rel = os.path.join(f"Drive_{drive_tag}", rel)
+                subfolder_map[f] = rel
+        return subfolder_map
+
+
 def open_reader(input_path: str, password: str):
     reader = PdfReader(input_path)
     if reader.is_encrypted:
@@ -137,10 +193,21 @@ def signature_appearance_stream(annotation):
 
 
 def is_signature_field(annotation) -> bool:
+    if not hasattr(annotation, "get"):
+        return False
     field_type = inherited_field_value(annotation, "/FT")
     value = inherited_field_value(annotation, "/V")
     value = value.get_object() if hasattr(value, "get_object") else value
-    return field_type == "/Sig" or (hasattr(value, "get") and value.get("/Type") == "/Sig")
+    if field_type == "/Sig" or (hasattr(value, "get") and value.get("/Type") == "/Sig"):
+        return True
+    if annotation.get("/Subtype") == "/Sig":
+        return True
+    lock = annotation.get("/Lock")
+    if lock is not None:
+        lock_obj = lock.get_object() if hasattr(lock, "get_object") else lock
+        if hasattr(lock_obj, "get") and lock_obj.get("/Type") == "/SigFieldLock":
+            return True
+    return False
 
 
 def convert_signature_to_stamp(annotation):
@@ -152,6 +219,8 @@ def convert_signature_to_stamp(annotation):
 def remove_signature_certification(writer: PdfWriter) -> tuple[int, bool]:
     removed_signatures = 0
     certification_removed = "/Perms" in writer._root_object
+    dss_removed = "/DSS" in writer._root_object
+    seen_sig_objs = set()
 
     for page_index, page in enumerate(writer.pages):
         annotations = page.get("/Annots")
@@ -164,6 +233,7 @@ def remove_signature_certification(writer: PdfWriter) -> tuple[int, bool]:
                 kept_annotations.append(annotation_ref)
                 continue
 
+            seen_sig_objs.add(id(annotation))
             removed_signatures += 1
             rectangle = annotation.get("/Rect")
             appearance_stream = signature_appearance_stream(annotation)
@@ -196,30 +266,62 @@ def remove_signature_certification(writer: PdfWriter) -> tuple[int, bool]:
             page.pop(NameObject("/Annots"), None)
 
     acroform_ref = writer._root_object.get("/AcroForm")
+    acroform_modified = False
     if acroform_ref is not None:
         acroform = acroform_ref.get_object()
+
+        def clean_fields_list(fields_list):
+            nonlocal removed_signatures, acroform_modified
+            kept = ArrayObject()
+            for field_ref in fields_list:
+                field_obj = field_ref.get_object()
+                if is_signature_field(field_obj):
+                    acroform_modified = True
+                    if id(field_obj) not in seen_sig_objs:
+                        seen_sig_objs.add(id(field_obj))
+                        removed_signatures += 1
+                    continue
+                kids = field_obj.get("/Kids")
+                if kids:
+                    kids_obj = kids.get_object() if hasattr(kids, "get_object") else kids
+                    cleaned_kids = clean_fields_list(kids_obj)
+                    if len(cleaned_kids) != len(kids_obj):
+                        acroform_modified = True
+                        if cleaned_kids:
+                            field_obj[NameObject("/Kids")] = cleaned_kids
+                        else:
+                            field_obj.pop(NameObject("/Kids"), None)
+                kept.append(field_ref)
+            return kept
+
         fields = acroform.get("/Fields") or []
-        kept_fields = ArrayObject(
-            field_ref
-            for field_ref in fields
-            if not is_signature_field(field_ref.get_object())
-        )
+        fields_obj = fields.get_object() if hasattr(fields, "get_object") else fields
+        kept_fields = clean_fields_list(fields_obj)
+        if len(kept_fields) != len(fields_obj):
+            acroform_modified = True
+
         if kept_fields:
-            acroform[NameObject("/Fields")] = kept_fields
+            if acroform_modified:
+                acroform[NameObject("/Fields")] = kept_fields
             acroform.pop(NameObject("/SigFlags"), None)
         else:
             writer._root_object.pop(NameObject("/AcroForm"), None)
+            acroform_modified = True
 
-    writer._root_object.pop(NameObject("/Perms"), None)
-    return removed_signatures, certification_removed
+    if certification_removed:
+        writer._root_object.pop(NameObject("/Perms"), None)
+    if dss_removed:
+        writer._root_object.pop(NameObject("/DSS"), None)
+
+    return removed_signatures, (certification_removed or dss_removed or acroform_modified)
 
 
 def remove_signature_lock(input_path: str) -> int:
     reader = PdfReader(input_path, strict=False)
     writer = PdfWriter()
     writer.clone_document_from_reader(reader)
-    removed_signatures, certification_removed = remove_signature_certification(writer)
-    if not removed_signatures and not certification_removed:
+    removed_signatures, has_modifications = remove_signature_certification(writer)
+    if not removed_signatures and not has_modifications:
         return 0
 
     input_path_obj = Path(input_path)
@@ -241,7 +343,7 @@ def remove_signature_lock(input_path: str) -> int:
                 os.unlink(temporary_path)
             except FileNotFoundError:
                 pass
-    return removed_signatures
+    return max(removed_signatures, 1 if has_modifications else 0)
 
 
 def is_screen_annotation(document: fitz.Document, annot: fitz.Annot) -> bool:
@@ -1004,6 +1106,147 @@ def collect_pagination_header_vector_watermark_blocks(content, page) -> list[tup
     return []
 
 
+def collect_edge_vector_watermark_details(content, page) -> list[dict]:
+    operations = content.operations
+    try:
+        page_height = float(page.mediabox.height)
+    except Exception:
+        return []
+    bottom_zone = page_height * 0.08
+    top_zone = page_height * 0.92
+
+    blocks: list[dict] = []
+    seen_ids: dict[str, int] = {}
+    index = 0
+    while index < len(operations):
+        operands, operator = operations[index]
+        op = operator_name(operator)
+        if op != "q":
+            index += 1
+            continue
+
+        depth = 1
+        block_end = None
+        for cursor in range(index + 1, len(operations)):
+            c_op = operator_name(operations[cursor][1])
+            if c_op == "q":
+                depth += 1
+            elif c_op == "Q":
+                depth -= 1
+                if depth == 0:
+                    block_end = cursor
+                    break
+        if block_end is None:
+            index += 1
+            continue
+
+        sub_ops = operations[index : block_end + 1]
+        has_text_or_image = False
+        all_points: list[tuple[float, float]] = []
+        fill_count = 0
+        curve_count = 0
+        gray_values: list[float] = []
+
+        for sub_operands, sub_operator in sub_ops:
+            s_op = operator_name(sub_operator)
+            if s_op in {"BT", "Do"}:
+                has_text_or_image = True
+                break
+            g = gray_fill_value(sub_operands, s_op)
+            if g is not None:
+                gray_values.append(g)
+            pts = path_operation_points(sub_operands, s_op)
+            if pts:
+                all_points.extend(pts)
+                if s_op in {"c", "v", "y"}:
+                    curve_count += 1
+            if s_op in {"f", "f*", "B", "B*", "b", "b*"}:
+                fill_count += 1
+
+        if not has_text_or_image and all_points and fill_count >= 10 and curve_count >= 30:
+            ys = [p[1] for p in all_points]
+            xs = [p[0] for p in all_points]
+            min_y, max_y = min(ys), max(ys)
+            min_x, max_x = min(xs), max(xs)
+            is_in_bottom = (max_y <= bottom_zone)
+            is_in_top = (min_y >= top_zone)
+            is_gray = bool(gray_values and all(g >= 0.50 for g in gray_values))
+
+            if (is_in_bottom or is_in_top) and is_gray:
+                avg_gray = sum(gray_values) / len(gray_values) if gray_values else 0.70
+                gray_pct = int(round(avg_gray * 100))
+                zone_str = "bottom" if is_in_bottom else "top"
+                base_id = f"edge_vector_{zone_str}_gray_{gray_pct}"
+                if base_id in seen_ids:
+                    seen_ids[base_id] += 1
+                    edge_id = f"{base_id}_{seen_ids[base_id]}"
+                else:
+                    seen_ids[base_id] = 1
+                    edge_id = base_id
+
+                blocks.append({
+                    "id": edge_id,
+                    "range": (index, block_end),
+                    "bbox_pdf": (min_x, min_y, max_x, max_y),
+                    "gray": round(avg_gray, 2),
+                    "fill_count": fill_count,
+                    "curve_count": curve_count,
+                    "zone": zone_str,
+                    "aliases": {edge_id, f"edge_vector_gray_{gray_pct}", f"edge_vector_{zone_str}", "edge_vector_watermarks"},
+                })
+                index = block_end + 1
+                continue
+        index += 1
+    return blocks
+
+
+def collect_edge_vector_watermark_blocks(
+    content,
+    page,
+    selected_ids: set[str] | list[str] | None = None,
+) -> list[tuple[int, int]]:
+    details = collect_edge_vector_watermark_details(content, page)
+    if selected_ids is None:
+        return [b["range"] for b in details]
+    selected_set = set(selected_ids)
+    return [
+        b["range"]
+        for b in details
+        if b["id"] in selected_set or any(a in selected_set for a in b.get("aliases", set()))
+    ]
+
+
+def generate_edge_vector_thumbnail(pypdf_page, block: dict, all_blocks: list[dict], page_h: float) -> str:
+    try:
+        import copy
+        w = PdfWriter()
+        p_copy = copy.copy(pypdf_page)
+        p_cs = ContentStream(pypdf_page.get_contents(), pypdf_page.pdf)
+        all_ranges = [b["range"] for b in all_blocks]
+        other_ranges = [r for r in all_ranges if r != block["range"]]
+        skip_set = set()
+        for s, e in other_ranges:
+            skip_set.update(range(s, e + 1))
+        for idx, (opnd, op) in enumerate(p_cs.operations):
+            if operator_name(op) == "Do" and opnd and "Xi" in str(opnd[0]):
+                skip_set.add(idx)
+        p_cs.operations = [op for idx, op in enumerate(p_cs.operations) if idx not in skip_set]
+        stream = DecodedStreamObject()
+        stream.set_data(p_cs.get_data())
+        p_copy[NameObject("/Contents")] = stream
+        w.add_page(p_copy)
+        buf = io.BytesIO()
+        w.write(buf)
+        d = fitz.open(stream=buf.getvalue(), filetype="pdf")
+        min_x, min_y, max_x, max_y = block["bbox_pdf"]
+        clip_rect = (fitz.Rect(min_x - 6, page_h - max_y - 4, max_x + 6, page_h - min_y + 4)) & d[0].rect
+        pix = d[0].get_pixmap(clip=clip_rect, dpi=130)
+        d.close()
+        return "data:image/png;base64," + base64.b64encode(pix.tobytes("png")).decode("ascii")
+    except Exception:
+        return ""
+
+
 def collect_transparent_xobject_blocks(content, low_alpha_states: set[str], watermark_xobjects: set[str]) -> list[tuple[int, int]]:
     if not low_alpha_states:
         return []
@@ -1218,6 +1461,56 @@ def remove_xobject_resource_entries(page, names: set[str]):
         key = NameObject(name)
         if key in xobjects:
             del xobjects[key]
+
+
+def form_xobject_internal_low_alpha(xobj, max_alpha: float = 0.35) -> bool:
+    obj = resolved_object(xobj)
+    if str(obj.get("/Subtype", "")) != "/Form":
+        return False
+    resources = resolved_object(obj.get("/Resources") or {})
+    extgstates = resolved_object(resources.get("/ExtGState") or {})
+    if not isinstance(extgstates, dict):
+        return False
+    for _name, state_ref in extgstates.items():
+        state = resolved_object(state_ref)
+        if not isinstance(state, dict):
+            continue
+        for key in ("/ca", "/CA"):
+            if key in state:
+                try:
+                    if float(state[key]) <= max_alpha:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+    return False
+
+
+def collect_transparent_form_xobject_blocks(content, page, max_alpha: float = 0.35) -> tuple[list[tuple[int, int]], set[str]]:
+    resources = resolved_object(page.get("/Resources") or {})
+    xobjects = resolved_object(resources.get("/XObject") or {})
+    if not isinstance(xobjects, dict):
+        return [], set()
+
+    low_alpha_forms: set[str] = set()
+    for name, ref in xobjects.items():
+        if form_xobject_internal_low_alpha(ref, max_alpha=max_alpha):
+            low_alpha_forms.add(str(name))
+
+    if not low_alpha_forms:
+        return [], set()
+
+    blocks: list[tuple[int, int]] = []
+    clean_forms: set[str] = set()
+    operations = content.operations
+    for index, (operands, operator) in enumerate(operations):
+        if operator_name(operator) != "Do" or not operands or str(operands[0]) not in low_alpha_forms:
+            continue
+        name = str(operands[0])
+        start, end = find_xobject_block_bounds(operations, index)
+        blocks.append((start, end))
+        clean_forms.add(name)
+
+    return blocks, clean_forms
 
 
 def is_footer_image_rect(rect, page_rect) -> bool:
@@ -1437,6 +1730,22 @@ def filter_content_watermarks(
     remove_ocg_layers = options.get("removeOcgLayers", True)
     remove_artifacts = options.get("removeArtifacts", True)
     remove_footer_images = options.get("removeFooterImages", True)
+    remove_form_watermarks = options.get("removeFormWatermarks", True)
+    remove_edge_vector_watermarks = options.get("removeEdgeVectorWatermarks", True)
+
+    if not remove_footer_images:
+        remove_edge_vector_watermarks = False
+
+    selected_tiled_text = options.get("selectedTiledTextIds")
+    if selected_tiled_text is not None:
+        if "transparent_form_watermarks" not in selected_tiled_text and "removeTiledText" not in selected_tiled_text:
+            remove_form_watermarks = False
+    if not remove_tiled_text:
+        remove_form_watermarks = False
+
+    selected_edge_vector_ids = options.get("selectedEdgeVectorIds")
+    if selected_edge_vector_ids is not None and len(selected_edge_vector_ids) == 0:
+        remove_edge_vector_watermarks = False
 
     selected_ocg = options.get("selectedOcgLayers")
     if selected_ocg is not None:
@@ -1450,6 +1759,19 @@ def filter_content_watermarks(
     low_alpha_states = low_alpha_graphics_states(page)
     watermark_xobjects = collect_watermark_xobjects(page)
     tiled_form_xobjects = collect_tiled_form_watermark_xobjects(page)
+    transparent_form_blocks: list[tuple[int, int]] = []
+    transparent_form_names: set[str] = set()
+    if remove_form_watermarks:
+        transparent_form_blocks, transparent_form_names = collect_transparent_form_xobject_blocks(content, page)
+
+    edge_vector_blocks: list[tuple[int, int]] = []
+    if remove_edge_vector_watermarks:
+        edge_vector_blocks = collect_edge_vector_watermark_blocks(
+            content,
+            page,
+            selected_ids=selected_edge_vector_ids,
+        )
+
     blocks: list[tuple[int, int]] = []
 
     if remove_ocg_layers and layer_names:
@@ -1464,6 +1786,8 @@ def filter_content_watermarks(
 
     blocks.extend(collect_transparent_xobject_blocks(content, low_alpha_states, watermark_xobjects))
     blocks.extend(collect_named_xobject_blocks(content, tiled_form_xobjects))
+    blocks.extend(transparent_form_blocks)
+    blocks.extend(edge_vector_blocks)
 
     if remove_footer_images and footer_image_names:
         blocks.extend(collect_footer_image_blocks(content, footer_image_names))
@@ -1486,6 +1810,7 @@ def filter_content_watermarks(
     if removable_image_names:
         clean_xobjects.update(removable_image_names)
     clean_xobjects.update(tiled_form_xobjects)
+    clean_xobjects.update(transparent_form_names)
 
     remove_xobject_resource_entries(page, clean_xobjects)
 
@@ -2119,6 +2444,16 @@ def analyze_soft_watermark_targets(input_path: str, password: str, page_number: 
             art_blocks = collect_watermark_artifact_blocks(content)
             artifact_count = len(art_blocks)
 
+            form_blocks, _form_names = collect_transparent_form_xobject_blocks(content, page)
+            form_watermark_count = len(form_blocks)
+
+            edge_vector_details = collect_edge_vector_watermark_details(content, page)
+            edge_vector_count = len(edge_vector_details)
+        else:
+            form_watermark_count = 0
+            edge_vector_details = []
+            edge_vector_count = 0
+
         fitz_blocks = fitz_page.get_text("blocks")
         text_list = [b[4].strip() for b in fitz_blocks if b[4].strip() and len(b[4].strip()) <= 40]
         text_counts = Counter(text_list)
@@ -2175,6 +2510,16 @@ def analyze_soft_watermark_targets(input_path: str, password: str, page_number: 
                 "pages": [selected_page_idx + 1],
             })
 
+        if form_watermark_count > 0:
+            tiled_items.append({
+                "id": "transparent_form_watermarks",
+                "title": "矢量表单浮水印 (Form XObject)",
+                "text": "半透明矢量表单水印",
+                "detail": f"检测到 {form_watermark_count} 处半透明独立矢量表单水印图元",
+                "count": form_watermark_count,
+                "pages": [selected_page_idx + 1],
+            })
+
         layer_items = []
         for idx, name in enumerate(sorted(layer_names)):
             layer_items.append({
@@ -2222,6 +2567,28 @@ def analyze_soft_watermark_targets(input_path: str, password: str, page_number: 
                 "width": w,
                 "height": h,
                 "pages": pages,
+            })
+        for b in edge_vector_details:
+            thumb = generate_edge_vector_thumbnail(page, b, edge_vector_details, float(fitz_page.rect.height))
+            gray_pct = int(round(b["gray"] * 100))
+            is_bottom = b.get("zone") == "bottom"
+            zone_desc = "页脚" if is_bottom else "页眉"
+            if gray_pct == 70:
+                title = f"{zone_desc}边缘版权声明 (灰度 {gray_pct}%)"
+            elif gray_pct == 90:
+                title = f"{zone_desc}边缘网站标识 (灰度 {gray_pct}%)"
+            else:
+                title = f"{zone_desc}边缘矢量水印 (灰度 {gray_pct}%)"
+            detail = f"{zone_desc}灰色矢量文字轮廓 (填充图元: {b['fill_count']}, 曲线: {b['curve_count']})"
+            footer_items.append({
+                "id": b["id"],
+                "xref": 0,
+                "title": title,
+                "detail": detail,
+                "thumbnail": thumb,
+                "width": round(b["bbox_pdf"][2] - b["bbox_pdf"][0]),
+                "height": round(b["bbox_pdf"][3] - b["bbox_pdf"][1]),
+                "pages": list(range(1, doc.page_count + 1)),
             })
 
         annot_items = []
@@ -2282,10 +2649,10 @@ def analyze_soft_watermark_targets(input_path: str, password: str, page_number: 
         })
 
         footer_detected = len(footer_items) > 0
-        footer_detail = f"检测到 {len(footer_items)} 处跨页重复页脚小图" if footer_detected else "未检测到重复页脚软件标识"
+        footer_detail = f"检测到 {len(footer_items)} 处页脚小图/边缘版权标识" if footer_detected else "未检测到重复页脚或边缘版权标识"
         targets.append({
             "key": "removeFooterImages",
-            "name": "扫描页脚软件标识",
+            "name": "扫描页脚/边缘版权标识",
             "detected": footer_detected,
             "count": len(footer_items),
             "detail": footer_detail,
@@ -2954,6 +3321,13 @@ def run_generic_batch(mode, files, output_dir, options, progress_callback, input
     results = [None] * total_files
     jobs = []
     reserved_paths = set()
+    replace_jobs = {}
+
+    replace_original = bool(options.get("replaceOriginal", False))
+    preserve_dir_structure = bool(options.get("preserveDirStructure", False))
+    append_suffix = bool(options.get("appendSuffix", True))
+
+    subfolder_map = get_output_subfolder_map(files) if (preserve_dir_structure and not replace_original) else {}
 
     suffix_map = {
         "watermark": "-watermark-removed",
@@ -2993,8 +3367,16 @@ def run_generic_batch(mode, files, output_dir, options, progress_callback, input
                     skipped=True,
                 )
                 continue
-            suffix = suffix_map.get(mode, "-processed")
-            output_path = safe_output_path(file_path, output_dir, suffix, reserved_paths)
+            if replace_original:
+                source_dir = str(Path(file_path).parent)
+                temp_tag = f".tmp_replace_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+                output_path = safe_output_path(file_path, source_dir, temp_tag, reserved_paths)
+                replace_jobs[output_path] = file_path
+            else:
+                subfolder = subfolder_map.get(file_path, "")
+                target_dir = os.path.join(output_dir, subfolder) if subfolder else output_dir
+                suffix = suffix_map.get(mode, "-processed") if append_suffix else ""
+                output_path = safe_output_path(file_path, target_dir, suffix, reserved_paths)
             jobs.append((index, file_path, output_path, source_password))
         except Exception as exc:
             emit_result(index, Result(file_path, False, "", str(exc)).__dict__)
@@ -3006,35 +3388,66 @@ def run_generic_batch(mode, files, output_dir, options, progress_callback, input
     runner = job_fn_map[mode]
     next_job = 0
     active = {}
-    with ProcessPoolExecutor(max_workers=concurrency) as executor:
-        while next_job < len(jobs) or active:
-            while next_job < len(jobs) and len(active) < concurrency:
-                index, file_path, output_path, source_password = jobs[next_job]
-                future = executor.submit(
-                    runner,
-                    file_path,
-                    output_path,
-                    source_password,
-                    options,
-                )
-                active[future] = (index, file_path)
-                next_job += 1
-                if progress_callback:
-                    progress_callback({
-                        "file": file_path,
-                        "status": "processing",
-                        "index": index,
-                        "total": total_files,
-                    })
+    try:
+        with ProcessPoolExecutor(max_workers=concurrency) as executor:
+            while next_job < len(jobs) or active:
+                while next_job < len(jobs) and len(active) < concurrency:
+                    index, file_path, output_path, source_password = jobs[next_job]
+                    future = executor.submit(
+                        runner,
+                        file_path,
+                        output_path,
+                        source_password,
+                        options,
+                    )
+                    active[future] = (index, file_path, output_path)
+                    next_job += 1
+                    if progress_callback:
+                        progress_callback({
+                            "file": file_path,
+                            "status": "processing",
+                            "index": index,
+                            "total": total_files,
+                        })
 
-            completed, _ = wait(active, return_when=FIRST_COMPLETED)
-            for future in completed:
-                index, file_path = active.pop(future)
-                try:
-                    item = future.result()
-                except Exception as exc:
-                    item = Result(file_path, False, "", str(exc)).__dict__
-                emit_result(index, item)
+                completed, _ = wait(active, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    index, file_path, output_path = active.pop(future)
+                    try:
+                        item = future.result()
+                    except Exception as exc:
+                        item = Result(file_path, False, "", str(exc)).__dict__
+
+                    if replace_original and output_path in replace_jobs:
+                        orig_path = replace_jobs[output_path]
+                        if item.get("ok"):
+                            try:
+                                os.replace(output_path, orig_path)
+                                item["output"] = orig_path
+                            except Exception as replace_err:
+                                item["ok"] = False
+                                item["message"] = f"替换原文件失败：{replace_err}"
+                                if os.path.exists(output_path):
+                                    try:
+                                        os.unlink(output_path)
+                                    except Exception:
+                                        pass
+                        else:
+                            if os.path.exists(output_path):
+                                try:
+                                    os.unlink(output_path)
+                                except Exception:
+                                    pass
+
+                    emit_result(index, item)
+    finally:
+        if replace_original:
+            for temp_path in replace_jobs:
+                if os.path.exists(temp_path):
+                    try:
+                        os.unlink(temp_path)
+                    except Exception:
+                        pass
 
     return {"ok": True, "items": results}
 
@@ -3100,9 +3513,12 @@ def run(payload, progress_callback=None, input_callback=None):
     files = payload.get("files") or []
     output_dir = payload.get("outputDir") or ""
     options = payload.get("options") or {}
+    replace_original = bool(options.get("replaceOriginal", False))
+    preserve_dir_structure = bool(options.get("preserveDirStructure", False))
+    append_suffix = bool(options.get("appendSuffix", True))
     if not files:
         raise RuntimeError("请选择至少一个 PDF 文件")
-    if not output_dir:
+    if not output_dir and not replace_original:
         raise RuntimeError("请选择输出目录")
 
     if mode in ("unlock", "watermark", "annotations"):
@@ -3117,7 +3533,10 @@ def run(payload, progress_callback=None, input_callback=None):
 
     results = []
     total_files = len(files)
+    subfolder_map = get_output_subfolder_map(files) if (preserve_dir_structure and not replace_original) else {}
+    reserved_paths = set()
     for index, file_path in enumerate(files):
+        output = None
         if progress_callback:
             progress_callback({
                 "file": file_path,
@@ -3146,7 +3565,16 @@ def run(payload, progress_callback=None, input_callback=None):
                     })
                 continue
             if mode == "hardWatermark":
-                output = safe_output_path(file_path, output_dir, "-hard-watermark-removed")
+                if replace_original:
+                    source_dir = str(Path(file_path).parent)
+                    temp_tag = f".tmp_replace_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+                    output = safe_output_path(file_path, source_dir, temp_tag, reserved_paths)
+                else:
+                    subfolder = subfolder_map.get(file_path, "")
+                    target_dir = os.path.join(output_dir, subfolder) if subfolder else output_dir
+                    suffix = "-hard-watermark-removed" if append_suffix else ""
+                    output = safe_output_path(file_path, target_dir, suffix, reserved_paths)
+
                 def emit_page_progress(page_number, page_total):
                     if progress_callback:
                         progress_callback({
@@ -3165,6 +3593,12 @@ def run(payload, progress_callback=None, input_callback=None):
                     options,
                     emit_page_progress,
                 )
+                if replace_original:
+                    os.replace(output, file_path)
+                    final_output = file_path
+                else:
+                    final_output = output
+
                 if options.get("hardWatermarkColors"):
                     message = f"已按 {len(options['hardWatermarkColors'])} 个分析色阶清理硬水印"
                 else:
@@ -3173,10 +3607,15 @@ def run(payload, progress_callback=None, input_callback=None):
                     message += f"，{native_resolution_pages} 页保持原图分辨率"
                 if fallback_pages:
                     message += f"，{fallback_pages} 页按 {fallback_dpi} DPI 处理"
-                results.append(Result(file_path, True, output, message).__dict__)
+                results.append(Result(file_path, True, final_output, message).__dict__)
             else:
                 raise RuntimeError("未知处理模式")
         except Exception as exc:
+            if replace_original and output and os.path.exists(output):
+                try:
+                    os.unlink(output)
+                except Exception:
+                    pass
             results.append(Result(file_path, False, "", str(exc)).__dict__)
         if progress_callback:
             item = results[-1]

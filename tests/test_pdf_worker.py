@@ -425,6 +425,16 @@ Q
         self.assertEqual(lock_info.get("lockStatus"), "locked")
         self.assertTrue(any("签名" in r or "SigFlags" in r for r in lock_info.get("restrictions", [])))
 
+        output_pdf = os.path.join(self.temp_dir.name, "unlocked_indirect_acro.pdf")
+        removed_sigs, _ = worker.remove_edit_lock(input_pdf, output_pdf, "")
+        self.assertGreaterEqual(removed_sigs, 1)
+
+        doc_out = fitz.open(output_pdf)
+        out_lock_info = worker.inspect_pdf_edit_lock(doc_out, input_path=output_pdf)
+        self.assertEqual(doc_out.get_sigflags(), -1)
+        doc_out.close()
+        self.assertFalse(out_lock_info.get("hasLock"))
+
     def test_sanitize_content_operations(self):
         # 1. Stray Q underflow when depth == 0 should be discarded
         ops = [
@@ -582,6 +592,147 @@ Q
         self.assertEqual(len(remaining), 1)
         self.assertEqual(remaining[0].info.get("content"), "DO NOT COPY")
         verify_doc.close()
+
+    def test_form_xobject_and_edge_vector_watermark_removal(self):
+        # Create a PDF with Form XObject (internal alpha 0.08) and bottom edge vector drawings
+        test_pdf = os.path.join(self.dir_path, "cnki_style_test.pdf")
+        writer = worker.PdfWriter()
+        page = writer.add_blank_page(width=595, height=842)
+
+        # Create Form XObject with private low-alpha ExtGState
+        from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject, ArrayObject, FloatObject
+        form_xobj = DecodedStreamObject()
+        form_xobj.set_data(b"q /GS1 gs 10 10 m 50 50 l f Q")
+        form_res = DictionaryObject()
+        form_extg = DictionaryObject()
+        gs1 = DictionaryObject()
+        gs1[NameObject("/ca")] = FloatObject(0.08)
+        gs1[NameObject("/CA")] = FloatObject(0.08)
+        form_extg[NameObject("/GS1")] = gs1
+        form_res[NameObject("/ExtGState")] = form_extg
+        form_xobj[NameObject("/Type")] = NameObject("/XObject")
+        form_xobj[NameObject("/Subtype")] = NameObject("/Form")
+        form_xobj[NameObject("/BBox")] = ArrayObject([FloatObject(0), FloatObject(0), FloatObject(100), FloatObject(100)])
+        form_xobj[NameObject("/Resources")] = form_res
+
+        page_res = DictionaryObject()
+        page_xobjs = DictionaryObject()
+        page_xobjs[NameObject("/Xi0")] = form_xobj
+        page_res[NameObject("/XObject")] = page_xobjs
+        page[NameObject("/Resources")] = page_res
+
+        # Page content: text + rotated Form XObject + edge vector drawings at y=25
+        curves_code = " ".join(f"20 20 m 22 25 24 25 26 22 c 28 20 30 20 32 25 c f*" for _ in range(35))
+        content_code = (
+            "BT /F1 12 Tf 100 500 Td (Master Thesis Body Content) Tj ET "
+            "q 0.86603 0.5 -0.5 0.86603 200 200 cm /Xi0 Do Q "
+            f"q 0.7 g 0.7 G n {curves_code} Q"
+        )
+        stream = DecodedStreamObject()
+        stream.set_data(content_code.encode("latin1"))
+        page[NameObject("/Contents")] = stream
+
+        with open(test_pdf, "wb") as f:
+            writer.write(f)
+
+        # Test analyze targets detects it
+        analysis = worker.analyze_soft_watermark_targets(test_pdf, "", 0)
+        tiled_target = next(t for t in analysis["targets"] if t["key"] == "removeTiledText")
+        footer_target = next(t for t in analysis["targets"] if t["key"] == "removeFooterImages")
+        self.assertTrue(any(i.get("id") == "transparent_form_watermarks" for i in tiled_target.get("items", [])))
+        edge_items = [i for i in footer_target.get("items", []) if i.get("id", "").startswith("edge_vector_")]
+        self.assertTrue(len(edge_items) > 0)
+        edge_id = edge_items[0]["id"]
+
+        # Test selective retention: when selectedEdgeVectorIds is empty, edge vector drawings are kept
+        out_keep_pdf = os.path.join(self.dir_path, "cnki_style_keep_edge.pdf")
+        worker.remove_soft_watermark(test_pdf, out_keep_pdf, "", {"selectedEdgeVectorIds": []})
+        doc_keep = fitz.open(out_keep_pdf)
+        self.assertTrue(len(doc_keep[0].get_drawings()) > 0)
+        doc_keep.close()
+
+        # Test removal: default removes both
+        out_pdf = os.path.join(self.dir_path, "cnki_style_cleaned.pdf")
+        ret = worker.remove_soft_watermark(test_pdf, out_pdf, "", {})
+
+        doc = fitz.open(out_pdf)
+        p = doc[0]
+        self.assertEqual(len(p.get_drawings()), 0)
+        self.assertIn("Master Thesis Body Content", p.get_text())
+        doc.close()
+
+    def test_get_output_subfolder_map(self):
+        f1 = os.path.join(self.dir_path, "FolderA", "1.pdf")
+        f2 = os.path.join(self.dir_path, "FolderB", "2.pdf")
+        mapping = worker.get_output_subfolder_map([f1, f2])
+        self.assertEqual(mapping[f1], "FolderA")
+        self.assertEqual(mapping[f2], "FolderB")
+
+        f3 = os.path.join(self.dir_path, "SingleFolder", "3.pdf")
+        f4 = os.path.join(self.dir_path, "SingleFolder", "4.pdf")
+        mapping2 = worker.get_output_subfolder_map([f3, f4])
+        self.assertEqual(mapping2[f3], "SingleFolder")
+        self.assertEqual(mapping2[f4], "SingleFolder")
+
+    def test_export_options_preserve_dir_structure(self):
+        dir_a = os.path.join(self.dir_path, "SrcA")
+        dir_b = os.path.join(self.dir_path, "SrcB")
+        os.makedirs(dir_a, exist_ok=True)
+        os.makedirs(dir_b, exist_ok=True)
+        f1 = self.create_sample_pdf(os.path.join("SrcA", "f1.pdf"))
+        f2 = self.create_sample_pdf(os.path.join("SrcB", "f2.pdf"))
+
+        out_dir = os.path.join(self.dir_path, "ExportRoot")
+        payload = {
+            "mode": "unlock",
+            "files": [f1, f2],
+            "outputDir": out_dir,
+            "options": {
+                "preserveDirStructure": True,
+                "appendSuffix": True,
+            },
+        }
+        res = worker.run(payload)
+        self.assertTrue(res["ok"])
+        out_f1 = res["items"][0]["output"]
+        out_f2 = res["items"][1]["output"]
+        self.assertTrue("SrcA" in out_f1)
+        self.assertTrue("SrcB" in out_f2)
+        self.assertTrue(os.path.exists(out_f1))
+        self.assertTrue(os.path.exists(out_f2))
+
+    def test_export_options_replace_original(self):
+        test_file = self.create_sample_pdf("replace_me.pdf")
+
+        payload = {
+            "mode": "unlock",
+            "files": [test_file],
+            "options": {
+                "replaceOriginal": True,
+            },
+        }
+        res = worker.run(payload)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["items"][0]["output"], test_file)
+        self.assertTrue(os.path.exists(test_file))
+
+    def test_export_options_append_suffix_toggle(self):
+        test_file = self.create_sample_pdf("suffix_test.pdf")
+        out_dir = os.path.join(self.dir_path, "SuffixExport")
+
+        payload = {
+            "mode": "unlock",
+            "files": [test_file],
+            "outputDir": out_dir,
+            "options": {
+                "appendSuffix": False,
+            },
+        }
+        res = worker.run(payload)
+        self.assertTrue(res["ok"])
+        out_path = res["items"][0]["output"]
+        self.assertEqual(os.path.basename(out_path), "suffix_test.pdf")
+        self.assertTrue(os.path.exists(out_path))
 
 
 if __name__ == "__main__":

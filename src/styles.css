@@ -254,11 +254,21 @@ body {
   }
 }
 
+.rainbow-active-button {
+  cursor: pointer;
+  transition: opacity 0.15s ease, background-color 0.15s ease;
+}
+
+.rainbow-active-button:hover {
+  background-color: rgba(255, 255, 255, 0.08) !important;
+}
+
 .rainbow-active-button:disabled {
   opacity: 1;
   background-color: transparent !important;
   --button-bg: transparent !important;
   --button-hover: transparent !important;
+  cursor: default;
 }
 
 .shake-activation-text {

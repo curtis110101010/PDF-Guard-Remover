@@ -9,6 +9,7 @@ import {
   Card,
   Center,
   Checkbox,
+  Collapse,
   Container,
   Divider,
   Group,
@@ -66,6 +67,11 @@ import {
   Type,
   FileImage,
   MessageSquareQuote,
+  AlertTriangle,
+  Camera,
+  FileUp,
+  Sparkles,
+  ClipboardPaste,
 } from "lucide-react";
 import "@mantine/core/styles.css";
 import "@mantine/dropzone/styles.css";
@@ -244,6 +250,11 @@ function App() {
   const [mode, setMode] = useState<ProcessMode>("unlock");
   const [files, setFiles] = useState<string[]>([]);
   const [outputDir, setOutputDir] = useState("");
+  const [preserveDirStructure, setPreserveDirStructure] = useState(false);
+  const [replaceOriginal, setReplaceOriginal] = useState(false);
+  const [appendSuffix, setAppendSuffix] = useState(true);
+  const [exportOptionsOpened, setExportOptionsOpened] = useState(false);
+  const [replaceConfirmOpened, setReplaceConfirmOpened] = useState(false);
   const [sourcePasswords, setSourcePasswords] = useState<Record<string, string>>({});
   const [passwordPromptOpened, setPasswordPromptOpened] = useState(false);
   const [passwordInput, setPasswordInput] = useState("");
@@ -322,6 +333,7 @@ function App() {
     () => import.meta.env.DEV && new URLSearchParams(window.location.search).has("previewActivation"),
   );
   const [machineCodeCopied, setMachineCodeCopied] = useState(false);
+  const [activationKeyPasted, setActivationKeyPasted] = useState(false);
   const [announcementOpened, setAnnouncementOpened] = useState(false);
   const [announcement, setAnnouncement] = useState<AnnouncementResponse | null>(null);
   const [announcementLoading, setAnnouncementLoading] = useState(false);
@@ -353,6 +365,7 @@ function App() {
   const rangeCanvasRef = useRef<HTMLCanvasElement>(null);
   const rangeStartRef = useRef<{ x: number; y: number } | null>(null);
   const sourcePasswordsRef = useRef<Record<string, string>>({});
+  const startupGuideShownRef = useRef(false);
 
   const activeMode = useMemo(() => modes.find((item) => item.value === mode)!, [mode]);
   const closeActivationSuccess = useCallback(() => setActivationSuccessVisible(false), []);
@@ -366,7 +379,7 @@ function App() {
   }, 0) / files.length * 100 : 0;
   const isActivated = Boolean(activationState?.activated);
   const isBlacklisted = Boolean(activationState?.blacklisted);
-  const canRun = files.length > 0 && outputDir.length > 0 && isActivated && !isBlacklisted;
+  const canRun = files.length > 0 && (replaceOriginal || outputDir.length > 0) && isActivated && !isBlacklisted;
   const currentPageColorSelections = colorAnalysisSelections.filter(
     (selection) => selection.file === previewFile && selection.page === previewPage,
   );
@@ -374,7 +387,7 @@ function App() {
     ? activationState?.blacklistReason || "当前设备已被封禁，无法继续处理 PDF"
     : !files.length
     ? "请先选择至少一个 PDF 文件"
-    : !outputDir
+    : !replaceOriginal && !outputDir
       ? "还差一步：请选择输出目录"
       : !isActivated
         ? "未激活版本仅提供右侧任务列表“效果预览”按钮试用，导出保存文件需先激活软件"
@@ -398,6 +411,16 @@ function App() {
     pdfTool.getActivationState().then(setActivationState).catch(() => undefined);
   }, []);
   useEffect(() => pdfTool.onActivationStateChanged(setActivationState), []);
+  useEffect(() => {
+    if (!startupVisible && activationState !== null) {
+      if (!activationState.activated && !activationState.blacklisted) {
+        if (!startupGuideShownRef.current) {
+          startupGuideShownRef.current = true;
+          setTrialGuideOpened(true);
+        }
+      }
+    }
+  }, [startupVisible, activationState]);
   useEffect(() => {
     pdfTool.getUpdateMetadata().then((response) => {
       if (response.ok) setUpdateInfo(response);
@@ -485,6 +508,35 @@ function App() {
     await navigator.clipboard.writeText(activationState.machineCode);
     setMachineCodeCopied(true);
     window.setTimeout(() => setMachineCodeCopied(false), 1600);
+  };
+
+  const pasteActivationKey = async () => {
+    if (activating) return;
+    let text = "";
+    try {
+      if (pdfTool.readClipboard) {
+        text = await pdfTool.readClipboard();
+      } else if (navigator.clipboard?.readText) {
+        text = await navigator.clipboard.readText();
+      }
+    } catch {
+      if (navigator.clipboard?.readText) {
+        try {
+          text = await navigator.clipboard.readText();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const trimmed = (text || "").trim();
+    if (trimmed) {
+      setActivationKey(trimmed);
+      setActivationError("");
+      setActivationKeyPasted(true);
+      window.setTimeout(() => setActivationKeyPasted(false), 1600);
+    } else {
+      setActivationError("剪贴板中未检测到有效内容，请先复制卖家提供的激活密钥");
+    }
   };
 
   const submitActivation = async () => {
@@ -790,6 +842,7 @@ function App() {
       removeImageXrefs?: number[];
       removeImageHashes?: string[];
       selectedFooterImageXrefs?: number[];
+      selectedEdgeVectorIds?: string[];
       selectedOcgLayers?: string[];
       selectedWatermarkAnnotIds?: string[];
       selectedTiledTextIds?: string[];
@@ -815,7 +868,14 @@ function App() {
         selectedTargetItemIds["removeFooterImages"]
           ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
               ? undefined
-              : selectedTargetItemIds["removeFooterImages"].map(Number).filter((n) => !isNaN(n)))
+              : selectedTargetItemIds["removeFooterImages"].map(Number).filter((n) => !isNaN(n) && n > 0))
+          : undefined
+      ),
+      selectedEdgeVectorIds: optionsOverride?.selectedEdgeVectorIds ?? (
+        selectedTargetItemIds["removeFooterImages"]
+          ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
+              ? undefined
+              : selectedTargetItemIds["removeFooterImages"].filter((id) => id.startsWith("edge_vector_")))
           : undefined
       ),
       selectedOcgLayers: optionsOverride?.selectedOcgLayers ?? (
@@ -1070,9 +1130,11 @@ function App() {
     } else if (key === "removeFooterImages") {
       override.removeFooterImages = isEnabled;
       const xrefs = items
-        .filter((i) => selectedIds.includes(i.id) && i.xref != null)
+        .filter((i) => selectedIds.includes(i.id) && i.xref != null && i.xref > 0)
         .map((i) => i.xref!);
       override.selectedFooterImageXrefs = xrefs.length > 0 ? xrefs : undefined;
+      const edgeVectorIds = selectedIds.filter((id) => id.startsWith("edge_vector_"));
+      override.selectedEdgeVectorIds = edgeVectorIds;
     } else if (key === "removeWatermarkAnnots") {
       override.removeWatermarkAnnots = isEnabled;
       override.selectedWatermarkAnnotIds = selectedIds.includes(key) ? undefined : selectedIds;
@@ -1400,7 +1462,16 @@ function App() {
     setColorAnalysisStats(null);
   };
 
-  const run = async () => {
+  const run = () => {
+    if (!canRun || busy) return;
+    if (replaceOriginal) {
+      setReplaceConfirmOpened(true);
+      return;
+    }
+    void executeProcess();
+  };
+
+  const executeProcess = async () => {
     if (!canRun || busy) return;
     setBusy(true);
     setError("");
@@ -1415,9 +1486,12 @@ function App() {
     const response = await pdfTool.process({
       mode,
       files,
-      outputDir,
+      outputDir: replaceOriginal ? "" : outputDir,
       options: {
         sourcePasswords,
+        preserveDirStructure,
+        replaceOriginal,
+        appendSuffix,
         convertScreenAnnotations,
         removeNonPrimaryImages,
         removeImageXrefs: selectedNonPrimaryImageXrefs.length > 0 ? selectedNonPrimaryImageXrefs : undefined,
@@ -1429,7 +1503,12 @@ function App() {
         selectedFooterImageXrefs: selectedTargetItemIds["removeFooterImages"]
           ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
               ? undefined
-              : selectedTargetItemIds["removeFooterImages"].map(Number).filter((n) => !isNaN(n)))
+              : selectedTargetItemIds["removeFooterImages"].map(Number).filter((n) => !isNaN(n) && n > 0))
+          : undefined,
+        selectedEdgeVectorIds: selectedTargetItemIds["removeFooterImages"]
+          ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
+              ? undefined
+              : selectedTargetItemIds["removeFooterImages"].filter((id) => id.startsWith("edge_vector_")))
           : undefined,
         selectedOcgLayers: selectedTargetItemIds["removeOcgLayers"]
           ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers")
@@ -1499,46 +1578,126 @@ function App() {
       <Modal
         opened={activationOpened}
         onClose={() => !activating && setActivationOpened(false)}
-        title="软件激活"
+        title={
+          isActivated && !isBlacklisted ? (
+            <Group gap="xs">
+              <ThemeIcon size={28} radius="md" color="teal" variant="light">
+                <ShieldCheck size={16} />
+              </ThemeIcon>
+              <Text fw={700} size="md">
+                本机授权信息 · 已永久激活
+              </Text>
+            </Group>
+          ) : (
+            "软件激活"
+          )
+        }
         centered
         closeOnClickOutside={!activating}
         closeOnEscape={!activating}
       >
         <Stack gap="sm">
-          <Text size="sm" c="dimmed">
-            将机器码提供给店家，将店家提供的永久激活密钥后粘贴到下方进行激活，激活过程无需联网(一个订单只支持激活一台电脑，一机一码)。
-          </Text>
-          <TextInput
-            label="本机机器码"
-            value={activationState?.machineCode || "正在读取硬件信息..."}
-            readOnly
-            rightSectionWidth={92}
-            rightSection={
-              <Button size="compact-xs" variant="subtle" onClick={() => void copyMachineCode()} disabled={!activationState?.machineCode}>
-                {machineCodeCopied ? "已复制" : "复制机器码"}
-              </Button>
-            }
-          />
-          <Textarea
-            label="永久激活密钥"
-            placeholder="粘贴卖家提供的激活密钥"
-            value={activationKey}
-            onChange={(event) => setActivationKey(event.currentTarget.value)}
-            autosize
-            minRows={3}
-            maxRows={6}
-            error={activationError || undefined}
-            disabled={activating}
-          />
-          <Text size="xs" c="dimmed">
-            软件未激活前不支持导出文件，仅支持预览处理效果；激活后可无限制批量导出。
-          </Text>
-          <Group justify="flex-end">
-            <Button variant="subtle" color="gray" onClick={() => setActivationOpened(false)} disabled={activating}>取消</Button>
-            <Button leftSection={<KeyRound size={16} />} onClick={() => void submitActivation()} loading={activating} disabled={!activationKey.trim()}>
-              验证并永久激活
-            </Button>
-          </Group>
+          {isActivated && !isBlacklisted ? (
+            <>
+              <Alert color="teal" variant="light" icon={<ShieldCheck size={20} />} title="已完成永久激活授权">
+                当前设备已完成永久授权绑定，所有 PDF 批处理及导出功能已全部解锁，支持终身无限制使用。
+              </Alert>
+              <TextInput
+                label="本机机器码"
+                description="当前电脑的唯一硬件识别码"
+                value={activationState?.machineCode || "正在读取硬件信息..."}
+                readOnly
+                rightSectionWidth={92}
+                rightSection={
+                  <Button size="compact-xs" variant="subtle" onClick={() => void copyMachineCode()} disabled={!activationState?.machineCode}>
+                    {machineCodeCopied ? "已复制" : "复制机器码"}
+                  </Button>
+                }
+              />
+              {activationState?.licensedAt && (
+                <Text size="xs" c="dimmed">
+                  激活时间：{new Date(activationState.licensedAt).toLocaleString()}
+                </Text>
+              )}
+              <Group justify="flex-end" pt="xs">
+                <Button variant="light" color="teal" onClick={() => setActivationOpened(false)}>
+                  完成
+                </Button>
+              </Group>
+            </>
+          ) : (
+            <>
+              <Text size="sm" c="dimmed">
+                将机器码提供给店家，将店家提供的永久激活密钥后粘贴到下方进行激活，激活过程无需联网(一个订单只支持激活一台电脑，一机一码)。
+              </Text>
+              <TextInput
+                label="本机机器码"
+                value={activationState?.machineCode || "正在读取硬件信息..."}
+                readOnly
+                rightSectionWidth={92}
+                rightSection={
+                  <Button size="compact-xs" variant="subtle" onClick={() => void copyMachineCode()} disabled={!activationState?.machineCode}>
+                    {machineCodeCopied ? "已复制" : "复制机器码"}
+                  </Button>
+                }
+              />
+              <div>
+                <Group justify="space-between" align="center" mb={4}>
+                  <Text size="sm" fw={500}>
+                    永久激活密钥
+                  </Text>
+                  <Group gap={6}>
+                    {activationKey && (
+                      <Button
+                        size="compact-xs"
+                        variant="subtle"
+                        color="gray"
+                        onClick={() => {
+                          setActivationKey("");
+                          setActivationError("");
+                        }}
+                        disabled={activating}
+                      >
+                        清空
+                      </Button>
+                    )}
+                    <Button
+                      size="compact-xs"
+                      variant="subtle"
+                      color={activationKeyPasted ? "teal" : undefined}
+                      leftSection={<ClipboardPaste size={13} />}
+                      onClick={() => void pasteActivationKey()}
+                      disabled={activating}
+                    >
+                      {activationKeyPasted ? "已粘贴" : "已复制激活码，点击粘贴"}
+                    </Button>
+                  </Group>
+                </Group>
+                <Textarea
+                  placeholder="粘贴卖家提供的激活密钥"
+                  value={activationKey}
+                  onChange={(event) => {
+                    setActivationKey(event.currentTarget.value);
+                    if (activationError) setActivationError("");
+                  }}
+                  autosize
+                  minRows={3}
+                  maxRows={6}
+                  error={activationError || undefined}
+                  disabled={activating}
+                />
+              </div>
+              <Text size="xs" c="dimmed">
+                软件未激活前不支持导出文件，仅支持预览处理效果；激活后可无限制批量导出。
+              </Text>
+              <Group justify="flex-end">
+                <Button variant="subtle" color="gray" onClick={() => setActivationOpened(false)} disabled={activating}>取消</Button>
+                <Button leftSection={<KeyRound size={16} />} onClick={() => void submitActivation()} loading={activating} disabled={!activationKey.trim()}>
+                  验证并永久激活
+                </Button>
+              </Group>
+            </>
+          )}
         </Stack>
       </Modal>
       <Modal
@@ -2280,7 +2439,7 @@ function App() {
                       <Group gap={6} align="center">
                         <Checkbox
                           size="xs"
-                          label="扫描页脚软件标识"
+                          label={target?.name || "扫描页脚/边缘版权标识"}
                           checked={checked}
                           disabled={!softWatermarkCustomTargets || !detected}
                           onChange={(e) => {
@@ -2448,7 +2607,7 @@ function App() {
                 </Text>
               )}
               <Text size="xs" c="dimmed">
-                可自由切换【处理后效果】与【原始文档】进行比对；未激活可无限制预览，激活后支持无限制批量导出。
+                可自由切换【处理后效果】与【原始文档】进行比对；未激活可整体截图或拍照发给淘宝卖家，激活后支持无限制批量导出。
               </Text>
             </Stack>
             <Group gap="xs">
@@ -2844,48 +3003,168 @@ function App() {
       <Modal
         opened={trialGuideOpened}
         onClose={() => setTrialGuideOpened(false)}
-        title="软件未激活提示"
+        title={
+          <Group gap="xs">
+            <ThemeIcon size={28} radius="md" color="teal" variant="light">
+              <Sparkles size={16} />
+            </ThemeIcon>
+            <Text fw={700} size="md">
+              未激活用户 · 预览使用引导
+            </Text>
+          </Group>
+        }
         centered
-        size="md"
+        size="lg"
       >
         <Stack gap="md">
-          <Alert color="yellow" variant="light" icon={<KeyRound size={20} />} title="导出文件需要先激活软件">
-            未激活版本不支持直接导出保存处理后的 PDF 文件。
+          <Alert color="teal" variant="light" icon={<Info size={18} />} title="免费预览 · 满意后再处理">
+            <Text size="sm">
+              欢迎使用 PDF Guard Remover！未激活版本支持<strong>免费使用【效果预览】功能</strong>，您可以实时比对去权限锁、去除水印及清理批注前后的无损效果。请按照以下 <strong>3 个步骤</strong>使用：
+            </Text>
           </Alert>
 
           <Stack gap="xs">
-            <Text size="sm">
-              • <strong>免费预览效果</strong>：您可以在右侧任务列表中，点击任意文件的 <Badge size="xs" color="cyan" variant="light">效果预览</Badge> 按钮，免费查看去权限锁、去水印或清理注释后的实际效果。
-            </Text>
-            <Text size="sm">
-              • <strong>批量导出文件</strong>：激活后将解锁全部导出限制，支持永久无限制批量处理并保存所有 PDF 文件。
-            </Text>
+            <Card withBorder padding="sm" radius="md" style={{ background: "rgba(255, 255, 255, 0.02)" }}>
+              <Group align="flex-start" wrap="nowrap" gap="sm">
+                <ThemeIcon size={32} radius="md" color="blue" variant="light">
+                  <FileUp size={18} />
+                </ThemeIcon>
+                <Stack gap={2} style={{ flex: 1 }}>
+                  <Group gap="xs" align="center">
+                    <Badge size="xs" color="blue" variant="filled">
+                      第 1 步
+                    </Badge>
+                    <Text fw={700} size="sm">
+                      拖入需要处理的 PDF 文件
+                    </Text>
+                  </Group>
+                  <Text size="xs" c="dimmed">
+                    将需要去除编辑锁、去除水印或清理注释的 PDF 文件<strong>直接拖拽</strong>到软件左侧虚线框内，或点击顶部【选择 PDF】批量导入任务列表。
+                  </Text>
+                </Stack>
+              </Group>
+            </Card>
+
+            <Card withBorder padding="sm" radius="md" style={{ background: "rgba(255, 255, 255, 0.02)" }}>
+              <Group align="flex-start" wrap="nowrap" gap="sm">
+                <ThemeIcon size={32} radius="md" color="teal" variant="light">
+                  <Eye size={18} />
+                </ThemeIcon>
+                <Stack gap={2} style={{ flex: 1 }}>
+                  <Group gap="xs" align="center">
+                    <Badge size="xs" color="teal" variant="filled">
+                      第 2 步
+                    </Badge>
+                    <Text fw={700} size="sm">
+                      在右侧任务列表中点击【效果预览】
+                    </Text>
+                  </Group>
+                  <Text size="xs" c="dimmed">
+                    在右侧文件列表中找到对应文件，点击其右侧的 <Badge size="xs" color="cyan" variant="light">效果预览</Badge> 按钮，即可打开高清效果比对窗口，实时查看处理前后的去锁/去水印效果（支持翻页与自由缩放）。
+                  </Text>
+                </Stack>
+              </Group>
+            </Card>
+
+            <Card withBorder padding="sm" radius="md" style={{ background: "rgba(255, 255, 255, 0.02)" }}>
+              <Group align="flex-start" wrap="nowrap" gap="sm">
+                <ThemeIcon size={32} radius="md" color="orange" variant="light">
+                  <Camera size={18} />
+                </ThemeIcon>
+                <Stack gap={2} style={{ flex: 1 }}>
+                  <Group gap="xs" align="center">
+                    <Badge size="xs" color="orange" variant="filled">
+                      第 3 步
+                    </Badge>
+                    <Text fw={700} size="sm">
+                      在预览结果页面整体截图或拍照发给淘宝卖家
+                    </Text>
+                  </Group>
+                  <Text size="xs" c="dimmed">
+                    在效果预览窗口中确认去除效果满意后，将<strong>预览结果页面整体截图或拍照</strong>发送给<strong>淘宝卖家</strong>（店铺：大希软件服务），卖家将协助您完成文件导出或提供永久激活授权。
+                  </Text>
+                </Stack>
+              </Group>
+            </Card>
           </Stack>
 
-          <Group justify="flex-end" gap="xs" pt="xs">
-            {files.length > 0 && (
-              <Button
-                variant="light"
-                color="cyan"
-                leftSection={<Eye size={16} />}
-                onClick={() => {
-                  setTrialGuideOpened(false);
-                  openEffectPreviewForFile(files[0]);
-                }}
-              >
-                预览效果
-              </Button>
-            )}
+          <Group justify="space-between" align="center" pt="xs">
             <Button
-              variant="filled"
-              color="teal"
-              leftSection={<KeyRound size={16} />}
+              variant="subtle"
+              color="gray"
+              size="xs"
+              leftSection={<KeyRound size={14} />}
               onClick={() => {
                 setTrialGuideOpened(false);
                 setActivationOpened(true);
               }}
             >
-              去激活软件
+              已有激活码？去激活
+            </Button>
+
+            <Group gap="xs">
+              {files.length > 0 && (
+                <Button
+                  variant="light"
+                  color="cyan"
+                  size="sm"
+                  leftSection={<Eye size={16} />}
+                  onClick={() => {
+                    setTrialGuideOpened(false);
+                    openEffectPreviewForFile(files[0]);
+                  }}
+                >
+                  去预览效果
+                </Button>
+              )}
+              <Button
+                variant="filled"
+                color="teal"
+                size="sm"
+                onClick={() => setTrialGuideOpened(false)}
+              >
+                我知道了，开始体验
+              </Button>
+            </Group>
+          </Group>
+        </Stack>
+      </Modal>
+      <Modal
+        opened={replaceConfirmOpened}
+        onClose={() => setReplaceConfirmOpened(false)}
+        title={
+          <Group gap={8}>
+            <ThemeIcon color="red" variant="light">
+              <AlertTriangle size={18} />
+            </ThemeIcon>
+            <Text fw={700} c="red.7">
+              确认直接替换原文件？
+            </Text>
+          </Group>
+        }
+        centered
+        size="md"
+      >
+        <Stack gap="md">
+          <Alert color="red" icon={<AlertTriangle size={16} />} title="危险操作警告（不可逆）">
+            您已开启<strong>【直接替换原文件（慎选）】</strong>。
+            <br />
+            本次任务包含 <strong>{files.length}</strong> 个 PDF 文件。处理完成后将<strong>直接覆盖并替换源文件</strong>，原始文件内容将无法找回！
+            <br />
+            请务必确认您已提前对原始文件进行妥善备份。
+          </Alert>
+          <Group justify="flex-end" gap="xs">
+            <Button variant="default" onClick={() => setReplaceConfirmOpened(false)}>
+              取消
+            </Button>
+            <Button
+              color="red"
+              onClick={() => {
+                setReplaceConfirmOpened(false);
+                void executeProcess();
+              }}
+            >
+              确认覆盖原文件并开始
             </Button>
           </Group>
         </Stack>
@@ -2957,8 +3236,9 @@ function App() {
                 color={isBlacklisted ? "red" : !activationState?.activated ? "yellow" : "gray"}
                 leftSection={activationState?.activated && !isBlacklisted ? <ShieldCheck size={14} className="rainbow-icon" /> : <KeyRound size={14} />}
                 onClick={() => setActivationOpened(true)}
-                disabled={Boolean(activationState?.activated) || isBlacklisted}
+                disabled={isBlacklisted}
                 className={activationState?.activated && !isBlacklisted ? "rainbow-active-button" : undefined}
+                title={activationState?.activated && !isBlacklisted ? "点击查看本机机器码与授权信息" : undefined}
               >
                 {activationState
                   ? isBlacklisted
@@ -2974,7 +3254,14 @@ function App() {
                 </Badge>
               )}
               {!isBlacklisted && !activationState?.activated && activationState && (
-                <Badge size="sm" variant="light" color="yellow">
+                <Badge
+                  size="sm"
+                  variant="light"
+                  color="yellow"
+                  style={{ cursor: "pointer" }}
+                  onClick={() => setTrialGuideOpened(true)}
+                  title="点击查看未激活用户预览使用引导"
+                >
                   未激活 (预览试用)
                 </Badge>
               )}
@@ -3039,19 +3326,105 @@ function App() {
                     <TextInput label="已选择文件" value={`${files.length} 个 PDF`} readOnly />
                     <TextInput
                       label="输出目录"
-                      value={outputDir}
-                      placeholder="请选择输出目录"
+                      value={replaceOriginal ? "【直接替换原文件模式】无需选择目录" : outputDir}
+                      placeholder={replaceOriginal ? "将直接覆盖原文件" : "请选择输出目录"}
                       readOnly
-                      error={files.length > 0 && !outputDir ? "开始处理前请先选择输出目录" : undefined}
+                      disabled={replaceOriginal}
+                      error={!replaceOriginal && files.length > 0 && !outputDir ? "开始处理前请先选择输出目录" : undefined}
                       rightSection={
-                        <Tooltip label="选择输出目录">
-                          <Button size="compact-sm" variant="subtle" onClick={selectOutput}>
+                        <Tooltip label={replaceOriginal ? "已启用直接替换原文件" : "选择输出目录"}>
+                          <Button size="compact-sm" variant="subtle" onClick={selectOutput} disabled={replaceOriginal}>
                             <FolderOpen size={16} />
                           </Button>
                         </Tooltip>
                       }
                     />
                   </Group>
+
+                  <Paper withBorder p="xs" radius="sm" style={{ backgroundColor: "var(--mantine-color-default-hover)" }}>
+                    <Stack gap={exportOptionsOpened ? 8 : 0}>
+                      <Group
+                        justify="space-between"
+                        align="center"
+                        style={{ cursor: "pointer", userSelect: "none" }}
+                        onClick={() => setExportOptionsOpened((prev) => !prev)}
+                      >
+                        <Group gap={6} align="center">
+                          <Text size="xs" fw={700} c="dimmed">
+                            导出输出选项
+                          </Text>
+                          {replaceOriginal && (
+                            <Badge size="xs" color="red" variant="filled">
+                              直接替换模式
+                            </Badge>
+                          )}
+                          {preserveDirStructure && !replaceOriginal && (
+                            <Badge size="xs" color="blue" variant="light">
+                              按原目录结构
+                            </Badge>
+                          )}
+                          {!appendSuffix && !replaceOriginal && (
+                            <Badge size="xs" color="gray" variant="light">
+                              不加后缀
+                            </Badge>
+                          )}
+                        </Group>
+                        <Group gap={4} align="center">
+                          <Text size="xs" c="dimmed">
+                            {exportOptionsOpened ? "收起" : "展开"}
+                          </Text>
+                          <ChevronDown
+                            size={14}
+                            style={{
+                              transform: exportOptionsOpened ? "rotate(180deg)" : undefined,
+                              transition: "transform 200ms ease",
+                              color: "var(--mantine-color-dimmed)",
+                            }}
+                          />
+                        </Group>
+                      </Group>
+
+                      <Collapse expanded={exportOptionsOpened}>
+                        <Stack gap={8} pt={6}>
+                          <Checkbox
+                            size="xs"
+                            label={
+                              <Group gap={6} align="center">
+                                <Text size="xs" fw={replaceOriginal ? 700 : 500} c={replaceOriginal ? "red.7" : undefined}>
+                                  直接替换原文件
+                                </Text>
+                                <Badge size="xs" color="red" variant="light">
+                                  慎选
+                                </Badge>
+                              </Group>
+                            }
+                            description="处理后直接覆盖替换源文件，不另存到新目录。请确保源文件已做好备份！"
+                            checked={replaceOriginal}
+                            onChange={(event) => setReplaceOriginal(event.currentTarget.checked)}
+                            color="red"
+                          />
+
+                          <Checkbox
+                            size="xs"
+                            label="按原目录结构导出"
+                            description="任务列表文件来自多个文件夹时，在指定目录导出后依然按各自的文件夹名进行归类"
+                            checked={preserveDirStructure}
+                            disabled={replaceOriginal}
+                            onChange={(event) => setPreserveDirStructure(event.currentTarget.checked)}
+                          />
+
+                          <Checkbox
+                            size="xs"
+                            label="导出文件名添加后缀"
+                            description="勾选后输出文件名将自动附带处理标识后缀（如 -unlocked）；取消勾选则保持原文件名"
+                            checked={appendSuffix}
+                            disabled={replaceOriginal}
+                            onChange={(event) => setAppendSuffix(event.currentTarget.checked)}
+                          />
+                        </Stack>
+                      </Collapse>
+                    </Stack>
+                  </Paper>
 
                   <Divider />
 
@@ -3192,8 +3565,8 @@ function App() {
                   <Group justify="space-between">
                     <div>
                       <Title order={3}>任务列表</Title>
-                      <Text size="sm" c="dimmed">
-                        所有输出都会写入新文件，源文件不被覆盖
+                      <Text size="sm" c={replaceOriginal ? "red.7" : "dimmed"} fw={replaceOriginal ? 600 : 400}>
+                        {replaceOriginal ? "⚠️ 已启用直接替换原文件模式，源文件将被直接覆盖" : "所有输出都会写入新文件，源文件不被覆盖"}
                       </Text>
                     </div>
                     <Group gap="xs">

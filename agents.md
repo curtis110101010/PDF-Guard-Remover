@@ -1,3 +1,57 @@
+### 已激活状态支持点击查看本机机器码与授权信息
+
+- 问题：软件处于已永久激活状态时，顶部状态栏的【已永久激活】按钮处于禁用状态（`disabled={true}`），用户无法点击查看或复制本机的机器码与授权信息。
+- 原因：原逻辑直接按 `disabled={Boolean(activationState?.activated) || isBlacklisted}` 禁用了按钮交互；激活模态框内部也只有输入激活码的表单，未针对已激活状态展示机器码与授权卡片。
+- 解决方案：
+  1. 解除按钮禁用与交互增强：将顶部状态栏按钮改为仅在黑名单时禁用（`disabled={isBlacklisted}`），为已永久激活状态提供悬浮微光背景和清晰标题提示（`title="点击查看本机机器码与授权信息"`）；
+  2. 针对已激活状态展示专属授权面板：当 `isActivated` 为 true 时，弹窗标题展示“本机授权信息 · 已永久激活”与盾牌图标；展示永久授权成功 Alert；提供“本机机器码”输入框与【复制机器码】/【已复制】一键复制功能；若有激活时间则展示激活时间；底部提供【完成】按钮关闭。
+- 关键代码：`src/main.tsx` 的顶部激活按钮与 `activationOpened` 模态弹窗；`src/styles.css` 的 `.rainbow-active-button`；`src/vite-env.d.ts` 的 `ActivationState`。
+- 标签：激活、机器码、授权信息、已永久激活、UI/UX
+
+### 软件激活面板一键粘贴激活码与剪贴板读取
+
+- 问题：用户在淘宝获取永久激活密钥后，需要手动在激活输入框内使用快捷键或鼠标右键粘贴，操作不够直观快捷；且在不同系统环境下直接访问剪贴板可能受限于浏览器权限。
+- 原因：原激活模态框仅提供“本机机器码”的复制按钮，激活密钥输入区域为纯文本域，缺少快捷粘贴与清空按钮。
+- 解决方案：
+  1. 主进程与预加载暴露统一剪贴板读取 API：在 `electron/main.cjs` 注册 `clipboard:read-text` IPC 句柄（调用 Electron 原生 `clipboard.readText()`），在 `electron/preload.cjs` 暴露 `readClipboard`，并兜底支持 `navigator.clipboard.readText()`；
+  2. 交互界面增强：在“永久激活密钥”标题右侧增加【已复制激活码，点击粘贴】按钮（带图标，粘贴成功后短暂反馈“已粘贴”并自动去除首尾冗余空白），并提供【清空】按钮；
+  3. 异常与空值提示：剪贴板无有效文本时提示“剪贴板中未检测到有效内容，请先复制卖家提供的激活密钥”，提升用户体验。
+- 关键代码：`electron/main.cjs` 的 `clipboard:read-text`；`electron/preload.cjs` 的 `readClipboard`；`src/vite-env.d.ts`；`src/main.tsx` 的 `pasteActivationKey`、`activationKeyPasted`。
+- 标签：激活、剪贴板、粘贴、Electron、UI/UX
+
+### 未激活用户启动预览使用引导
+
+- 问题：未激活用户在首次打开软件时对试用流程缺乏直观认知，不知道如何使用免费预览功能验证去锁/去水印效果，且无法及时知晓如何联系淘宝卖家完成处理或购买激活。
+- 原因：原界面仅在未激活用户点击“开始处理”导出时弹出一个简单的“软件未激活提示”模态框，缺少启动时的主动触达与清晰的分步指引。
+- 解决方案：
+  1. 启动主动提示：在开屏动画结束后且检测到当前设备处于未激活状态（`!activationState.activated && !activationState.blacklisted`）时，自动触发弹出“未激活用户 · 预览使用引导”模态框，并通过 `startupGuideShownRef` 确保单次会话只自动提示一次不重复打扰；
+  2. 结构化 3 步操作引导：
+     - 步骤 1：拖入需要处理的 PDF 文件（支持直接拖拽至左侧区域或点击“选择 PDF”批量导入）；
+     - 步骤 2：在右侧任务列表中点击【效果预览】（免费查看去权限锁、去水印或清理注释后的高清对比效果）；
+     - 步骤 3：在预览结果页面整体截图或拍照发给淘宝卖家（满意后截屏或拍照发给淘宝“大希软件服务”卖家协助处理或获取完整版）；
+  3. 交互闭环：顶部状态栏“未激活 (预览试用)”标签与未激活点击“开始处理”均可再次随时调出该引导；底部提供“已有激活码？去激活”、“去预览效果”与“我知道了，开始体验”等快捷按钮。
+- 关键代码：`src/main.tsx` 的 `startupGuideShownRef`、启动引导 `useEffect`、`trialGuideOpened` 模态弹窗。
+- 标签：未激活用户、使用引导、效果预览、淘宝卖家、模态框、UI/UX
+
+### 导出目录高级选项（保留原目录结构、直接替换原文件、文件名后缀控制）
+
+- 问题：任务列表来自多个不同目录的文件导出时会被打平至单个输出目录；用户有时希望直接原位覆盖源文件；且导出文件名默认带有模式后缀（如 -unlocked），无法自由选择保持原文件名。
+- 原因：原逻辑统一通过 `safe_output_path(file_path, output_dir, suffix)` 写出到平铺目录并强制添加后缀；未支持在指定输出目录下按各文件来源路径归类，亦未支持原地替换源文件。
+- 解决方案：
+  1. 结构归类：增加 `get_output_subfolder_map`，智能计算多文件来源目录层级与公共祖先路径（兼容同目录归类、同盘多目录归类及跨盘符防冲突归类），在指定导出目录下自动建立子文件夹层级归类导出；
+  2. 直接替换：增加 `replaceOriginal`（标注慎选），处理时先输出到同目录隐藏临时文件，处理成功后通过原子操作 `os.replace` 覆盖原文件，失败或异常时自动清理临时文件确保源文件安全；前端在开始处理时弹出确认模态框防止误触；
+  3. 后缀控制：增加 `appendSuffix` 开关，勾选时追加标识后缀，取消勾选时直接保持原文件名（遇重名通过安全重命名保护）。
+- 关键代码：`scripts/pdf_worker.py` 的 `get_output_subfolder_map`、`run_generic_batch`、`run`；`src/main.tsx` 的导出输出选项面板与 `replaceConfirmOpened` Modal；`tests/test_pdf_worker.py`。
+- 标签：PDF、导出设置、目录结构、直接替换、原子替换、文件名后缀
+
+### 独立 AcroForm 隐藏数字签名未被持久化移除
+
+- 问题：部分带电子签章的 PDF（如保险单、政务凭证）在执行去权限锁后，Adobe Acrobat 依然提示受到数字签名保护无法编辑。
+- 原因：该类文档的签名域位于 `/Root /AcroForm /Fields`（且矩形为 `[0 0 0 0]`），页面未挂载 `/Annots`，根节点亦无显式 `/Perms`。`remove_signature_certification` 仅在页面注释中发现签名时自增计数；在表单树过滤该签名后未计入数量，导致 `remove_signature_lock` 因 `not removed_signatures and not certification_removed` 提前退出，未将剥离签名的修改写回目标文件。
+- 解决方案：完善 `is_signature_field` 识别 `/SigFieldLock` 及 `/Subtype /Sig`；递归清理 `AcroForm` 字段树与子字段 `/Kids`；将表单树移除的签名纳入计数，并在存在表单修改、`/Perms`、`/DSS` 剥离时保证执行文件保存；清理空的 `/AcroForm` 及残余 `/SigFlags`。
+- 关键代码：`scripts/pdf_worker.py` 的 `is_signature_field`、`remove_signature_certification`、`remove_signature_lock`；`tests/test_pdf_worker.py` 的 `test_signature_and_stamp_lock_inspection`。
+- 标签：PDF、数字签名、AcroForm、DocMDP、SigFlags、电子保单、pypdf
+
 ### Python 虚拟环境双轨兼容与纯净打包
 
 - 问题：全局 Python 安装了过多无关第三方库（如 PyTorch、Pandas），导致 PyInstaller 打包臃肿缓慢甚至误包依赖；且不同机器开发环境容易产生库版本冲突。
@@ -743,3 +797,35 @@
   4. 友好提示：效果预览明确输出检测到的签名签章数量及保护类型（如“包含 X 处电子签章/数字签名锁定”、“DocMDP 认证签名锁定”等），并向用户说明“本软件支持 100% 完全解除此限制（处理后将保留签章外观并移除数字签名验证锁定）”。
 - 关键代码：`scripts/pdf_worker.py` 的 `inspect_pdf_edit_lock`、`render_pdf_preview_effect`；`tests/test_pdf_worker.py` 的 `test_signature_and_stamp_lock_inspection`。
 - 标签：PDF、去权限、电子签章、数字签名、DocMDP、SigFlags、AcroForm、效果预览
+
+### 知网 Form XObject 私有透明度与边缘矢量轮廓水印无损清理
+
+- 问题：知网（CNKI）学位论文与期刊 PDF 中的中央倾斜水印（“中国知网 CNKI”）以及底端版权页脚文字无法被常规去浮水印功能识别，提示“未发现可安全自动移除的浮水印”。
+- 原因：
+  1. 中央倾斜水印被封装为独立 Form XObject，文字被完全转曲为贝塞尔矢量线段（无文本字符），且透明度 ExtGState（`/ca 0.08`）被封装在其自身内部的私有 `/Resources /ExtGState` 中，页面顶层并未声明透明度，且调用处采用 `cm` 旋转矩阵直接调用；
+  2. 底部两行版权声明文字（“中国知网 https://www.cnki.net ...”）同样被知网系统全部打散为多达 117 条内联闭合贝塞尔矢量轮廓（Inline Drawings），既不是 Image XObject 图片贴片，也不是 Text 可提取文字，无法通过常规文本或图片页脚规则捕获。
+- 解决方案：
+  1. 穿透私有资源：新增 `form_xobject_internal_low_alpha` 与 `collect_transparent_form_xobject_blocks`，穿透 Form XObject 内部私有资源字典检测低透明度（$\alpha \le 0.35$），并在页面内容流中定位其 `q ... cm ... Do ... Q` 矩阵绘制块予以安全剥离，同步清除 `/Resources /XObject` 孤立引用；
+  2. 极端边缘矢量轮廓过滤：新增 `collect_edge_vector_watermark_blocks`，针对页面顶底极端边缘（$\le 8\%$）内全部由贝塞尔曲线和线段构成的多字闭合填充路径（`fill_count >= 10, curve_count >= 30`）且填充色为中浅灰度（$\ge 0.50$）的独立绘图块进行识别和过滤；
+  3. 协同与防误删：两项规则默认开启并集成到 `filter_content_watermarks` 和 `analyze_soft_watermark_targets` 中，严格限定在极端边缘与低透明度，完全保留内部正文文字、公式以及图表矢量图。
+- 关键代码：`scripts/pdf_worker.py` 的 `form_xobject_internal_low_alpha`、`collect_transparent_form_xobject_blocks`、`collect_edge_vector_watermark_blocks`、`filter_content_watermarks`、`analyze_soft_watermark_targets`；`tests/test_pdf_worker.py` 的 `test_form_xobject_and_edge_vector_watermark_removal`。
+- 标签：PDF、知网、CNKI、Form XObject、矢量水印、私有透明度、边缘矢量页脚、防误删
+
+### 页面边缘多重矢量水印独立切分与隔离缩略图筛选
+
+- 问题：知网等文档的页脚同时存在多处互相重叠的灰色矢量水印（例如灰度 70% 的版权声明和灰度 90% 的知网网址标识），在目标筛选弹窗中原本被合并为单个“边缘矢量版权页脚”卡片，且由于坐标重叠直接截取会出现互相遮挡或无真实缩略图，用户无法针对不同页脚项单独勾选去除或保留。
+- 原因：
+  1. `collect_edge_vector_watermark_blocks` 原本直接返回整个页面所有边缘矢量块的范围集合，未区分各矢量块的灰度、填充特征与独立标识；
+  2. 多条文字在页面垂直投影区域重合，直接按页面 BBox 截取会导致渲染出的缩略图二者重叠；
+  3. 前端与后端之间缺乏传递细粒度边缘矢量目标 ID 的通讯链路。
+- 解决方案：
+  1. 结构化特征提取与确定性 ID：新增 `collect_edge_vector_watermark_details`，为每个独立的 `q...Q` 边缘矢量块提取独立的 `id`（如 `edge_vector_bottom_gray_70`、`edge_vector_bottom_gray_90`）、BBox、灰度、填充图元数与曲线数；
+  2. 纯净隔离缩略图渲染：新增 `generate_edge_vector_thumbnail`，通过内存动态流重写屏蔽其他重合的矢量绘图块与无关 Form XObject，仅高保真渲染目标条目本身的独立清晰缩略图；
+  3. 前后端细粒度解耦联动：
+     - 在 `analyze_soft_watermark_targets` 中将各矢量水印按项拆分放入 `footer_items`，分别生成专属标题（如“页脚边缘版权声明 (灰度 70%)”、“页脚边缘网站标识 (灰度 90%)”）；
+     - `src/vite-env.d.ts` 与 `src/main.tsx` 支持 `selectedEdgeVectorIds`，弹窗勾选时自动提取 `edge_vector_` 前缀的项；
+     - `filter_content_watermarks` 精准匹配并仅过滤被用户勾选的矢量块，未勾选的项完美保留在文档中。
+- 关键代码：`scripts/pdf_worker.py` 的 `collect_edge_vector_watermark_details`、`collect_edge_vector_watermark_blocks`、`generate_edge_vector_thumbnail`、`filter_content_watermarks`、`analyze_soft_watermark_targets`；`src/vite-env.d.ts` 的 `selectedEdgeVectorIds`；`src/main.tsx` 的 `loadEffectPreview`、`applyTargetModalSelection`、`startProcessing`。
+- 标签：PDF、边缘矢量水印、知网、页脚水印、独立缩略图、细粒度筛选、防误删、UI交互
+
+

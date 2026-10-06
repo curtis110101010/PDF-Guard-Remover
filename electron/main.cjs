@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, dialog, ipcMain, shell, net } = require("electron");
+const { app, BrowserWindow, Menu, dialog, ipcMain, shell, net, clipboard } = require("electron");
 const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
@@ -556,6 +556,7 @@ ipcMain.handle("update:metadata", async (_event, force) => getUpdateMetadata(Boo
 ipcMain.handle("announcement:get", getAnnouncement);
 ipcMain.handle("announcement:dismissal:get", getAnnouncementDismissal);
 ipcMain.handle("announcement:dismissal:set", setAnnouncementDismissal);
+ipcMain.handle("clipboard:read-text", () => clipboard.readText());
 
 function parseWorkerResponse(stdout) {
   const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
