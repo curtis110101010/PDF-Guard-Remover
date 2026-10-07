@@ -11,6 +11,9 @@ from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 import uuid
+import shutil
+
+PIPELINE_ORDER = ["unlock", "watermark", "annotations", "hardWatermark"]
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdin.reconfigure(encoding="utf-8")
@@ -1526,6 +1529,121 @@ def is_footer_image_rect(rect, page_rect) -> bool:
     return is_small and is_footer and is_side_logo
 
 
+def is_light_bg_watermark_pixmap(pix) -> bool:
+    if not pix or not pix.colorspace or pix.colorspace.n not in (1, 3):
+        return False
+    if pix.width < 500 or pix.height < 500:
+        return False
+    try:
+        samples = pix.samples
+        if pix.colorspace.n == 1:
+            arr = np.frombuffer(samples, dtype=np.uint8)[::4]
+            min_val = int(arr.min())
+            non_white = float(np.mean(arr < 250))
+        else:
+            arr = np.frombuffer(samples, dtype=np.uint8).reshape(-1, 3)[::4]
+            min_val = int(arr.min())
+            non_white = float(np.mean(np.any(arr < 250, axis=1)))
+        return (0.001 <= non_white <= 0.15 and min_val >= 210)
+    except Exception:
+        return False
+
+
+def collect_background_watermark_image_xrefs(doc_or_path, password: str = "") -> tuple[dict[int, set[int]], dict[int, dict]]:
+    opened_locally = False
+    if isinstance(doc_or_path, fitz.Document):
+        doc = doc_or_path
+    else:
+        doc = fitz.open(doc_or_path)
+        opened_locally = True
+        if doc.needs_pass and password:
+            doc.authenticate(password)
+
+    cache: dict[int, bool] = {}
+    info_by_xref: dict[int, dict] = {}
+    page_xrefs: dict[int, set[int]] = {}
+
+    try:
+        for p_idx, page in enumerate(doc):
+            cur_xrefs: set[int] = set()
+
+            for img in page.get_image_info(xrefs=True):
+                xr = int(img.get("xref") or 0)
+                if xr > 0:
+                    if xr not in cache:
+                        try:
+                            pix = fitz.Pixmap(doc, xr)
+                            cache[xr] = is_light_bg_watermark_pixmap(pix)
+                            if cache[xr]:
+                                info_by_xref[xr] = {
+                                    "xref": xr,
+                                    "width": pix.width,
+                                    "height": pix.height,
+                                    "pages": [],
+                                }
+                        except Exception:
+                            cache[xr] = False
+                    if cache[xr]:
+                        cur_xrefs.add(xr)
+
+            res_str = ""
+            try:
+                res_str = doc.xref_object(page.xref)
+            except Exception:
+                pass
+            if "/Pattern" in res_str:
+                for px_str in re.findall(r"/P\d+\s+(\d+)\s+0\s+R", res_str):
+                    try:
+                        p_obj = doc.xref_object(int(px_str))
+                        for ix_str in re.findall(r"/X\d+\s+(\d+)\s+0\s+R", p_obj):
+                            ixr = int(ix_str)
+                            if ixr not in cache:
+                                try:
+                                    pix = fitz.Pixmap(doc, ixr)
+                                    cache[ixr] = is_light_bg_watermark_pixmap(pix)
+                                    if cache[ixr]:
+                                        info_by_xref[ixr] = {
+                                            "xref": ixr,
+                                            "width": pix.width,
+                                            "height": pix.height,
+                                            "pages": [],
+                                        }
+                                except Exception:
+                                    cache[ixr] = False
+                            if cache[ixr]:
+                                cur_xrefs.add(ixr)
+                    except Exception:
+                        pass
+
+            if cur_xrefs:
+                page_xrefs[p_idx] = cur_xrefs
+                for xr in cur_xrefs:
+                    if xr in info_by_xref:
+                        info_by_xref[xr]["pages"].append(p_idx + 1)
+
+        return page_xrefs, info_by_xref
+    finally:
+        if opened_locally:
+            doc.close()
+
+
+def clean_background_watermark_images_in_doc(doc: fitz.Document, target_xrefs: set[int]) -> int:
+    cleaned_count = 0
+    for xref in target_xrefs:
+        try:
+            w_str = doc.xref_get_key(xref, "Width")[1]
+            h_str = doc.xref_get_key(xref, "Height")[1]
+            if w_str and h_str:
+                w, h = int(w_str), int(h_str)
+                white_bytes = b"\xff" * (w * h * 3)
+                doc.update_stream(xref, white_bytes)
+                doc.xref_set_key(xref, "Filter", "/FlateDecode")
+                cleaned_count += 1
+        except Exception:
+            pass
+    return cleaned_count
+
+
 def metadata_matches_scan_app(metadata: dict) -> bool:
     text = " ".join(str(value) for value in metadata.values() if value).lower()
     return "camscanner" in text or "扫描全能王" in text
@@ -1976,7 +2094,31 @@ def remove_header_footer_text(
 
 
 def remove_soft_watermark(input_path: str, output_path: str, password: str, options: dict) -> int:
-    reader = open_reader(input_path, password)
+    remove_bg_images = options.get("removeBackgroundImages", True)
+    selected_bg_ids = options.get("selectedBackgroundImageIds")
+    bg_page_xrefs, _bg_info = collect_background_watermark_image_xrefs(input_path, password)
+    target_bg_xrefs: set[int] = set()
+    if selected_bg_ids is not None:
+        allowed_bg_set = {int(x) for x in selected_bg_ids if str(x).isdigit() and int(x) > 0}
+        target_bg_xrefs = {x for p, xrefs in bg_page_xrefs.items() for x in xrefs if x in allowed_bg_set}
+    elif remove_bg_images:
+        target_bg_xrefs = {x for p, xrefs in bg_page_xrefs.items() for x in xrefs}
+
+    intermediate_bytes = None
+    if target_bg_xrefs:
+        doc_bg = fitz.open(input_path)
+        try:
+            if doc_bg.needs_pass and password:
+                doc_bg.authenticate(password)
+            clean_background_watermark_images_in_doc(doc_bg, target_bg_xrefs)
+            buf = io.BytesIO()
+            doc_bg.save(buf, garbage=3, deflate=True)
+            intermediate_bytes = buf.getvalue()
+        finally:
+            doc_bg.close()
+
+    reader_source = io.BytesIO(intermediate_bytes) if intermediate_bytes else input_path
+    reader = open_reader(reader_source, password)
     layer_names = collect_soft_watermark_properties(reader, [])
     if options.get("selectedOcgLayers") is not None:
         layer_names = {n for n in layer_names if n in set(options["selectedOcgLayers"])}
@@ -2025,6 +2167,21 @@ def remove_soft_watermark(input_path: str, output_path: str, password: str, opti
     if removed_content:
         with open(output_path, "wb") as file:
             writer.write(file)
+        if options.get("removeWatermarkAnnots", True):
+            try:
+                remove_watermark_annotations(output_path, output_path, password, options)
+            except Exception:
+                pass
+        return non_primary_image_pages
+
+    if intermediate_bytes:
+        with open(output_path, "wb") as file:
+            file.write(intermediate_bytes)
+        if options.get("removeWatermarkAnnots", True):
+            try:
+                remove_watermark_annotations(output_path, output_path, password, options)
+            except Exception:
+                pass
         return non_primary_image_pages
 
     if options.get("removeWatermarkAnnots", True) and remove_watermark_annotations(input_path, output_path, password, options):
@@ -2619,6 +2776,40 @@ def analyze_soft_watermark_targets(input_path: str, password: str, page_number: 
                         "thumbnail": thumb,
                     })
 
+        bg_page_xrefs, bg_info = collect_background_watermark_image_xrefs(doc)
+        bg_image_items = []
+        for xref, info in sorted(bg_info.items()):
+            pages = info.get("pages", [])
+            w = info.get("width", 0)
+            h = info.get("height", 0)
+            thumb = ""
+            try:
+                pix = fitz.Pixmap(doc, xref)
+                while max(pix.width, pix.height) > 200:
+                    pix.shrink(1)
+                arr = np.frombuffer(pix.samples, dtype=np.uint8).copy()
+                if pix.colorspace and pix.colorspace.n == 1:
+                    mask = arr < 252
+                    arr[mask] = np.clip((arr[mask].astype(int) - 230) * 8, 0, 255)
+                elif pix.colorspace and pix.colorspace.n == 3:
+                    arr_rgb = arr.reshape(-1, 3)
+                    mask = np.any(arr_rgb < 252, axis=1)
+                    arr_rgb[mask] = np.clip((arr_rgb[mask].astype(int) - 230) * 8, 0, 255)
+                enhanced_pix = fitz.Pixmap(pix.colorspace, pix.width, pix.height, arr.tobytes(), False)
+                thumb = "data:image/png;base64," + base64.b64encode(enhanced_pix.tobytes("png")).decode("ascii")
+            except Exception:
+                pass
+            bg_image_items.append({
+                "id": str(xref),
+                "xref": xref,
+                "title": f"平铺背景底图水印 (XRef {xref})",
+                "detail": f"尺寸 {w} × {h} px，出现于第 {', '.join(map(str, pages[:3]))} 页{'等' if len(pages)>3 else ''}",
+                "thumbnail": thumb,
+                "width": w,
+                "height": h,
+                "pages": pages,
+            })
+
         targets = []
         tiled_detected = len(tiled_items) > 0
         total_text_wm = sum(i.get("count", 1) for i in tiled_items) if tiled_items else (tiled_text_count or large_rotated_count)
@@ -2633,6 +2824,20 @@ def analyze_soft_watermark_targets(input_path: str, password: str, page_number: 
             "safe": True,
             "default": True,
             "items": tiled_items,
+        })
+
+        bg_detected = len(bg_image_items) > 0
+        bg_pages = sorted(list({p for item in bg_image_items for p in item.get("pages", [])}))
+        bg_detail = f"检测到 {len(bg_image_items)} 处平铺背景底图/底纹水印（浅灰平铺文字，共 {len(bg_pages)} 页）" if bg_detected else "未检测到浅灰平铺背景底图或底纹水印"
+        targets.append({
+            "key": "removeBackgroundImages",
+            "name": "平铺背景底图/底纹水印",
+            "detected": bg_detected,
+            "count": len(bg_image_items),
+            "detail": bg_detail,
+            "safe": True,
+            "default": True,
+            "items": bg_image_items,
         })
 
         ocg_detected = len(layer_items) > 0
@@ -3072,11 +3277,194 @@ def inspect_pdf_edit_lock(document: fitz.Document, input_path: str = None, passw
         }
 
 
+def render_pdf_preview_effect_pipeline(input_path: str, password: str, page_number: int, active_modes: list[str], options: dict):
+    document = fitz.open(input_path)
+    try:
+        if document.needs_pass and not document.authenticate(password or ""):
+            raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+        if document.page_count == 0:
+            raise RuntimeError("PDF 没有可预览页面")
+        selected_page = max(0, min(int(page_number or 0), document.page_count - 1))
+
+        info_parts = []
+        lock_info = None
+
+        if "unlock" in active_modes:
+            lock_info = inspect_pdf_edit_lock(document, input_path=input_path, password=password)
+            if options.get("convertScreenAnnotations", True):
+                try:
+                    convert_screen_annotations_to_images(document)
+                except Exception:
+                    pass
+            if lock_info.get("hasLock"):
+                info_parts.append(f"权限：{lock_info['info']}")
+
+        if "watermark" in active_modes:
+            remove_bg_images = options.get("removeBackgroundImages", True)
+            selected_bg_ids = options.get("selectedBackgroundImageIds")
+            bg_page_xrefs, _bg_info = collect_background_watermark_image_xrefs(document)
+            target_bg_xrefs: set[int] = set()
+            if selected_bg_ids is not None:
+                allowed_bg_set = {int(x) for x in selected_bg_ids if str(x).isdigit() and int(x) > 0}
+                target_bg_xrefs = {x for p, xrefs in bg_page_xrefs.items() for x in xrefs if x in allowed_bg_set}
+            elif remove_bg_images:
+                target_bg_xrefs = {x for p, xrefs in bg_page_xrefs.items() for x in xrefs}
+
+            if target_bg_xrefs:
+                clean_background_watermark_images_in_doc(document, target_bg_xrefs)
+                info_parts.append("软水印：已移除平铺底图/浅色背景水印")
+
+            buf = io.BytesIO()
+            document.save(buf, garbage=3, deflate=True)
+            buf.seek(0)
+            reader = open_reader(buf, "")
+            layer_names = collect_soft_watermark_properties(reader, [])
+            if options.get("selectedOcgLayers") is not None:
+                layer_names = {n for n in layer_names if n in set(options["selectedOcgLayers"])}
+
+            footer_image_xrefs = collect_repeated_footer_image_xrefs(input_path, password)
+            if options.get("selectedFooterImageXrefs") is not None:
+                allowed_footer_set = set(options["selectedFooterImageXrefs"])
+                footer_image_xrefs = {p: {x for x in xrefs if x in allowed_footer_set} for p, xrefs in footer_image_xrefs.items()}
+            elif not options.get("removeFooterImages", True):
+                footer_image_xrefs = {}
+
+            remove_non_primary_images = bool(options.get("removeNonPrimaryImages"))
+            selected_specific_xrefs = resolve_selected_image_xrefs(input_path, password, options)
+            has_specific_selection = (selected_specific_xrefs is not None)
+            primary_image_xrefs = collect_primary_page_image_xrefs(input_path, password) if (remove_non_primary_images and not has_specific_selection) else {}
+
+            writer = PdfWriter()
+            removed_content = 0
+            for p_idx, p in enumerate(reader.pages):
+                names_by_xref = page_xobject_names_by_xref(p)
+                footer_image_names = {names_by_xref[xref] for xref in footer_image_xrefs.get(p_idx, set()) if xref in names_by_xref}
+                removable_image_names = set()
+                if has_specific_selection:
+                    removable_image_names = {
+                        names_by_xref[xref]
+                        for xref in selected_specific_xrefs
+                        if xref in names_by_xref
+                    }
+                elif remove_non_primary_images:
+                    primary_xref = primary_image_xrefs.get(p_idx)
+                    if primary_xref is not None and primary_xref in names_by_xref:
+                        primary_name = names_by_xref[primary_xref]
+                        removable_image_names = page_image_xobject_names(p) - {primary_name}
+                if filter_content_watermarks(p, layer_names, footer_image_names, removable_image_names, options):
+                    removed_content += 1
+                writer.add_page(p)
+
+            if removed_content > 0:
+                buf_out = io.BytesIO()
+                writer.write(buf_out)
+                buf_out.seek(0)
+                document.close()
+                document = fitz.open("pdf", buf_out.read())
+                info_parts.append(f"软水印：已移除 {removed_content} 页浮水印图层/对象")
+
+            if options.get("removeWatermarkAnnots", True):
+                selected_annot_ids = options.get("selectedWatermarkAnnotIds")
+                selected_annot_set = set(selected_annot_ids) if selected_annot_ids is not None else None
+                removed_wm_annots = 0
+                for p_idx, p in enumerate(document):
+                    for annot_idx, annot in enumerate(list(p.annots() or [])):
+                        annot_id = f"annot_{p_idx}_{annot_idx}"
+                        if selected_annot_set is not None and annot_id not in selected_annot_set:
+                            continue
+                        content = (annot.info or {}).get("content", "")
+                        title = (annot.info or {}).get("title", "")
+                        annot_type = str(annot.type[1] if annot.type else "")
+                        if any(text_matches_hints(value, list(WATERMARK_HINTS)) for value in (content, title, annot_type)):
+                            p.delete_annot(annot)
+                            removed_wm_annots += 1
+                if removed_wm_annots > 0:
+                    info_parts.append(f"软水印：已移除 {removed_wm_annots} 个水印注释对象")
+
+        if "annotations" in active_modes:
+            removed_annots = 0
+            for p in document:
+                for annot in list(p.annots() or []):
+                    p.delete_annot(annot)
+                    removed_annots += 1
+
+            clear_header = bool(options.get("clearHeaderText") or options.get("clearHeaderFooterText"))
+            clear_footer = bool(options.get("clearFooterText") or options.get("clearHeaderFooterText"))
+            removed_hf = 0
+            if clear_header or clear_footer:
+                removed_hf = remove_header_footer_text(
+                    document,
+                    clear_header,
+                    clear_footer,
+                    options.get("headerRange"),
+                    options.get("footerRange"),
+                )
+            if removed_annots > 0 or removed_hf > 0:
+                annot_details = []
+                if removed_annots > 0:
+                    annot_details.append(f"{removed_annots} 个批注")
+                if removed_hf > 0:
+                    annot_details.append(f"{removed_hf} 处页眉页脚")
+                info_parts.append(f"注释：已清理 {'，'.join(annot_details)}")
+
+        target_page = document[selected_page]
+        cleanup_options = hard_watermark_options(options) if "hardWatermark" in active_modes else None
+        if "hardWatermark" in active_modes:
+            scale = cleanup_options["dpi"] / 72
+            fallback_matrix = fitz.Matrix(scale, scale)
+            matrix = native_scan_page_matrix(target_page) or fallback_matrix
+            pixmap = target_page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
+            cleaned, removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options)
+            pixmap = cleaned
+            render_scale = matrix.a
+            if removed_pixels > 0:
+                info_parts.append(f"硬水印：已清理 {removed_pixels:,} 个硬水印像素")
+        else:
+            page_pixels = target_page.rect.width * target_page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
+            render_scale = PDF_PREVIEW_DISPLAY_SCALE
+            if page_pixels > PDF_PREVIEW_DISPLAY_MAX_PIXELS:
+                render_scale *= (PDF_PREVIEW_DISPLAY_MAX_PIXELS / page_pixels) ** 0.5
+            pixmap = target_page.get_pixmap(
+                matrix=fitz.Matrix(render_scale, render_scale),
+                alpha=False,
+                colorspace=fitz.csRGB,
+            )
+
+        preview_image = pixmap.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
+        combined_info = "；".join(info_parts) if info_parts else "已生成组合处理预览效果"
+        return {
+            "ok": True,
+            "page": selected_page,
+            "pageCount": document.page_count,
+            "width": pixmap.width,
+            "height": pixmap.height,
+            "renderScale": render_scale,
+            "dataUrl": "data:image/jpeg;base64," + base64.b64encode(preview_image).decode("ascii"),
+            "info": combined_info,
+            "hasLock": lock_info.get("hasLock") if lock_info else False,
+            "canRemove": True,
+            "lockStatus": lock_info.get("lockStatus") if lock_info else "unlocked",
+            "restrictions": lock_info.get("restrictions", []) if lock_info else [],
+        }
+    finally:
+        document.close()
+
+
 def render_pdf_preview_effect(input_path: str, password: str, page_number: int, process_mode: str, options: dict = None):
     if not os.path.isfile(input_path):
         raise RuntimeError("文件不存在")
     options = options or {}
     mode = process_mode or "watermark"
+
+    modes_list = options.get("modes")
+    if (isinstance(modes_list, list) and len(modes_list) > 1) or mode == "pipeline":
+        active_pipeline_modes = [m for m in PIPELINE_ORDER if m in (modes_list or [])]
+        if not active_pipeline_modes and mode == "pipeline":
+            active_pipeline_modes = ["unlock"]
+        if len(active_pipeline_modes) > 1:
+            return render_pdf_preview_effect_pipeline(input_path, password, page_number, active_pipeline_modes, options)
+        elif len(active_pipeline_modes) == 1:
+            mode = active_pipeline_modes[0]
 
     if mode == "unlock":
         document, page, selected_page = open_pdf_preview_page(input_path, password, page_number)
@@ -3190,7 +3578,31 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
             document.close()
 
     elif mode == "watermark":
-        reader = open_reader(input_path, password)
+        remove_bg_images = options.get("removeBackgroundImages", True)
+        selected_bg_ids = options.get("selectedBackgroundImageIds")
+        bg_page_xrefs, _bg_info = collect_background_watermark_image_xrefs(input_path, password)
+        target_bg_xrefs: set[int] = set()
+        if selected_bg_ids is not None:
+            allowed_bg_set = {int(x) for x in selected_bg_ids if str(x).isdigit() and int(x) > 0}
+            target_bg_xrefs = {x for p, xrefs in bg_page_xrefs.items() for x in xrefs if x in allowed_bg_set}
+        elif remove_bg_images:
+            target_bg_xrefs = {x for p, xrefs in bg_page_xrefs.items() for x in xrefs}
+
+        intermediate_bytes = None
+        if target_bg_xrefs:
+            doc_bg = fitz.open(input_path)
+            try:
+                if doc_bg.needs_pass and password:
+                    doc_bg.authenticate(password)
+                clean_background_watermark_images_in_doc(doc_bg, target_bg_xrefs)
+                buf = io.BytesIO()
+                doc_bg.save(buf, garbage=3, deflate=True)
+                intermediate_bytes = buf.getvalue()
+            finally:
+                doc_bg.close()
+
+        reader_source = io.BytesIO(intermediate_bytes) if intermediate_bytes else input_path
+        reader = open_reader(reader_source, password)
         page_count = len(reader.pages)
         if page_count == 0:
             raise RuntimeError("PDF 没有可预览页面")
@@ -3263,6 +3675,33 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
             finally:
                 doc.close()
 
+        if intermediate_bytes:
+            doc = fitz.open("pdf", intermediate_bytes)
+            try:
+                page = doc[selected_page]
+                page_pixels = page.rect.width * page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
+                render_scale = PDF_PREVIEW_DISPLAY_SCALE
+                if page_pixels > PDF_PREVIEW_DISPLAY_MAX_PIXELS:
+                    render_scale *= (PDF_PREVIEW_DISPLAY_MAX_PIXELS / page_pixels) ** 0.5
+                pixmap = page.get_pixmap(
+                    matrix=fitz.Matrix(render_scale, render_scale),
+                    alpha=False,
+                    colorspace=fitz.csRGB,
+                )
+                preview_image = pixmap.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
+                return {
+                    "ok": True,
+                    "page": selected_page,
+                    "pageCount": page_count,
+                    "width": pixmap.width,
+                    "height": pixmap.height,
+                    "renderScale": render_scale,
+                    "dataUrl": "data:image/jpeg;base64," + base64.b64encode(preview_image).decode("ascii"),
+                    "info": "已成功移除平铺背景底图/底纹水印",
+                }
+            finally:
+                doc.close()
+
         doc = fitz.open(input_path)
         try:
             if doc.needs_pass and not doc.authenticate(password or ""):
@@ -3316,6 +3755,256 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
         raise RuntimeError(f"不支持的效果预览模式：{mode}")
 
 
+def run_pipeline_file_job(
+    file_path: str,
+    output_path: str,
+    password: str,
+    options: dict,
+    modes: list[str],
+    page_progress=None,
+) -> dict:
+    options = options or {}
+    active_modes = [m for m in PIPELINE_ORDER if m in modes]
+    if not active_modes:
+        raise RuntimeError("请至少选择一个处理功能")
+
+    is_multi = len(active_modes) > 1
+    step_results = []
+    current_file = file_path
+    current_password = password
+    modified_by_any = False
+
+    with tempfile.TemporaryDirectory(prefix="pdf_pipe_", ignore_cleanup_errors=True) as tmp_dir:
+        for idx, mode in enumerate(active_modes):
+            step_output = os.path.join(tmp_dir, f"step_{idx}.pdf")
+            if mode == "unlock":
+                convert_screens = bool(options.get("convertScreenAnnotations", True))
+                removed_signatures, converted_screens = remove_edit_lock(
+                    current_file, step_output, current_password, convert_screens=convert_screens
+                )
+                current_file = step_output
+                current_password = ""
+                modified_by_any = True
+                details = []
+                if removed_signatures:
+                    details.append("已移除签名锁定")
+                if converted_screens:
+                    details.append(f"转换 {converted_screens} 个 Screen 注释")
+                step_results.append("已解除权限锁" + (f"（{'，'.join(details)}）" if details else ""))
+
+            elif mode == "watermark":
+                try:
+                    non_primary_image_pages = remove_soft_watermark(
+                        current_file, step_output, current_password, options
+                    )
+                    current_file = step_output
+                    modified_by_any = True
+                    msg = "已清理软水印"
+                    if options.get("removeNonPrimaryImages") and non_primary_image_pages:
+                        msg += f"（{non_primary_image_pages} 页已删除非主体图片）"
+                    step_results.append(msg)
+                except RuntimeError as exc:
+                    err_msg = str(exc)
+                    if "未发现可安全自动移除的浮水印" in err_msg:
+                        if not is_multi:
+                            raise
+                    else:
+                        raise
+
+            elif mode == "annotations":
+                try:
+                    removed_annots, removed_hf = remove_all_annotations(
+                        current_file, step_output, current_password, options
+                    )
+                    current_file = step_output
+                    modified_by_any = True
+                    details = []
+                    if removed_annots:
+                        details.append(f"清理 {removed_annots} 个注释")
+                    if removed_hf:
+                        details.append(f"清理 {removed_hf} 处页眉页脚")
+                    step_results.append("，".join(details) if details else "已清理注释")
+                except RuntimeError as exc:
+                    err_msg = str(exc)
+                    if "未发现可清理的 PDF 注释或页眉页脚文字" in err_msg:
+                        if not is_multi:
+                            raise
+                    else:
+                        raise
+
+            elif mode == "hardWatermark":
+                try:
+                    native_pages, fallback_pages, fallback_dpi = remove_hard_watermark(
+                        current_file, step_output, current_password, options, page_progress
+                    )
+                    current_file = step_output
+                    modified_by_any = True
+                    if options.get("hardWatermarkColors"):
+                        msg = f"已按 {len(options['hardWatermarkColors'])} 个分析色阶清理硬水印"
+                    else:
+                        msg = "已清理硬水印"
+                    if native_pages:
+                        msg += f"（{native_pages} 页保持原图分辨率）"
+                    step_results.append(msg)
+                except RuntimeError as exc:
+                    err_msg = str(exc)
+                    if "未发现符合阈值的浅色硬水印像素" in err_msg:
+                        if not is_multi:
+                            raise
+                    else:
+                        raise
+
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        if not modified_by_any or current_file == file_path:
+            shutil.copyfile(file_path, output_path)
+            final_message = "已完成处理（未检测到需要清理的水印或注释）"
+        else:
+            shutil.copyfile(current_file, output_path)
+            final_message = "；".join(step_results) if step_results else "已完成处理"
+
+        return Result(file_path, True, output_path, final_message).__dict__
+
+
+def run_pipeline_batch(modes, files, output_dir, options, progress_callback, input_callback):
+    total_files = len(files)
+    results = [None] * total_files
+    jobs = []
+    reserved_paths = set()
+    replace_jobs = {}
+
+    replace_original = bool(options.get("replaceOriginal", False))
+    preserve_dir_structure = bool(options.get("preserveDirStructure", False))
+    append_suffix = bool(options.get("appendSuffix", True))
+
+    subfolder_map = get_output_subfolder_map(files) if (preserve_dir_structure and not replace_original) else {}
+
+    suffix_map = {
+        "watermark": "-watermark-removed",
+        "annotations": "-annotations-removed",
+        "unlock": "-unlocked",
+        "hardWatermark": "-hard-watermark-removed",
+    }
+    if len(modes) == 1:
+        default_suffix = suffix_map.get(modes[0], "-processed")
+    else:
+        default_suffix = "-processed"
+
+    def emit_result(index, item, skipped=False):
+        results[index] = item
+        if progress_callback:
+            progress_callback({
+                "file": files[index],
+                "status": "completed" if item.get("ok") or skipped else "failed",
+                "index": index,
+                "total": total_files,
+                "item": item,
+            })
+
+    for index, file_path in enumerate(files):
+        try:
+            if not os.path.isfile(file_path):
+                raise RuntimeError("文件不存在")
+            source_password, skipped = resolve_source_password(
+                file_path,
+                source_password_for_file(options, file_path),
+                input_callback,
+            )
+            if skipped:
+                emit_result(
+                    index,
+                    Result(file_path, False, "", "已跳过：需要打开密码").__dict__,
+                    skipped=True,
+                )
+                continue
+            target_output_file = options.get("targetOutputFile")
+            if len(files) == 1 and target_output_file:
+                output_path = str(Path(target_output_file).resolve())
+                Path(os.path.dirname(output_path)).mkdir(parents=True, exist_ok=True)
+            elif replace_original:
+                source_dir = str(Path(file_path).parent)
+                temp_tag = f".tmp_replace_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+                output_path = safe_output_path(file_path, source_dir, temp_tag, reserved_paths)
+                replace_jobs[output_path] = file_path
+            else:
+                subfolder = subfolder_map.get(file_path, "")
+                target_dir = os.path.join(output_dir, subfolder) if subfolder else output_dir
+                suffix = default_suffix if append_suffix else ""
+                output_path = safe_output_path(file_path, target_dir, suffix, reserved_paths)
+            jobs.append((index, file_path, output_path, source_password))
+        except Exception as exc:
+            emit_result(index, Result(file_path, False, "", str(exc)).__dict__)
+
+    if not jobs:
+        return {"ok": True, "items": results}
+
+    concurrency = min(DEFAULT_CONCURRENCY, len(jobs) or 1)
+    next_job = 0
+    active = {}
+    try:
+        with ProcessPoolExecutor(max_workers=concurrency) as executor:
+            while next_job < len(jobs) or active:
+                while next_job < len(jobs) and len(active) < concurrency:
+                    index, file_path, output_path, source_password = jobs[next_job]
+                    future = executor.submit(
+                        run_pipeline_file_job,
+                        file_path,
+                        output_path,
+                        source_password,
+                        options,
+                        modes,
+                    )
+                    active[future] = (index, file_path, output_path)
+                    next_job += 1
+                    if progress_callback:
+                        progress_callback({
+                            "file": file_path,
+                            "status": "processing",
+                            "index": index,
+                            "total": total_files,
+                        })
+
+                completed, _ = wait(active, return_when=FIRST_COMPLETED)
+                for future in completed:
+                    index, file_path, output_path = active.pop(future)
+                    try:
+                        item = future.result()
+                    except Exception as exc:
+                        item = Result(file_path, False, "", str(exc)).__dict__
+
+                    if replace_original and output_path in replace_jobs:
+                        orig_path = replace_jobs[output_path]
+                        if item.get("ok"):
+                            try:
+                                os.replace(output_path, orig_path)
+                                item["output"] = orig_path
+                            except Exception as replace_err:
+                                item["ok"] = False
+                                item["message"] = f"替换原文件失败：{replace_err}"
+                                if os.path.exists(output_path):
+                                    try:
+                                        os.unlink(output_path)
+                                    except Exception:
+                                        pass
+                        else:
+                            if os.path.exists(output_path):
+                                try:
+                                    os.unlink(output_path)
+                                except Exception:
+                                    pass
+
+                    emit_result(index, item)
+    finally:
+        if replace_original:
+            for temp_path in replace_jobs:
+                if os.path.exists(temp_path):
+                    try:
+                        os.unlink(temp_path)
+                    except Exception:
+                        pass
+
+    return {"ok": True, "items": results}
+
+
 def run_generic_batch(mode, files, output_dir, options, progress_callback, input_callback):
     total_files = len(files)
     results = [None] * total_files
@@ -3367,7 +4056,11 @@ def run_generic_batch(mode, files, output_dir, options, progress_callback, input
                     skipped=True,
                 )
                 continue
-            if replace_original:
+            target_output_file = options.get("targetOutputFile")
+            if len(files) == 1 and target_output_file:
+                output_path = str(Path(target_output_file).resolve())
+                Path(os.path.dirname(output_path)).mkdir(parents=True, exist_ok=True)
+            elif replace_original:
                 source_dir = str(Path(file_path).parent)
                 temp_tag = f".tmp_replace_{os.getpid()}_{uuid.uuid4().hex[:6]}"
                 output_path = safe_output_path(file_path, source_dir, temp_tag, reserved_paths)
@@ -3516,10 +4209,23 @@ def run(payload, progress_callback=None, input_callback=None):
     replace_original = bool(options.get("replaceOriginal", False))
     preserve_dir_structure = bool(options.get("preserveDirStructure", False))
     append_suffix = bool(options.get("appendSuffix", True))
+    target_output_file = options.get("targetOutputFile")
     if not files:
         raise RuntimeError("请选择至少一个 PDF 文件")
-    if not output_dir and not replace_original:
+    if not output_dir and not replace_original and not (len(files) == 1 and target_output_file):
         raise RuntimeError("请选择输出目录")
+
+    modes = payload.get("modes")
+    if (modes and isinstance(modes, list) and len(modes) > 0) or mode == "pipeline":
+        pipeline_modes = modes if (modes and isinstance(modes, list) and len(modes) > 0) else (options.get("modes") or ["unlock"])
+        return run_pipeline_batch(
+            pipeline_modes,
+            files,
+            output_dir,
+            options,
+            progress_callback,
+            input_callback,
+        )
 
     if mode in ("unlock", "watermark", "annotations"):
         return run_generic_batch(
@@ -3565,7 +4271,11 @@ def run(payload, progress_callback=None, input_callback=None):
                     })
                 continue
             if mode == "hardWatermark":
-                if replace_original:
+                if len(files) == 1 and target_output_file:
+                    target_dir = os.path.dirname(target_output_file)
+                    Path(target_dir).mkdir(parents=True, exist_ok=True)
+                    output = target_output_file
+                elif replace_original:
                     source_dir = str(Path(file_path).parent)
                     temp_tag = f".tmp_replace_{os.getpid()}_{uuid.uuid4().hex[:6]}"
                     output = safe_output_path(file_path, source_dir, temp_tag, reserved_paths)

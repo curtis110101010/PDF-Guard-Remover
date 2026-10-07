@@ -485,6 +485,60 @@ app.on("activate", () => {
   if (BrowserWindow.getAllWindows().length === 0) createWindow();
 });
 
+function scanPdfFilesRecursively(targetPath, maxDepth = 25) {
+  const results = [];
+  function traverse(currentDir, depth) {
+    if (depth > maxDepth) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+    for (const entry of entries) {
+      const fullPath = path.join(currentDir, entry.name);
+      try {
+        if (entry.isDirectory()) {
+          traverse(fullPath, depth + 1);
+        } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".pdf")) {
+          results.push(fullPath);
+        }
+      } catch {
+        // Skip inaccessible entries
+      }
+    }
+  }
+
+  try {
+    if (!fs.existsSync(targetPath)) return results;
+    const stat = fs.statSync(targetPath);
+    if (stat.isDirectory()) {
+      traverse(targetPath, 0);
+    } else if (stat.isFile() && targetPath.toLowerCase().endsWith(".pdf")) {
+      results.push(targetPath);
+    }
+  } catch {}
+  return results;
+}
+
+function expandPdfPaths(rawPaths) {
+  const allPdfs = [];
+  const seen = new Set();
+  for (const rawPath of rawPaths || []) {
+    if (!rawPath || typeof rawPath !== "string") continue;
+    const found = scanPdfFilesRecursively(rawPath);
+    for (const file of found) {
+      const norm = path.normalize(file).toLowerCase();
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        allPdfs.push(path.normalize(file));
+      }
+    }
+  }
+  return allPdfs;
+}
+
 ipcMain.handle("dialog:select-pdfs", async (event) => {
   const owner = BrowserWindow.fromWebContents(event.sender);
   const options = {
@@ -507,6 +561,62 @@ ipcMain.handle("dialog:select-pdfs", async (event) => {
   }
 });
 
+ipcMain.handle("dialog:select-pdf-folders", async (event) => {
+  const owner = BrowserWindow.fromWebContents(event.sender);
+  const options = {
+    title: "选择包含 PDF 文件的文件夹",
+    properties: ["openDirectory", "multiSelections"],
+  };
+  appendLog("dialog:select-pdf-folders:start", { hasOwner: Boolean(owner) });
+  try {
+    const result = owner
+      ? await dialog.showOpenDialog(owner, options)
+      : await dialog.showOpenDialog(options);
+    if (result.canceled || !result.filePaths.length) {
+      return { canceled: true, files: [], folderCount: 0 };
+    }
+    const files = expandPdfPaths(result.filePaths);
+    appendLog("dialog:select-pdf-folders:close", {
+      canceled: false,
+      folderCount: result.filePaths.length,
+      fileCount: files.length,
+    });
+    return {
+      canceled: false,
+      files,
+      folderCount: result.filePaths.length,
+    };
+  } catch (error) {
+    appendLog("dialog:select-pdf-folders:error", { message: error.message });
+    throw error;
+  }
+});
+
+ipcMain.handle("pdf:expand-paths", async (_event, paths) => {
+  return expandPdfPaths(paths);
+});
+
+ipcMain.handle("dialog:save-pdf", async (event, defaultName = "output.pdf") => {
+  const owner = BrowserWindow.fromWebContents(event.sender);
+  const options = {
+    title: "导出 PDF 文件",
+    defaultPath: defaultName,
+    filters: [{ name: "PDF 文件 (*.pdf)", extensions: ["pdf"] }],
+  };
+  try {
+    const result = owner
+      ? await dialog.showSaveDialog(owner, options)
+      : await dialog.showSaveDialog(options);
+    return {
+      canceled: result.canceled,
+      filePath: result.canceled ? undefined : result.filePath,
+    };
+  } catch (error) {
+    appendLog("dialog:save-pdf:error", { message: error.message });
+    throw error;
+  }
+});
+
 ipcMain.handle("dialog:select-folder", async () => {
   const result = await dialog.showOpenDialog({ properties: ["openDirectory", "createDirectory"] });
   return result.canceled ? "" : result.filePaths[0];
@@ -514,6 +624,14 @@ ipcMain.handle("dialog:select-folder", async () => {
 
 ipcMain.handle("shell:open-path", async (_event, targetPath) => {
   if (targetPath && fs.existsSync(targetPath)) await shell.openPath(targetPath);
+});
+
+ipcMain.handle("shell:show-item-in-folder", async (_event, targetPath) => {
+  if (targetPath && fs.existsSync(targetPath)) {
+    shell.showItemInFolder(targetPath);
+    return { ok: true };
+  }
+  return { ok: false, message: "文件不存在" };
 });
 
 ipcMain.handle("shell:open-external", async (_event, targetUrl) => {

@@ -72,6 +72,10 @@ import {
   FileUp,
   Sparkles,
   ClipboardPaste,
+  FolderTree,
+  ExternalLink,
+  Download,
+  FolderSearch,
 } from "lucide-react";
 import "@mantine/core/styles.css";
 import "@mantine/dropzone/styles.css";
@@ -98,6 +102,7 @@ const modes = [
     label: "去权限锁",
     title: "批量去除 PDF 权限限制",
     description: "无损去除文档编辑修改、打印限制及签名签章锁定。不支持去除打开密码，若文件有打开密码，处理时会提示用户输入。",
+    shortDesc: "解除编辑修改、打印限制及签名锁定",
     icon: UnlockKeyhole,
   },
   {
@@ -105,30 +110,53 @@ const modes = [
     label: "去软水印",
     title: "批量清理软水印",
     description: "无损清理分层浮水印，支持扫描全能王水印去除。如果提示无法找到可去除软水印，请使用去硬水印功能。",
+    shortDesc: "无损清理分层图层、平铺底纹与浮水印",
     icon: Wand2,
-  },
-  {
-    value: "hardWatermark",
-    label: "去硬水印",
-    title: "清理文字、图案类型硬水印",
-    description: "只支持黑白扫描文档纯色浅浅的半透明硬水印并生成图片版 PDF，水印去除后文字内容可能会褪色。彩色扫描图片PDF硬水印无法去除。",
-    icon: ImageOff,
   },
   {
     value: "annotations",
     label: "清理注释",
     title: "批量清理 PDF 注释和页眉页脚内容",
     description: "删除高亮、文本批注、图章、绘图、形状等 Annotation 对象，可自动识别文字或框选页眉页脚范围精准清理。",
+    shortDesc: "清除高亮批注、图章及页眉页脚文字",
     icon: MessageSquareOff,
   },
+  {
+    value: "hardWatermark",
+    label: "去硬水印",
+    title: "清理文字、图案类型硬水印",
+    description: "只支持黑白扫描文档纯色浅浅的半透明硬水印并生成图片版 PDF，水印去除后文字内容可能会褪色。彩色扫描图片PDF硬水印无法去除。",
+    shortDesc: "按像素阈值擦除浅色硬水印 (图片版)",
+    icon: ImageOff,
+  },
 ] as const;
+
+const MODE_ORDER: ProcessMode[] = ["unlock", "watermark", "annotations", "hardWatermark"];
+
+const MODE_NAMES: Record<ProcessMode, string> = {
+  unlock: "去权限锁",
+  watermark: "去软水印",
+  annotations: "清理注释",
+  hardWatermark: "去硬水印",
+};
+
+const MODE_SUFFIX_MAP: Record<ProcessMode, string> = {
+  unlock: "-unlocked",
+  watermark: "-watermark-removed",
+  annotations: "-annotations-removed",
+  hardWatermark: "-hard-watermark-removed",
+};
 
 const pdfTool =
   window.pdfTool ??
   ({
     selectPdfs: async () => [],
+    selectPdfFolders: async () => ({ canceled: true, files: [], folderCount: 0 }),
     selectFolder: async () => "",
+    savePdfDialog: async () => ({ canceled: true }),
+    expandPaths: async (paths: string[]) => paths.filter((p) => p.toLowerCase().endsWith(".pdf")),
     openPath: async () => undefined,
+    showItemInFolder: async () => ({ ok: true }),
     openExternal: async () => ({ ok: false }),
     openLog: async () => "",
     getLogPath: async () => "",
@@ -247,7 +275,19 @@ function ActivationSuccessAnimation({ onFinished }: { onFinished: () => void }) 
 function App() {
   const [startupVisible, setStartupVisible] = useState(true);
   const finishStartup = useCallback(() => setStartupVisible(false), []);
-  const [mode, setMode] = useState<ProcessMode>("unlock");
+  const [selectedModes, setSelectedModes] = useState<ProcessMode[]>(["unlock", "watermark"]);
+  const mode = selectedModes.length === 1 ? selectedModes[0] : "pipeline";
+  const setMode = (nextMode: ProcessMode) => setSelectedModes([nextMode]);
+  const toggleMode = (targetMode: ProcessMode) => {
+    if (selectedModes.includes(targetMode)) {
+      if (selectedModes.length === 1) return;
+      setSelectedModes((prev) => prev.filter((m) => m !== targetMode));
+    } else {
+      const next = [...selectedModes, targetMode];
+      next.sort((a, b) => MODE_ORDER.indexOf(a) - MODE_ORDER.indexOf(b));
+      setSelectedModes(next);
+    }
+  };
   const [files, setFiles] = useState<string[]>([]);
   const [outputDir, setOutputDir] = useState("");
   const [preserveDirStructure, setPreserveDirStructure] = useState(false);
@@ -271,6 +311,7 @@ function App() {
   const [nonPrimaryImagesError, setNonPrimaryImagesError] = useState("");
   const [tempSelectedXrefs, setTempSelectedXrefs] = useState<number[]>([]);
   const [removeTiledText, setRemoveTiledText] = useState(true);
+  const [removeBackgroundImages, setRemoveBackgroundImages] = useState(true);
   const [removeOcgLayers, setRemoveOcgLayers] = useState(true);
   const [removeFooterImages, setRemoveFooterImages] = useState(true);
   const [removeWatermarkAnnots, setRemoveWatermarkAnnots] = useState(true);
@@ -366,8 +407,19 @@ function App() {
   const rangeStartRef = useRef<{ x: number; y: number } | null>(null);
   const sourcePasswordsRef = useRef<Record<string, string>>({});
   const startupGuideShownRef = useRef(false);
+  const [importFeedback, setImportFeedback] = useState<{ message: string; type: "success" | "info" | "warning" } | null>(null);
+  const importFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [exportingSingleFile, setExportingSingleFile] = useState(false);
 
-  const activeMode = useMemo(() => modes.find((item) => item.value === mode)!, [mode]);
+  const showImportFeedback = useCallback((message: string, type: "success" | "info" | "warning" = "info") => {
+    if (importFeedbackTimerRef.current) clearTimeout(importFeedbackTimerRef.current);
+    setImportFeedback({ message, type });
+    importFeedbackTimerRef.current = setTimeout(() => {
+      setImportFeedback(null);
+    }, 4500);
+  }, []);
+
+  const activeMode = useMemo(() => modes.find((item) => item.value === (selectedModes[0] || "unlock"))!, [selectedModes]);
   const closeActivationSuccess = useCallback(() => setActivationSuccessVisible(false), []);
   const successCount = results.filter((item) => item.ok).length;
   const failedCount = results.filter((item) => !item.ok).length;
@@ -379,21 +431,23 @@ function App() {
   }, 0) / files.length * 100 : 0;
   const isActivated = Boolean(activationState?.activated);
   const isBlacklisted = Boolean(activationState?.blacklisted);
-  const canRun = files.length > 0 && (replaceOriginal || outputDir.length > 0) && isActivated && !isBlacklisted;
+  const canRun = files.length > 0 && selectedModes.length > 0 && (replaceOriginal || outputDir.length > 0) && isActivated && !isBlacklisted;
   const currentPageColorSelections = colorAnalysisSelections.filter(
     (selection) => selection.file === previewFile && selection.page === previewPage,
   );
   const runBlockedMessage = isBlacklisted
     ? activationState?.blacklistReason || "当前设备已被封禁，无法继续处理 PDF"
+    : !selectedModes.length
+    ? "请至少勾选一个处理功能"
     : !files.length
-    ? "请先选择至少一个 PDF 文件"
+    ? "请先选择至少一个 PDF 文件或导入文件夹"
     : !replaceOriginal && !outputDir
       ? "还差一步：请选择输出目录"
       : !isActivated
         ? "未激活版本仅提供右侧任务列表“效果预览”按钮试用，导出保存文件需先激活软件"
         : "";
 
-  useEffect(() => pdfTool.onFilesDropped((paths) => { addFiles(paths); }), []);
+  useEffect(() => pdfTool.onFilesDropped((paths) => { void addFiles(paths, false); }), []);
   useEffect(() => pdfTool.onProcessPasswordRequired((request) => {
     setProcessPasswordRequest(request);
     setPasswordInput("");
@@ -563,15 +617,49 @@ function App() {
     setFiles((current) => Array.from(new Set([...current, ...paths])));
   };
 
-  const addFiles = (paths: string[]) => {
-    const candidates = Array.from(new Set(paths.filter((item) => item.toLowerCase().endsWith(".pdf"))));
-    if (!candidates.length) return;
-    appendFiles(candidates);
+  const addFiles = async (paths: string[], isFolderImport = false) => {
+    if (!paths || !paths.length) return;
+    const expanded = await pdfTool.expandPaths(paths);
+    if (!expanded || !expanded.length) {
+      showImportFeedback(
+        isFolderImport
+          ? "所选文件夹中未找到任何 PDF 文件"
+          : "未检测到有效的 PDF 文件（支持导入 .pdf 文件或包含 PDF 的文件夹）",
+        "warning",
+      );
+      return;
+    }
+    const currentSet = new Set(files);
+    const newItems = expanded.filter((item) => !currentSet.has(item));
+    if (!newItems.length) {
+      showImportFeedback("所选的 PDF 文件已全部存在于任务列表中", "info");
+      return;
+    }
+    setFiles((current) => Array.from(new Set([...current, ...newItems])));
+    const count = newItems.length;
+    showImportFeedback(
+      isFolderImport
+        ? `成功从文件夹导入 ${count} 个 PDF 文件`
+        : `已添加 ${count} 个 PDF 文件（任务列表共 ${files.length + count} 个）`,
+      "success",
+    );
   };
 
   const selectPdfs = async () => {
     const selected = await pdfTool.selectPdfs();
-    addFiles(selected);
+    if (selected && selected.length > 0) {
+      await addFiles(selected, false);
+    }
+  };
+
+  const selectPdfFolders = async () => {
+    const result = await pdfTool.selectPdfFolders();
+    if (result.canceled) return;
+    if (!result.files || result.files.length === 0) {
+      showImportFeedback("所选文件夹中未找到任何 PDF 文件", "warning");
+      return;
+    }
+    await addFiles(result.files, true);
   };
 
   const cancelPasswordPrompt = async () => {
@@ -835,6 +923,7 @@ function App() {
     page: number,
     optionsOverride?: {
       removeTiledText?: boolean;
+      removeBackgroundImages?: boolean;
       removeOcgLayers?: boolean;
       removeFooterImages?: boolean;
       removeWatermarkAnnots?: boolean;
@@ -846,6 +935,7 @@ function App() {
       selectedOcgLayers?: string[];
       selectedWatermarkAnnotIds?: string[];
       selectedTiledTextIds?: string[];
+      selectedBackgroundImageIds?: string[];
       removeArtifacts?: boolean;
       softWatermarkCustomTargets?: boolean;
     },
@@ -861,6 +951,7 @@ function App() {
       removeImageXrefs: optionsOverride?.removeImageXrefs ?? (selectedNonPrimaryImageXrefs.length > 0 ? selectedNonPrimaryImageXrefs : undefined),
       removeImageHashes: optionsOverride?.removeImageHashes ?? (selectedNonPrimaryImageHashes.length > 0 ? selectedNonPrimaryImageHashes : undefined),
       removeTiledText: optionsOverride?.removeTiledText ?? (isCustom ? removeTiledText : true),
+      removeBackgroundImages: optionsOverride?.removeBackgroundImages ?? (isCustom ? removeBackgroundImages : true),
       removeOcgLayers: optionsOverride?.removeOcgLayers ?? (isCustom ? removeOcgLayers : true),
       removeFooterImages: optionsOverride?.removeFooterImages ?? (isCustom ? removeFooterImages : true),
       removeWatermarkAnnots: optionsOverride?.removeWatermarkAnnots ?? (isCustom ? removeWatermarkAnnots : true),
@@ -899,6 +990,13 @@ function App() {
               : selectedTargetItemIds["removeTiledText"])
           : undefined
       ),
+      selectedBackgroundImageIds: optionsOverride?.selectedBackgroundImageIds ?? (
+        selectedTargetItemIds["removeBackgroundImages"]
+          ? (selectedTargetItemIds["removeBackgroundImages"].includes("removeBackgroundImages")
+              ? undefined
+              : selectedTargetItemIds["removeBackgroundImages"])
+          : undefined
+      ),
       removeArtifacts: optionsOverride?.removeArtifacts ?? (
         selectedTargetItemIds["removeOcgLayers"]
           ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers") || selectedTargetItemIds["removeOcgLayers"].includes("artifact_blocks"))
@@ -914,7 +1012,7 @@ function App() {
       footerRange: footerRange || undefined,
     };
 
-    if (mode === "watermark") {
+    if (selectedModes.includes("watermark")) {
       setSoftWatermarkAnalysisLoading(true);
       void pdfTool.analyzeSoftWatermarkTargets(file, sourcePasswordForFile(file), page)
         .then((res) => {
@@ -933,7 +1031,13 @@ function App() {
         pdfTool.previewPdf(file, sourcePasswordForFile(file), page).catch(
           (): PdfPreviewResponse => ({ ok: false, error: "无法加载原始 PDF 预览" }),
         ),
-        pdfTool.previewPdfEffect(file, sourcePasswordForFile(file), page, mode, options).catch(
+        pdfTool.previewPdfEffect(
+          file,
+          sourcePasswordForFile(file),
+          page,
+          selectedModes.length === 1 ? selectedModes[0] : "pipeline",
+          { ...options, modes: selectedModes },
+        ).catch(
           (): PdfPreviewEffectResponse => ({ ok: false, error: "无法生成效果预览" }),
         ),
       ]);
@@ -1106,6 +1210,8 @@ function App() {
 
     if (key === "removeTiledText") {
       setRemoveTiledText(isEnabled);
+    } else if (key === "removeBackgroundImages") {
+      setRemoveBackgroundImages(isEnabled);
     } else if (key === "removeOcgLayers") {
       setRemoveOcgLayers(isEnabled);
     } else if (key === "removeFooterImages") {
@@ -1120,6 +1226,9 @@ function App() {
     if (key === "removeTiledText") {
       override.removeTiledText = isEnabled;
       override.selectedTiledTextIds = selectedIds.includes(key) ? undefined : selectedIds;
+    } else if (key === "removeBackgroundImages") {
+      override.removeBackgroundImages = isEnabled;
+      override.selectedBackgroundImageIds = selectedIds.includes(key) ? undefined : selectedIds;
     } else if (key === "removeOcgLayers") {
       override.removeOcgLayers = isEnabled;
       const ocgNames = items
@@ -1462,6 +1571,113 @@ function App() {
     setColorAnalysisStats(null);
   };
 
+  const getProcessOptions = (targetOutputFile?: string) => ({
+    modes: selectedModes,
+    targetOutputFile,
+    sourcePasswords,
+    preserveDirStructure: targetOutputFile ? false : preserveDirStructure,
+    replaceOriginal: targetOutputFile ? false : replaceOriginal,
+    appendSuffix: targetOutputFile ? false : appendSuffix,
+    convertScreenAnnotations,
+    removeNonPrimaryImages,
+    removeImageXrefs: selectedNonPrimaryImageXrefs.length > 0 ? selectedNonPrimaryImageXrefs : undefined,
+    removeImageHashes: selectedNonPrimaryImageHashes.length > 0 ? selectedNonPrimaryImageHashes : undefined,
+    removeTiledText: softWatermarkCustomTargets ? removeTiledText : true,
+    removeBackgroundImages: softWatermarkCustomTargets ? removeBackgroundImages : true,
+    removeOcgLayers: softWatermarkCustomTargets ? removeOcgLayers : true,
+    removeFooterImages: softWatermarkCustomTargets ? removeFooterImages : true,
+    removeWatermarkAnnots: softWatermarkCustomTargets ? removeWatermarkAnnots : true,
+    selectedFooterImageXrefs: selectedTargetItemIds["removeFooterImages"]
+      ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
+          ? undefined
+          : selectedTargetItemIds["removeFooterImages"].map(Number).filter((n) => !isNaN(n) && n > 0))
+      : undefined,
+    selectedEdgeVectorIds: selectedTargetItemIds["removeFooterImages"]
+      ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
+          ? undefined
+          : selectedTargetItemIds["removeFooterImages"].filter((id) => id.startsWith("edge_vector_")))
+      : undefined,
+    selectedOcgLayers: selectedTargetItemIds["removeOcgLayers"]
+      ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers")
+          ? undefined
+          : selectedTargetItemIds["removeOcgLayers"].filter((id) => id.startsWith("ocg_")).map((id) => id.slice(4)))
+      : undefined,
+    selectedWatermarkAnnotIds: selectedTargetItemIds["removeWatermarkAnnots"]
+      ? (selectedTargetItemIds["removeWatermarkAnnots"].includes("removeWatermarkAnnots")
+          ? undefined
+          : selectedTargetItemIds["removeWatermarkAnnots"])
+      : undefined,
+    selectedTiledTextIds: selectedTargetItemIds["removeTiledText"]
+      ? (selectedTargetItemIds["removeTiledText"].includes("removeTiledText")
+          ? undefined
+          : selectedTargetItemIds["removeTiledText"])
+      : undefined,
+    selectedBackgroundImageIds: selectedTargetItemIds["removeBackgroundImages"]
+      ? (selectedTargetItemIds["removeBackgroundImages"].includes("removeBackgroundImages")
+          ? undefined
+          : selectedTargetItemIds["removeBackgroundImages"])
+      : undefined,
+    removeArtifacts: selectedTargetItemIds["removeOcgLayers"]
+      ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers") || selectedTargetItemIds["removeOcgLayers"].includes("artifact_blocks"))
+      : true,
+    hardWatermarkPreset,
+    hardWatermarkQuality,
+    hardWatermarkColors: pickedWatermarkColors,
+    hardWatermarkColorTolerance: pickedColorTolerance,
+    clearHeaderText,
+    clearFooterText,
+    headerRange: headerRange || undefined,
+    footerRange: footerRange || undefined,
+  });
+
+  const exportSinglePdf = async (file: string) => {
+    if (!file || exportingSingleFile || busy) return;
+    if (!isActivated) {
+      setTrialGuideOpened(true);
+      return;
+    }
+    const base = fileName(file).replace(/\.[^/.]+$/, "");
+    const defaultSuffix = selectedModes.length === 1 ? (MODE_SUFFIX_MAP[selectedModes[0]] || "-processed") : "-processed";
+    const defaultOutputName = `${base}${defaultSuffix}.pdf`;
+
+    const saveRes = await pdfTool.savePdfDialog?.(defaultOutputName);
+    if (saveRes?.canceled || !saveRes?.filePath) return;
+
+    setExportingSingleFile(true);
+    try {
+      const response = await pdfTool.process({
+        mode: selectedModes.length === 1 ? selectedModes[0] : "pipeline",
+        modes: selectedModes,
+        files: [file],
+        outputDir: "",
+        options: getProcessOptions(saveRes.filePath),
+      });
+
+      if (response.ok && response.items?.[0]?.ok) {
+        const item = response.items[0];
+        setResults((prev) => [...prev.filter((r) => r.file !== file), item]);
+        setTaskProgress((prev) => ({
+          ...prev,
+          [file]: {
+            file,
+            status: "completed",
+            index: prev[file]?.index || 0,
+            total: files.length,
+            item,
+          },
+        }));
+        showImportFeedback(`PDF 文件导出成功：${fileName(item.output)}`, "success");
+      } else {
+        const errMsg = response.items?.[0]?.message || response.error || "导出失败";
+        showImportFeedback(`导出失败：${errMsg}`, "warning");
+      }
+    } catch (err: any) {
+      showImportFeedback(`导出异常：${err.message || String(err)}`, "warning");
+    } finally {
+      setExportingSingleFile(false);
+    }
+  };
+
   const run = () => {
     if (!canRun || busy) return;
     if (replaceOriginal) {
@@ -1484,59 +1700,11 @@ function App() {
     }])));
 
     const response = await pdfTool.process({
-      mode,
+      mode: selectedModes.length === 1 ? selectedModes[0] : "pipeline",
+      modes: selectedModes,
       files,
       outputDir: replaceOriginal ? "" : outputDir,
-      options: {
-        sourcePasswords,
-        preserveDirStructure,
-        replaceOriginal,
-        appendSuffix,
-        convertScreenAnnotations,
-        removeNonPrimaryImages,
-        removeImageXrefs: selectedNonPrimaryImageXrefs.length > 0 ? selectedNonPrimaryImageXrefs : undefined,
-        removeImageHashes: selectedNonPrimaryImageHashes.length > 0 ? selectedNonPrimaryImageHashes : undefined,
-        removeTiledText: softWatermarkCustomTargets ? removeTiledText : true,
-        removeOcgLayers: softWatermarkCustomTargets ? removeOcgLayers : true,
-        removeFooterImages: softWatermarkCustomTargets ? removeFooterImages : true,
-        removeWatermarkAnnots: softWatermarkCustomTargets ? removeWatermarkAnnots : true,
-        selectedFooterImageXrefs: selectedTargetItemIds["removeFooterImages"]
-          ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
-              ? undefined
-              : selectedTargetItemIds["removeFooterImages"].map(Number).filter((n) => !isNaN(n) && n > 0))
-          : undefined,
-        selectedEdgeVectorIds: selectedTargetItemIds["removeFooterImages"]
-          ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
-              ? undefined
-              : selectedTargetItemIds["removeFooterImages"].filter((id) => id.startsWith("edge_vector_")))
-          : undefined,
-        selectedOcgLayers: selectedTargetItemIds["removeOcgLayers"]
-          ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers")
-              ? undefined
-              : selectedTargetItemIds["removeOcgLayers"].filter((id) => id.startsWith("ocg_")).map((id) => id.slice(4)))
-          : undefined,
-        selectedWatermarkAnnotIds: selectedTargetItemIds["removeWatermarkAnnots"]
-          ? (selectedTargetItemIds["removeWatermarkAnnots"].includes("removeWatermarkAnnots")
-              ? undefined
-              : selectedTargetItemIds["removeWatermarkAnnots"])
-          : undefined,
-        selectedTiledTextIds: selectedTargetItemIds["removeTiledText"]
-          ? (selectedTargetItemIds["removeTiledText"].includes("removeTiledText")
-              ? undefined
-              : selectedTargetItemIds["removeTiledText"])
-          : undefined,
-        removeArtifacts: selectedTargetItemIds["removeOcgLayers"]
-          ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers") || selectedTargetItemIds["removeOcgLayers"].includes("artifact_blocks"))
-          : true,
-        hardWatermarkPreset,
-        hardWatermarkQuality,
-        hardWatermarkColors: pickedWatermarkColors,
-        hardWatermarkColorTolerance: pickedColorTolerance,
-        clearHeaderText,
-        clearFooterText,
-        headerRange: headerRange || undefined,
-        footerRange: footerRange || undefined,
-      },
+      options: getProcessOptions(),
     });
 
     if (response.activationState) {
@@ -2078,7 +2246,7 @@ function App() {
         opened={Boolean(taskContextMenu)}
         onClose={() => setTaskContextMenu(null)}
         position="bottom-start"
-        width={160}
+        width={190}
         withinPortal
       >
         <Menu.Target>
@@ -2093,6 +2261,57 @@ function App() {
           />
         </Menu.Target>
         <Menu.Dropdown>
+          <Menu.Item
+            leftSection={<Eye size={14} />}
+            onClick={() => {
+              if (taskContextMenu) openEffectPreviewForFile(taskContextMenu.file);
+              setTaskContextMenu(null);
+            }}
+          >
+            效果预览
+          </Menu.Item>
+          {(() => {
+            const file = taskContextMenu?.file;
+            const res = file ? results.find((r) => r.file === file) : null;
+            if (res?.ok) {
+              return (
+                <>
+                  <Menu.Item
+                    color="teal"
+                    leftSection={<FileText size={14} />}
+                    onClick={() => {
+                      void pdfTool.openPath(res.output);
+                      setTaskContextMenu(null);
+                    }}
+                  >
+                    打开已导出文件
+                  </Menu.Item>
+                  <Menu.Item
+                    leftSection={<FolderSearch size={14} />}
+                    onClick={() => {
+                      void pdfTool.showItemInFolder?.(res.output);
+                      setTaskContextMenu(null);
+                    }}
+                  >
+                    在文件夹中定位
+                  </Menu.Item>
+                </>
+              );
+            }
+            return (
+              <Menu.Item
+                leftSection={<Download size={14} />}
+                disabled={busy}
+                onClick={() => {
+                  if (file) void exportSinglePdf(file);
+                  setTaskContextMenu(null);
+                }}
+              >
+                单独导出此 PDF (另存为)
+              </Menu.Item>
+            );
+          })()}
+          <Menu.Divider />
           <Menu.Item
             color="red"
             leftSection={<Trash2 size={14} />}
@@ -2130,7 +2349,9 @@ function App() {
                 className="preview-file-select"
               />
               <Badge size="lg" variant="light" color="cyan">
-                {activeMode.label}
+                {selectedModes.length > 1
+                  ? `组合流水线 (${selectedModes.map((m) => MODE_NAMES[m]).join(" + ")})`
+                  : activeMode.label}
               </Badge>
             </Group>
 
@@ -2227,7 +2448,7 @@ function App() {
           </div>
 
           {effectPreviewError && <Alert color="red">{effectPreviewError}</Alert>}
-          {mode === "unlock" && effectPreviewResult && (
+          {selectedModes.includes("unlock") && effectPreviewResult && (
             <Alert
               color={effectPreviewResult.hasLock ? "teal" : "blue"}
               variant="light"
@@ -2250,7 +2471,7 @@ function App() {
               </Stack>
             </Alert>
           )}
-          {mode !== "unlock" && effectPreviewResult?.info && (
+          {(!selectedModes.includes("unlock") || selectedModes.length > 1) && effectPreviewResult?.info && (
             <Alert color="teal" variant="light" icon={<Info size={16} />} py={6}>
               {effectPreviewResult.info}
             </Alert>
@@ -2261,7 +2482,7 @@ function App() {
             </Alert>
           )}
 
-          {mode === "watermark" && (
+          {selectedModes.includes("watermark") && (
             <Paper withBorder p="xs" radius="md" style={{ background: "rgba(255, 255, 255, 0.03)" }}>
               <Stack gap={6}>
                 <Group justify="space-between" align="center" wrap="wrap">
@@ -2291,10 +2512,12 @@ function App() {
                         setSoftWatermarkCustomTargets(isCustom);
                         if (isCustom) {
                           const hasTiled = isTargetDetected("removeTiledText");
+                          const hasBg = isTargetDetected("removeBackgroundImages");
                           const hasOcg = isTargetDetected("removeOcgLayers");
                           const hasFooter = isTargetDetected("removeFooterImages");
                           const hasAnnots = isTargetDetected("removeWatermarkAnnots");
                           setRemoveTiledText(hasTiled);
+                          setRemoveBackgroundImages(hasBg);
                           setRemoveOcgLayers(hasOcg);
                           setRemoveFooterImages(hasFooter);
                           setRemoveWatermarkAnnots(hasAnnots);
@@ -2352,6 +2575,55 @@ function App() {
                               openTargetModal(key);
                             } else {
                               void loadEffectPreview(effectPreviewFile, effectPreviewPage, { removeTiledText: false });
+                            }
+                          }}
+                        />
+                        {!detected ? (
+                          <Badge size="xs" color="gray" variant="light">未检测到</Badge>
+                        ) : softWatermarkCustomTargets ? (
+                          checked ? (
+                            <Button
+                              size="compact-xs"
+                              variant="light"
+                              color="teal"
+                              leftSection={<SlidersHorizontal size={12} />}
+                              onClick={() => openTargetModal(key)}
+                            >
+                              {selectedCount > 0 ? `已选去除 ${selectedCount}/${totalCount} 项 [点击筛选]` : "点击筛选"}
+                            </Button>
+                          ) : (
+                            <Badge size="xs" color="gray" variant="outline">已停用</Badge>
+                          )
+                        ) : null}
+                      </Group>
+                    );
+                  })()}
+
+                  {(() => {
+                    const key = "removeBackgroundImages";
+                    const detected = isTargetDetected(key);
+                    const target = getTargetItem(key);
+                    const items = getTargetItems(target);
+                    const totalCount = items.length || target?.count || 0;
+                    const currentSelected = selectedTargetItemIds[key] ?? items.map((i) => i.id);
+                    const selectedCount = currentSelected.length;
+                    const checked = softWatermarkCustomTargets ? (detected && removeBackgroundImages) : true;
+
+                    return (
+                      <Group gap={6} align="center">
+                        <Checkbox
+                          size="xs"
+                          label="平铺底图/浅色背景水印"
+                          checked={checked}
+                          disabled={!softWatermarkCustomTargets || !detected}
+                          onChange={(e) => {
+                            if (!softWatermarkCustomTargets || !detected) return;
+                            const nextChecked = e.currentTarget.checked;
+                            setRemoveBackgroundImages(nextChecked);
+                            if (nextChecked) {
+                              openTargetModal(key);
+                            } else {
+                              void loadEffectPreview(effectPreviewFile, effectPreviewPage, { removeBackgroundImages: false });
                             }
                           }}
                         />
@@ -2601,7 +2873,7 @@ function App() {
               <Text size="xs" c="yellow" fw={500}>
                 ⚠️ 提示：预览分辨率不是实际输出分辨率（实际输出文件为无损高清矢量/原图分辨率）。
               </Text>
-              {mode === "watermark" && (
+              {selectedModes.includes("watermark") && (
                 <Text size="xs" c="teal.3" fw={500}>
                   💡 手动勾选使用说明：切换至【手动勾选目标】后可针对各类别单独开关；点击类别旁的【点击筛选】或【点击修改】可在弹窗中逐项勾选要去除的切片/图层/图片，未勾选的项目将完整保留，有效防止误删印章、徽标与正文。
                 </Text>
@@ -2611,9 +2883,21 @@ function App() {
               </Text>
             </Stack>
             <Group gap="xs">
+              <Button
+                variant="filled"
+                color="teal"
+                size="xs"
+                leftSection={<Download size={14} />}
+                loading={exportingSingleFile}
+                onClick={() => {
+                  if (effectPreviewFile) void exportSinglePdf(effectPreviewFile);
+                }}
+              >
+                导出此 PDF 文件
+              </Button>
               {!isActivated && (
                 <Button
-                  variant="filled"
+                  variant="light"
                   color="teal"
                   size="xs"
                   leftSection={<KeyRound size={14} />}
@@ -2639,6 +2923,7 @@ function App() {
           <Group gap="xs">
             <ThemeIcon size={28} radius="md" color="teal" variant="light">
               {activeTargetModalKey === "removeTiledText" && <Type size={16} />}
+              {activeTargetModalKey === "removeBackgroundImages" && <FileImage size={16} />}
               {activeTargetModalKey === "removeOcgLayers" && <Layers size={16} />}
               {activeTargetModalKey === "removeFooterImages" && <FileImage size={16} />}
               {activeTargetModalKey === "removeWatermarkAnnots" && <MessageSquareQuote size={16} />}
@@ -3278,47 +3563,129 @@ function App() {
               <section className="control-panel">
                 <Stack gap="md">
                   <div>
-                    <Title order={3}>{activeMode.title}</Title>
-                    <Text c="dimmed" mt={4}>
-                      {activeMode.description}
-                    </Text>
+                    <Group justify="space-between" align="center">
+                      <div>
+                        <Title order={3}>功能选择（可勾选组合使用）</Title>
+                        <Text c="dimmed" size="xs" mt={2}>
+                          勾选需要处理的功能，单次导出即可按安全流水线一次完成全部处理
+                        </Text>
+                      </div>
+                      <Badge variant="light" color="teal" size="sm">
+                        已启用 {selectedModes.length} / 4 项功能
+                      </Badge>
+                    </Group>
                   </div>
 
-                  <Tabs value={mode} onChange={(value) => setMode(value as ProcessMode)}>
-                    <Tabs.List className="main-mode-tabs-list" grow>
-                      {modes.map((item) => (
-                        <Tabs.Tab className="main-mode-tab" key={item.value} value={item.value} leftSection={<item.icon size={16} />}>
-                          {item.label}
-                        </Tabs.Tab>
-                      ))}
-                    </Tabs.List>
-                  </Tabs>
+                  <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs" className="mode-selection-grid">
+                    {modes.map((item) => {
+                      const isSelected = selectedModes.includes(item.value);
+                      const Icon = item.icon;
+                      return (
+                        <Card
+                          key={item.value}
+                          withBorder
+                          padding="xs"
+                          radius="md"
+                          className={`mode-card ${isSelected ? "mode-card-active" : "mode-card-inactive"}`}
+                          onClick={() => toggleMode(item.value)}
+                          style={{
+                            cursor: "pointer",
+                            transition: "all 0.18s ease",
+                            borderColor: isSelected ? "var(--mantine-color-teal-6)" : "rgba(255, 255, 255, 0.1)",
+                            backgroundColor: isSelected ? "rgba(20, 184, 166, 0.09)" : "rgba(255, 255, 255, 0.02)",
+                          }}
+                        >
+                          <Group justify="space-between" align="center" wrap="nowrap">
+                            <Group gap={8} wrap="nowrap" align="center" style={{ flex: 1, minWidth: 0 }}>
+                              <ThemeIcon
+                                size={32}
+                                radius="md"
+                                color={isSelected ? "teal" : "gray"}
+                                variant={isSelected ? "filled" : "light"}
+                              >
+                                <Icon size={16} />
+                              </ThemeIcon>
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <Group gap={6} align="center" wrap="nowrap">
+                                  <Text size="sm" fw={700} c={isSelected ? "teal.3" : undefined}>
+                                    {item.label}
+                                  </Text>
+                                  {isSelected && (
+                                    <Badge size="xs" color="teal" variant="light" px={4}>
+                                      已勾选
+                                    </Badge>
+                                  )}
+                                </Group>
+                                <Text size="xs" c="dimmed" truncate title={item.shortDesc}>
+                                  {item.shortDesc}
+                                </Text>
+                              </div>
+                            </Group>
+                            <Checkbox
+                              checked={isSelected}
+                              onChange={() => undefined}
+                              color="teal"
+                              size="xs"
+                              aria-label={`启用${item.label}`}
+                              styles={{ input: { cursor: "pointer" } }}
+                            />
+                          </Group>
+                        </Card>
+                      );
+                    })}
+                  </SimpleGrid>
 
                   <Dropzone
                     className="dropzone"
-                    accept={["application/pdf"]}
                     multiple
                     activateOnClick={false}
                     onDrop={() => undefined}
                   >
                     <Stack align="center" gap={4}>
-                      <ThemeIcon size={38} radius="md" variant="light" color="cyan">
-                        <FileText size={21} />
-                      </ThemeIcon>
-                      <Text fw={600}>拖入 PDF 文件到这里</Text>
+                      <Group gap={6} justify="center">
+                        <ThemeIcon size={34} radius="md" variant="light" color="cyan">
+                          <FileText size={18} />
+                        </ThemeIcon>
+                        <ThemeIcon size={34} radius="md" variant="light" color="teal">
+                          <FolderTree size={18} />
+                        </ThemeIcon>
+                      </Group>
+                      <Text fw={600}>拖入 PDF 文件或文件夹到这里</Text>
                       <Text size="xs" c="dimmed">
-                        也可以点击下方按钮批量选择
+                        支持拖入单个/多个 PDF 或直接拖入整个文件夹（自动递归扫描所有 PDF）
                       </Text>
                     </Stack>
                   </Dropzone>
-                  <Group justify="center">
+
+                  {importFeedback && (
+                    <Alert
+                      color={importFeedback.type === "success" ? "teal" : importFeedback.type === "warning" ? "yellow" : "blue"}
+                      variant="light"
+                      py={6}
+                      withCloseButton
+                      onClose={() => setImportFeedback(null)}
+                    >
+                      {importFeedback.message}
+                    </Alert>
+                  )}
+
+                  <Group justify="center" grow>
                     <Button
                       type="button"
-                      leftSection={<FolderOpen size={16} />}
+                      leftSection={<FileText size={16} />}
                       variant="light"
                       onClick={() => void selectPdfs()}
                     >
-                      选择 PDF
+                      选择 PDF 文件
+                    </Button>
+                    <Button
+                      type="button"
+                      leftSection={<FolderTree size={16} />}
+                      variant="light"
+                      color="teal"
+                      onClick={() => void selectPdfFolders()}
+                    >
+                      导入文件夹
                     </Button>
                   </Group>
 
@@ -3332,11 +3699,20 @@ function App() {
                       disabled={replaceOriginal}
                       error={!replaceOriginal && files.length > 0 && !outputDir ? "开始处理前请先选择输出目录" : undefined}
                       rightSection={
-                        <Tooltip label={replaceOriginal ? "已启用直接替换原文件" : "选择输出目录"}>
-                          <Button size="compact-sm" variant="subtle" onClick={selectOutput} disabled={replaceOriginal}>
-                            <FolderOpen size={16} />
-                          </Button>
-                        </Tooltip>
+                        <Group gap={2} wrap="nowrap" mr={4}>
+                          {outputDir && !replaceOriginal && (
+                            <Tooltip label="在资源管理器中打开输出目录">
+                              <ActionIcon size="sm" variant="subtle" color="teal" onClick={() => void pdfTool.openPath(outputDir)}>
+                                <ExternalLink size={15} />
+                              </ActionIcon>
+                            </Tooltip>
+                          )}
+                          <Tooltip label={replaceOriginal ? "已启用直接替换原文件" : "选择输出目录"}>
+                            <ActionIcon size="sm" variant="subtle" onClick={selectOutput} disabled={replaceOriginal}>
+                              <FolderOpen size={15} />
+                            </ActionIcon>
+                          </Tooltip>
+                        </Group>
                       }
                     />
                   </Group>
@@ -3429,8 +3805,18 @@ function App() {
                   <Divider />
 
                   <Stack gap="sm">
-                    {mode === "unlock" && (
+                    {selectedModes.includes("unlock") && (
                       <Stack gap={6}>
+                        {selectedModes.length > 1 && (
+                          <Group gap={6} align="center">
+                            <ThemeIcon size={20} radius="xs" color="teal" variant="light">
+                              <UnlockKeyhole size={12} />
+                            </ThemeIcon>
+                            <Text size="xs" fw={700} c="dimmed">
+                              去权限锁高级设置
+                            </Text>
+                          </Group>
+                        )}
                         <Checkbox
                           label="自动将 Screen 注释转换为普通图片"
                           description="自动识别文档中的 Screen 多媒体/交互注释，将其以印刷级高清图像直接嵌入页面，并彻底移除原注释对象，避免阅读器弹出插件提示或限制编辑。"
@@ -3440,9 +3826,69 @@ function App() {
                       </Stack>
                     )}
 
+                    {selectedModes.includes("watermark") && (
+                      <Paper withBorder p="xs" radius="sm" style={{ backgroundColor: "rgba(20, 184, 166, 0.05)" }}>
+                        <Group gap="xs" align="center">
+                          <ThemeIcon size={22} radius="sm" color="teal" variant="light">
+                            <Wand2 size={13} />
+                          </ThemeIcon>
+                          <Text size="xs" fw={600} c="teal.4">去软水印说明</Text>
+                        </Group>
+                        <Text size="xs" c="dimmed" mt={4}>
+                          采用原生无损矢量结构过滤，自动识别 OCG 图层、平铺背景底图、透明旋转文字与水印批注。可在任务列表点击【效果预览】查看与筛选。
+                        </Text>
+                      </Paper>
+                    )}
 
-                    {mode === "hardWatermark" && (
+                    {selectedModes.includes("annotations") && (
+                      <Stack gap="xs">
+                        {selectedModes.length > 1 && (
+                          <Group gap={6} align="center">
+                            <ThemeIcon size={20} radius="xs" color="blue" variant="light">
+                              <MessageSquareOff size={12} />
+                            </ThemeIcon>
+                            <Text size="xs" fw={700} c="dimmed">
+                              清理注释与页眉页脚设置
+                            </Text>
+                          </Group>
+                        )}
+                        <Group grow align="flex-start">
+                          <Checkbox
+                            label="同时清理页眉文字"
+                            description={headerRange ? "按已框选范围清理全部内容" : "自动清理页面顶部重复短文本"}
+                            checked={clearHeaderText}
+                            onChange={(event) => setClearHeaderText(event.currentTarget.checked)}
+                          />
+                          <Checkbox
+                            label="同时清理页脚文字"
+                            description={footerRange ? "按已框选范围清理全部内容" : "自动清理底部重复短文本和页码"}
+                            checked={clearFooterText}
+                            onChange={(event) => setClearFooterText(event.currentTarget.checked)}
+                          />
+                        </Group>
+                        <Button variant="light" leftSection={<Crop size={16} />} onClick={openRangePicker} disabled={!files.length}>
+                          {headerRange || footerRange ? "调整页眉页脚框选范围" : "预览 PDF 并框选清理范围"}
+                        </Button>
+                      </Stack>
+                    )}
+
+                    {selectedModes.includes("hardWatermark") && (
                       <Stack gap="sm">
+                        {selectedModes.length > 1 && (
+                          <Group justify="space-between" align="center">
+                            <Group gap={6} align="center">
+                              <ThemeIcon size={20} radius="xs" color="orange" variant="light">
+                                <ImageOff size={12} />
+                              </ThemeIcon>
+                              <Text size="xs" fw={700} c="dimmed">
+                                去硬水印高级设置
+                              </Text>
+                            </Group>
+                            <Badge size="xs" color="orange" variant="light">
+                              光栅化擦除
+                            </Badge>
+                          </Group>
+                        )}
                         <Stack gap={6}>
                           <Text size="sm" fw={600}>清晰度选择</Text>
                           <SegmentedControl
@@ -3508,31 +3954,30 @@ function App() {
                       </Stack>
                     )}
 
-                    {mode === "annotations" && (
-                      <Stack gap="sm">
-                        <Group grow align="flex-start">
-                          <Checkbox
-                            label="同时清理页眉文字"
-                            description={headerRange ? "按已框选范围清理全部内容" : "自动清理页面顶部重复短文本"}
-                            checked={clearHeaderText}
-                            onChange={(event) => setClearHeaderText(event.currentTarget.checked)}
-                          />
-                          <Checkbox
-                            label="同时清理页脚文字"
-                            description={footerRange ? "按已框选范围清理全部内容" : "自动清理底部重复短文本和页码"}
-                            checked={clearFooterText}
-                            onChange={(event) => setClearFooterText(event.currentTarget.checked)}
-                          />
-                        </Group>
-                        <Button variant="light" leftSection={<Crop size={16} />} onClick={openRangePicker} disabled={!files.length}>
-                          {headerRange || footerRange ? "调整页眉页脚框选范围" : "预览 PDF 并框选清理范围"}
-                        </Button>
-                      </Stack>
-                    )}
-
                   </Stack>
 
                   <Stack gap={6} align="center" style={{ width: "100%" }}>
+                    {selectedModes.length > 1 && (
+                      <Paper withBorder p="xs" radius="sm" style={{ backgroundColor: "var(--mantine-color-default-hover)", width: "100%" }}>
+                        <Stack gap={4}>
+                          <Group justify="space-between" align="center">
+                            <Text size="xs" fw={700} c="dimmed">
+                              多功能组合流水线
+                            </Text>
+                            <Badge size="xs" color="teal" variant="light">
+                              一次导出 · 串联处理 ({selectedModes.length}项)
+                            </Badge>
+                          </Group>
+                          <Text size="xs" c="dimmed">
+                            执行顺序：
+                            {MODE_ORDER
+                              .filter((m) => selectedModes.includes(m))
+                              .map((m) => MODE_NAMES[m])
+                              .join(" ➔ ")}
+                          </Text>
+                        </Stack>
+                      </Paper>
+                    )}
                     <div
                       className={`start-processing-button-shell${!canRun ? " is-disabled" : ""}`}
                       onClick={() => {
@@ -3548,7 +3993,11 @@ function App() {
                         disabled={!canRun}
                         loading={busy}
                       >
-                        {busy ? `开始处理 ${Math.round(progressPercent)}%` : "开始处理"}
+                        {busy
+                          ? `正在处理并导出 ${Math.round(progressPercent)}%`
+                          : selectedModes.length > 1
+                          ? `开始组合导出 PDF (${selectedModes.length}项)`
+                          : "开始导出 PDF 文件"}
                       </Button>
                     </div>
                     {!canRun && (
@@ -3576,6 +4025,17 @@ function App() {
                       <Badge color={failedCount ? "red" : "gray"} variant="light">
                         失败 {failedCount}
                       </Badge>
+                      {successCount > 0 && outputDir && !replaceOriginal && (
+                        <Button
+                          size="compact-sm"
+                          variant="light"
+                          color="teal"
+                          leftSection={<FolderOpen size={14} />}
+                          onClick={() => void pdfTool.openPath(outputDir)}
+                        >
+                          打开导出目录
+                        </Button>
+                      )}
                       {busy ? (
                         <Button
                           size="compact-sm"
@@ -3677,10 +4137,20 @@ function App() {
                               </Table.Td>
                               <Table.Td className="task-output-cell">
                                 {result?.ok ? (
-                                  <Group justify="center" wrap="nowrap">
-                                    <Button size="compact-sm" variant="subtle" onClick={() => pdfTool.openPath(result.output)}>
+                                  <Group justify="center" gap={4} wrap="nowrap">
+                                    <Button size="compact-sm" variant="subtle" color="teal" onClick={() => pdfTool.openPath(result.output)}>
                                       打开文件
                                     </Button>
+                                    <Tooltip label="在资源管理器中定位此文件">
+                                      <ActionIcon
+                                        size="sm"
+                                        variant="subtle"
+                                        color="gray"
+                                        onClick={() => void pdfTool.showItemInFolder?.(result.output)}
+                                      >
+                                        <FolderSearch size={15} />
+                                      </ActionIcon>
+                                    </Tooltip>
                                   </Group>
                                 ) : (
                                   <Group justify="center" gap={6} wrap="nowrap">

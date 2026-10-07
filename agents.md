@@ -1,3 +1,67 @@
+### 控制面板内容溢出时增加垂直滚动条与拖动滑块
+
+- 问题：当左侧控制面板内容较多（如组合多项功能、展开导出输出选项、低分辨率或高缩放比例屏幕）导致内容显示不全时，页面底部的内容和“开始处理”导出按钮被截断，且没有任何上下拖动的滚动条或滑块，用户无法拖拽浏览和点击下方操作。
+- 原因：在 `src/styles.css` 中，`.control-panel` 显式设置了 `scrollbar-width: none;`、`-ms-overflow-style: none;` 以及 `.control-panel::-webkit-scrollbar { display: none; }`，强行隐藏了滚动条与拖拽滑块，且缺少 `min-height: 0;` 和 `overflow-x: hidden;` 控制。
+- 解决方案：
+  1. 移除隐藏滚动条的强制样式，为 `.control-panel` 设置 `overflow-y: auto;`、`overflow-x: hidden;`、`min-height: 0;` 及 `overscroll-behavior: contain;`，确保当且仅当内容溢出（显示不完全）时自动出现滚动条；
+  2. 精细定制现代暗色风格的滚动条与滑块样式（支持 WebKit 与标准 CSS `scrollbar-color`），提供 8px 宽度、圆角滑块以及与软件主色调一致的 Teal 悬浮和按下反馈，提升触控板和鼠标上下拖动交互体验；
+  3. 同步完善任务列表 `.table-wrap` 的滚动条样式保持视觉一致性。
+- 关键代码：`src/styles.css` 的 `.control-panel` 与 `.control-panel::-webkit-scrollbar` 样式规则。
+- 标签：控制面板、滚动条、滑块、溢出滚动、UI/UX、样式优化
+
+### 支持直接导入文件夹与全场景导出 PDF 文件
+
+- 问题：原软件仅支持导入单个/多个 PDF 文件，当用户拖入文件夹时被静默过滤丢弃，且缺少“导入文件夹”按钮，无法直接将包含 PDF 的整个目录快速导入；在导出方面，原软件仅有批量“开始处理”概念，缺少单独导出特定 PDF 文件（另存为）能力、无法在效果预览时一键导出当前文件，且完成处理后无法一键在系统资源管理器中打开导出目录或定位文件。
+- 原因：
+  1. 导入逻辑中 `addFiles` 使用 `paths.filter(item.toLowerCase().endsWith(".pdf"))`，文件夹路径不以 `.pdf` 结尾因而被直接过滤，且无递归目录遍历逻辑与文件夹选择对话框；
+  2. 导出路径之前强制依赖全局 `outputDir` 或原地替换，未支持 `targetOutputFile` 独立导出单个文件；预览界面与任务上下文菜单缺少快捷导出与定位操作。
+- 解决方案：
+  1. 文件夹直接导入与深度递归扫描：
+     - 在 `electron/main.cjs` 实现 `scanPdfFilesRecursively` 与 `expandPdfPaths`，深度遍历并收集所有包含的 `.pdf` 文件（自动去重与自然排序）；
+     - 注册 `dialog:select-pdf-folders` 与 `pdf:expand-paths` IPC 句柄并在 `electron/preload.cjs` 暴露对应 API；
+     - 升级拖拽与导入逻辑：支持直接拖拽单个文件、多个文件或整个文件夹（及混合拖拽），自动展开所有子文件夹内的 PDF 并弹出友好统计提示；
+     - 界面增强：Dropzone 提示更新为“拖入 PDF 文件或文件夹到这里”，并提供并列的【选择 PDF 文件】与【导入文件夹】双按钮；
+  2. 全场景 PDF 导出与文件定位闭环：
+     - Worker 引擎支持 `options.targetOutputFile`：在 `scripts/pdf_worker.py` 的 `run_pipeline_batch`、`run_generic_batch` 及 `run` 均支持单文件直接导出至指定路径；
+     - 主导出文案自适应清晰化：按钮文案强化为【开始处理并导出 PDF】与【开始组合导出 PDF (N项)】；
+     - 输出目录一键直达：在输出目录输入框内及任务列表完成时提供【打开导出目录】按钮；
+     - 效果预览即时导出：在【效果预览】弹窗底部新增【导出此 PDF 文件】按钮，支持调出系统“另存为”对话框并直接导出当前文件；
+     - 任务右键菜单与操作栏定位：任务表格每行提供【在资源管理器中定位】图标按钮，任务右键菜单新增【效果预览】、【打开已导出文件】、【在文件夹中定位】与【单独导出此 PDF (另存为)】。
+- 关键代码：`electron/main.cjs` 的 `scanPdfFilesRecursively`、`expandPdfPaths`、`dialog:select-pdf-folders`、`dialog:save-pdf`、`shell:show-item-in-folder`；`electron/preload.cjs`；`scripts/pdf_worker.py` 的 `targetOutputFile` 支持；`src/main.tsx` 的 `addFiles`、`selectPdfFolders`、`exportSinglePdf`、`getProcessOptions`、UI 双按钮与操作菜单；`src/vite-env.d.ts`；`tests/test_pdf_worker.py`。
+- 标签：PDF、文件夹导入、直接导入、递归扫描、导出PDF、另存为、文件定位、预览导出
+
+### 核心功能自由勾选组合与多阶段流水线处理 (一次导出完成多个功能)
+
+- 问题：原软件“去权限锁、去软水印、去硬水印、清理注释”四个功能通过 Tabs 互斥单选，用户若需对同一批 PDF 既解开编辑锁又去除软水印/注释，必须分多次导入导出，操作繁琐且易产生多份中间文件。
+- 原因：原前端仅维护单一 `mode` 状态，后端分发函数直接按单一 `mode` 执行单阶段批处理；各模式处理方法独立，缺乏串联管道与中间阶段容错衔接机制。
+- 解决方案：
+  1. 科学的流水线执行顺序设计：定义流水线标准串联顺序 `unlock (去权限锁) -> watermark (去软水印) -> annotations (清理注释) -> hardWatermark (去硬水印)`。先解开权限与签名锁定，保证后续操作不受限；再无损清除软水印保持矢量正文；接着清理高亮批注与页眉页脚；最后按需执行硬水印像素阈值擦除（光栅化），确保最大化保留文档矢量结构与编辑能力；
+  2. 后端容错流水线处理架构：
+     - 在 `scripts/pdf_worker.py` 实现 `run_pipeline_file_job` 与 `run_pipeline_batch`，支持在每个作业的独立临时工作区中依次执行已勾选的处理阶段，并在阶段间安全传递中间 PDF 文件；
+     - 阶段容错机制：当中间步骤未检测到目标时（如文档无软水印或无注释）平滑跳过并继续执行后续步骤，不中断批处理流程；所有步骤完成后汇总综合结果状态并输出；
+     - 原生支持并发处理、按原目录结构归类导出（`preserveDirStructure`）、原子覆盖替换原文件（`replaceOriginal`）以及后缀管理（单模式沿用专用后缀，多模式默认 `-processed`）；
+  3. 内存级效果预览流水线：
+     - 实现 `render_pdf_preview_effect_pipeline`，在内存中按顺序依次应用选中的各处理模式，将最终组合渲染效果与汇总描述（如“已解除权限锁；软水印：已移除 1 页浮水印图层/对象；注释：已清理 2 个批注”）实时呈现给用户；
+  4. 前端组合勾选与交互升级：
+     - 将原单选 Tabs 升级为支持多选卡片网格（至少保留 1 项选中），各卡片展示清晰图标、标题与简明说明；
+     - 各已勾选功能的高级配置面板（去权限锁 Screen 注释转换、清理注释页眉页脚框选、去硬水印清晰度与色阶拾取）自适应同步展开；
+     - “开始处理”按钮上方直观展示当前组合流水线的执行顺序（例如：去权限锁 ➔ 去软水印 ➔ 清理注释），按钮文案自适应为“开始组合处理 (N项)”；
+     - 效果预览弹窗顶部 Badge 与内部提示同步适配组合模式状态。
+- 关键代码：`scripts/pdf_worker.py` 的 `PIPELINE_ORDER`、`render_pdf_preview_effect_pipeline`、`run_pipeline_file_job`、`run_pipeline_batch`；`src/main.tsx` 的 `selectedModes`、`toggleMode`、`MODE_NAMES`、`MODE_ORDER`、流水线面板与执行分发；`src/vite-env.d.ts`；`src/styles.css`；`tests/test_pdf_worker.py`。
+- 标签：PDF、多功能组合、流水线处理、自由勾选、去权限锁、去软水印、去硬水印、清理注释、一次导出、容错处理
+
+### 平铺背景底图与 Pattern 底纹软水印无损识别与清除
+
+- 问题：部分教辅资料、讲义、练习册 PDF 的水印以大面积浅色背景位图（如 794×1123 浅灰文字“学霸思享习机专属”）或 Pattern 平铺底纹的形式存在于页面最底层；原有去软水印逻辑仅匹配特定命名或 OCG 图层，未识别出该类对象，直接提示“未发现可安全自动移除的浮水印”。此外，若向图片流错误注入已被 zlib 压缩的数据会导致阅读器解压失败并产生全黑遮罩（遮挡目录文字）。
+- 原因：该类水印是未命名的 Image XObject，直接通过 `/Xn Do` 或包装进 `/Pattern`（如 `/P21`）在页面矩形区域平铺填充；正文文字、公式及题目插图均为独立对象。传统去水印无法识别无特征命名的背景位图。
+- 解决方案：
+  1. 结构与像素特征保守识别：增加 `is_light_bg_watermark_pixmap` 与 `collect_background_watermark_image_xrefs`，同时扫描页面直接调用的 Image XObject 与 Resources / Pattern 中引用的 Image XObject；结合大面积尺寸（≥500×500）、高纯白背景比例（非白色像素 0.1%~15%）及最低亮度门槛（min_rgb ≥ 210 浅灰且绝无深色/黑色像素，确保绝不误杀彩色正文插图与扫描页黑字）；
+  2. 原生纯白流无损置换：增加 `clean_background_watermark_images_in_doc`，将命中的水印 Image XObject 直接更新为原始未压缩纯白字节流，由 PyMuPDF 自动执行标准 FlateDecode 编码，从底层根除背景图与 Pattern 铺贴痕迹，彻底避免黑屏遮挡；
+  3. 预览与批量导出闭环：在 `analyze_soft_watermark_targets` 增加 `removeBackgroundImages`（平铺底图/浅色背景水印）目标检测与对比度增强缩略图；在 `remove_soft_watermark` 和 `render_pdf_preview_effect` 中自动应用置白中间流，并与原有 OCG、页脚图片及注释清理无缝串联；
+  4. 前端交互支持：在 `src/main.tsx` 和 `src/vite-env.d.ts` 增加 `removeBackgroundImages` 开关、状态同步及模态筛选支持。
+- 关键代码：`scripts/pdf_worker.py` 的 `is_light_bg_watermark_pixmap`、`collect_background_watermark_image_xrefs`、`clean_background_watermark_images_in_doc`、`analyze_soft_watermark_targets`、`remove_soft_watermark`、`render_pdf_preview_effect`；`src/main.tsx`；`src/vite-env.d.ts`；`tests/test_pdf_worker.py`。
+- 标签：PDF、软水印、平铺背景、Pattern、底纹、Image XObject、无损去水印、防误删
+
 ### 已激活状态支持点击查看本机机器码与授权信息
 
 - 问题：软件处于已永久激活状态时，顶部状态栏的【已永久激活】按钮处于禁用状态（`disabled={true}`），用户无法点击查看或复制本机的机器码与授权信息。

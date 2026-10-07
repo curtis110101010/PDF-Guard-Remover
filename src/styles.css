@@ -603,14 +603,40 @@ body {
 }
 
 .control-panel {
+  height: 100%;
   max-height: 100%;
-  overflow: auto;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.28) rgba(255, 255, 255, 0.03);
 }
 
 .control-panel::-webkit-scrollbar {
-  display: none;
+  width: 8px;
+}
+
+.control-panel::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 4px;
+  margin: 6px 0;
+}
+
+.control-panel::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.26);
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  transition: background-color 0.18s ease;
+}
+
+.control-panel::-webkit-scrollbar-thumb:hover {
+  background: var(--mantine-color-teal-6, #14b8a6);
+  border-color: rgba(20, 184, 166, 0.3);
+}
+
+.control-panel::-webkit-scrollbar-thumb:active {
+  background: var(--mantine-color-teal-7, #0d9488);
 }
 
 .main-mode-tabs-list {
@@ -662,6 +688,34 @@ body {
   min-height: 0;
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.28) rgba(255, 255, 255, 0.03);
+}
+
+.table-wrap::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.table-wrap::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.03);
+  border-radius: 4px;
+}
+
+.table-wrap::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.24);
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  transition: background-color 0.18s ease;
+}
+
+.table-wrap::-webkit-scrollbar-thumb:hover {
+  background: var(--mantine-color-teal-6, #14b8a6);
+  border-color: rgba(20, 184, 166, 0.3);
+}
+
+.table-wrap::-webkit-scrollbar-thumb:active {
+  background: var(--mantine-color-teal-7, #0d9488);
 }
 
 .task-table {
@@ -973,6 +1027,24 @@ body {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.mode-selection-grid {
+  margin-bottom: 2px;
+}
+
+.mode-card {
+  user-select: none;
+  cursor: pointer;
+}
+
+.mode-card:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.2);
+}
+
+.mode-card-active {
+  box-shadow: 0 0 0 1px rgba(20, 184, 166, 0.35);
 }
 
 @media (max-width: 1050px) {

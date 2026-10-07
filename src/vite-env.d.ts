@@ -19,10 +19,13 @@ interface NormalizedPageRect {
 }
 
 interface PdfProcessPayload {
-  mode: ProcessMode;
+  mode: ProcessMode | "pipeline";
+  modes?: ProcessMode[];
   files: string[];
   outputDir: string;
   options: {
+    modes?: ProcessMode[];
+    targetOutputFile?: string;
     sourcePassword?: string;
     sourcePasswords?: Record<string, string>;
     preserveDirStructure?: boolean;
@@ -30,6 +33,7 @@ interface PdfProcessPayload {
     appendSuffix?: boolean;
     convertScreenAnnotations?: boolean;
     removeTiledText?: boolean;
+    removeBackgroundImages?: boolean;
     removeLargeRotatedText?: boolean;
     removeOcgLayers?: boolean;
     removeArtifacts?: boolean;
@@ -43,6 +47,7 @@ interface PdfProcessPayload {
     selectedOcgLayers?: string[];
     selectedWatermarkAnnotIds?: string[];
     selectedTiledTextIds?: string[];
+    selectedBackgroundImageIds?: string[];
     hardWatermarkPreset?: HardWatermarkPreset;
     hardWatermarkQuality?: HardWatermarkQuality;
     hardWatermarkColors?: PickedWatermarkColor[];
@@ -261,11 +266,26 @@ interface UpdateMetadataResponse {
   message?: string;
 }
 
+interface SelectPdfFoldersResponse {
+  canceled: boolean;
+  files: string[];
+  folderCount: number;
+}
+
+interface SavePdfDialogResponse {
+  canceled: boolean;
+  filePath?: string;
+}
+
 interface Window {
   pdfTool: {
     selectPdfs: () => Promise<string[]>;
+    selectPdfFolders: () => Promise<SelectPdfFoldersResponse>;
     selectFolder: () => Promise<string>;
+    savePdfDialog: (defaultName?: string) => Promise<SavePdfDialogResponse>;
+    expandPaths: (paths: string[]) => Promise<string[]>;
     openPath: (targetPath: string) => Promise<void>;
+    showItemInFolder: (targetPath: string) => Promise<{ ok: boolean; message?: string }>;
     openExternal: (targetUrl: string) => Promise<{ ok: boolean; message?: string }>;
     openLog: () => Promise<string>;
     getLogPath: () => Promise<string>;
@@ -285,7 +305,7 @@ interface Window {
       file: string,
       sourcePassword: string,
       page: number,
-      processMode: ProcessMode,
+      processMode: ProcessMode | "pipeline",
       options: any,
     ) => Promise<PdfPreviewEffectResponse>;
     previewPdfRegion: (

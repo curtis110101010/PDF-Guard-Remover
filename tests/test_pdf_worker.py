@@ -734,6 +734,159 @@ Q
         self.assertEqual(os.path.basename(out_path), "suffix_test.pdf")
         self.assertTrue(os.path.exists(out_path))
 
+    def test_background_watermark_image_detection_and_removal(self):
+        # Create a test PDF with light-gray background watermark image (794x1123, 98% white, 2% light gray 244)
+        doc = fitz.open()
+        page = doc.new_page(width=595.28, height=841.89)
+
+        w, h = 600, 800
+        # Create image samples: mostly 255 (white), with some 244 (light gray text watermark)
+        samples = bytearray(b"\xff" * (w * h * 3))
+        # Draw some light-gray watermark pixels (color 244, 244, 244)
+        for i in range(100, 300):
+            for j in range(100, 300):
+                offset = (i * w + j) * 3
+                samples[offset] = 244
+                samples[offset + 1] = 244
+                samples[offset + 2] = 244
+
+        pix = fitz.Pixmap(fitz.csRGB, w, h, bytes(samples), False)
+        img_bytes = pix.tobytes("png")
+        page.insert_image(page.rect, stream=img_bytes)
+        page.insert_text((50, 200), "Real Textbook Content Line", fontsize=16)
+
+        test_pdf = os.path.join(self.dir_path, "bg_watermark_test.pdf")
+        doc.save(test_pdf)
+        doc.close()
+
+        # 1. Analyze targets
+        analysis = worker.analyze_soft_watermark_targets(test_pdf, "", 0)
+        bg_target = next((t for t in analysis["targets"] if t["key"] == "removeBackgroundImages"), None)
+        self.assertIsNotNone(bg_target)
+        self.assertTrue(bg_target["detected"])
+        self.assertEqual(bg_target["count"], 1)
+
+        # 2. Preview effect
+        prev = worker.render_pdf_preview_effect(test_pdf, "", 0, "watermark")
+        self.assertTrue(prev["ok"])
+        self.assertIn("已成功移除", prev["info"])
+
+        # 3. Removal
+        out_pdf = os.path.join(self.dir_path, "bg_watermark_cleaned.pdf")
+        worker.remove_soft_watermark(test_pdf, out_pdf, "", {})
+
+        doc_clean = fitz.open(out_pdf)
+        p_clean = doc_clean[0]
+        self.assertIn("Real Textbook Content Line", p_clean.get_text())
+
+        # Verify pixels: the light gray (244) in the watermark area was 40,000+ pixels, now only <= 10 antialiasing pixels
+        clean_pix = p_clean.get_pixmap(dpi=72)
+        import numpy as np
+        arr = np.frombuffer(clean_pix.samples, dtype=np.uint8).reshape((clean_pix.height, clean_pix.width, clean_pix.n))
+        count_244 = int(np.sum((arr[:, :, 0] == 244) & (arr[:, :, 1] == 244) & (arr[:, :, 2] == 244)))
+        self.assertLess(count_244, 15)
+        clean_pix = None
+        p_clean = None
+        doc_clean.close()
+
+    def test_pipeline_batch_execution(self):
+        # Create PDF with annotation
+        pdf_path = self.create_sample_pdf("pipeline_sample.pdf", pages=2, add_annotation=True)
+        out_dir = os.path.join(self.dir_path, "pipeline_out")
+        os.makedirs(out_dir, exist_ok=True)
+
+        res = worker.run({
+            "modes": ["unlock", "annotations"],
+            "files": [pdf_path],
+            "outputDir": out_dir,
+            "options": {"appendSuffix": True},
+        })
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(res["items"]), 1)
+        item = res["items"][0]
+        self.assertTrue(item["ok"])
+        self.assertTrue(item["output"].endswith("-processed.pdf"))
+        self.assertTrue(os.path.exists(item["output"]))
+
+        # Verify annotations were stripped
+        doc = fitz.open(item["output"])
+        for p in doc:
+            self.assertEqual(len(list(p.annots() or [])), 0)
+        doc.close()
+
+    def test_pipeline_tolerance_when_target_missing(self):
+        # PDF with annotations but NO watermark
+        pdf_path = self.create_sample_pdf("pipeline_no_wm.pdf", pages=2, add_annotation=True)
+        out_dir = os.path.join(self.dir_path, "pipeline_tol_out")
+        os.makedirs(out_dir, exist_ok=True)
+
+        # In pipeline mode, watermark step finds nothing but must NOT abort annotations or unlock
+        res = worker.run({
+            "modes": ["unlock", "watermark", "annotations"],
+            "files": [pdf_path],
+            "outputDir": out_dir,
+            "options": {"appendSuffix": True},
+        })
+        self.assertTrue(res["ok"])
+        item = res["items"][0]
+        self.assertTrue(item["ok"])
+        self.assertIn("清理", item["message"])
+
+        doc = fitz.open(item["output"])
+        for p in doc:
+            self.assertEqual(len(list(p.annots() or [])), 0)
+        doc.close()
+
+    def test_pipeline_preview_effect(self):
+        pdf_path = self.create_sample_pdf("pipeline_prev.pdf", pages=1, add_annotation=True)
+        prev = worker.render_pdf_preview_effect(
+            pdf_path,
+            "",
+            0,
+            "pipeline",
+            {"modes": ["unlock", "annotations"]},
+        )
+        self.assertTrue(prev["ok"])
+        self.assertTrue(prev["dataUrl"].startswith("data:image/jpeg;base64,"))
+        self.assertIn("注释", prev["info"])
+
+    def test_pipeline_all_modes_execution(self):
+        # Create PDF with both hard watermark and annotation
+        pdf_path = self.create_hard_watermark_pdf("pipeline_all.pdf", pages=1)
+        doc = fitz.open(pdf_path)
+        doc[0].add_highlight_annot(fitz.Rect(50, 90, 200, 110))
+        doc.saveIncr()
+        doc.close()
+
+        out_dir = os.path.join(self.dir_path, "pipeline_all_out")
+        os.makedirs(out_dir, exist_ok=True)
+
+        res = worker.run({
+            "modes": ["unlock", "watermark", "annotations", "hardWatermark"],
+            "files": [pdf_path],
+            "outputDir": out_dir,
+            "options": {"appendSuffix": True},
+        })
+        self.assertTrue(res["ok"])
+        item = res["items"][0]
+        self.assertTrue(item["ok"])
+        self.assertTrue(os.path.exists(item["output"]))
+    def test_target_output_file_export(self):
+        pdf_path = self.create_sample_pdf("target_out_src.pdf", pages=1, add_annotation=True)
+        custom_out = os.path.join(self.dir_path, "CustomSubfolder", "exported_custom.pdf")
+
+        res = worker.run({
+            "mode": "pipeline",
+            "modes": ["unlock", "annotations"],
+            "files": [pdf_path],
+            "options": {"targetOutputFile": custom_out},
+        })
+        self.assertTrue(res["ok"])
+        item = res["items"][0]
+        self.assertTrue(item["ok"])
+        self.assertEqual(os.path.abspath(item["output"]), os.path.abspath(custom_out))
+        self.assertTrue(os.path.exists(custom_out))
+
 
 if __name__ == "__main__":
     unittest.main()

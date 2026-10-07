@@ -22,8 +22,12 @@ window.addEventListener(
 
 contextBridge.exposeInMainWorld("pdfTool", {
   selectPdfs: () => ipcRenderer.invoke("dialog:select-pdfs"),
+  selectPdfFolders: () => ipcRenderer.invoke("dialog:select-pdf-folders"),
   selectFolder: () => ipcRenderer.invoke("dialog:select-folder"),
+  savePdfDialog: (defaultName) => ipcRenderer.invoke("dialog:save-pdf", defaultName),
+  expandPaths: (paths) => ipcRenderer.invoke("pdf:expand-paths", paths),
   openPath: (targetPath) => ipcRenderer.invoke("shell:open-path", targetPath),
+  showItemInFolder: (targetPath) => ipcRenderer.invoke("shell:show-item-in-folder", targetPath),
   openExternal: (targetUrl) => ipcRenderer.invoke("shell:open-external", targetUrl),
   openLog: () => ipcRenderer.invoke("logs:open"),
   getLogPath: () => ipcRenderer.invoke("logs:path"),
