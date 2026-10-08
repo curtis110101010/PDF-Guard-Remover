@@ -1069,6 +1069,30 @@ body {
   box-shadow: 0 0 0 1px rgba(20, 184, 166, 0.35);
 }
 
+.feature-setting-card {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  padding: 12px;
+  transition: border-color 0.18s ease, background-color 0.18s ease;
+}
+
+.feature-setting-card:hover {
+  border-color: rgba(255, 255, 255, 0.15);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.export-options-paper,
+.export-options-paper .mantine-Checkbox-label,
+.export-options-paper .mantine-Checkbox-description,
+.export-options-paper .mantine-Text-root {
+  color: #fff !important;
+}
+
+.export-options-paper .mantine-Checkbox-description {
+  color: rgba(255, 255, 255, 0.95) !important;
+}
+
 @media (max-width: 1050px) {
   body {
     min-width: 0;

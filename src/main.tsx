@@ -101,9 +101,9 @@ const modes = [
   {
     value: "unlock",
     label: "去权限锁",
-    title: "批量去除 PDF 权限限制",
-    description: "无损去除文档编辑修改、打印限制及签名签章锁定。不支持去除打开密码，若文件有打开密码，处理时会提示用户输入。",
-    shortDesc: "解除编辑修改、打印限制及签名锁定",
+    title: "批量去除 PDF 权限与签章图章限制",
+    description: "无损去除文档编辑修改、打印限制、数字签名签章及图章锁定。不支持去除打开密码，若文件有打开密码，处理时会提示用户输入。",
+    shortDesc: "解除编辑修改、打印限制、签名及图章锁定",
     icon: UnlockKeyhole,
   },
   {
@@ -3335,9 +3335,22 @@ function App() {
         size="lg"
       >
         <Stack gap="md">
-          <Alert color="teal" variant="light" icon={<Info size={18} />} title="支持试用导出 1 次 · 免费高清预览">
+          <Alert
+            color={trialRemaining > 0 ? "teal" : "blue"}
+            variant="light"
+            icon={<Info size={18} />}
+            title={trialRemaining > 0 ? "支持试用导出 1 次 · 免费高清预览" : "免费高清效果预览 · 3步使用指南"}
+          >
             <Text size="sm">
-              欢迎使用 PDF Guard Remover！未激活版本支持<strong>1 次免费试用导出</strong>与<strong>无限制【效果预览】</strong>，您可以实时比对去权限锁、去除水印及清理批注前后的效果，并实际导出 1 个文件验证。请按照以下 <strong>3 个步骤</strong>使用：
+              {trialRemaining > 0 ? (
+                <>
+                  欢迎使用 PDF Guard Remover！未激活版本支持<strong>1 次免费试用导出</strong>与<strong>无限制【效果预览】</strong>，您可以实时比对去权限锁、去除水印及清理批注前后的效果，并实际导出 1 个文件验证。请按照以下 <strong>3 个步骤</strong>使用：
+                </>
+              ) : (
+                <>
+                  欢迎使用 PDF Guard Remover！您的 1 次免费试用导出额度已使用完毕，但仍可<strong>无限制使用【效果预览】</strong>，实时比对去权限锁、去除水印及清理批注前后的高清效果。如需批量处理与导出，请点击激活获取永久授权。使用步骤如下：
+                </>
+              )}
             </Text>
           </Alert>
 
@@ -3395,11 +3408,19 @@ function App() {
                       第 3 步
                     </Badge>
                     <Text fw={700} size="sm">
-                      体验 1 次试用导出或永久激活
+                      {trialRemaining > 0 ? "体验 1 次试用导出或永久激活" : "获取永久激活授权批量导出"}
                     </Text>
                   </Group>
                   <Text size="xs" c="dimmed">
-                    在效果预览窗口或任务列表中确认去除效果满意后，可点击【导出此 PDF 文件】体验 <strong>1 次免费试用导出</strong>；若需继续批量处理，可点击右上角【软件激活】获取永久激活授权。
+                    {trialRemaining > 0 ? (
+                      <>
+                        在效果预览窗口或任务列表中确认去除效果满意后，可点击【导出此 PDF 文件】体验 <strong>1 次免费试用导出</strong>；若需继续批量处理，可点击右上角【软件激活】获取永久激活授权。
+                      </>
+                    ) : (
+                      <>
+                        在效果预览窗口中确认去除效果满意后，若需导出处理后的文件或进行批量处理，可点击右上角【软件激活】输入授权码获取永久激活授权。
+                      </>
+                    )}
                   </Text>
                 </Stack>
               </Group>
@@ -3417,7 +3438,7 @@ function App() {
                 setActivationOpened(true);
               }}
             >
-              已有激活码？去激活
+              查看本机机器码，去激活
             </Button>
 
             <Group gap="xs">
@@ -3441,7 +3462,7 @@ function App() {
                 size="sm"
                 onClick={() => setTrialGuideOpened(false)}
               >
-                我知道了，开始体验
+                {trialRemaining > 0 ? "我知道了，开始体验" : "我知道了"}
               </Button>
             </Group>
           </Group>
@@ -3578,15 +3599,15 @@ function App() {
                   color={trialRemaining > 0 ? "yellow" : "red"}
                   style={{ cursor: "pointer" }}
                   onClick={() => {
-                    if (trialRemaining > 0) {
-                      setTrialGuideOpened(true);
-                    } else {
-                      setActivationOpened(true);
-                    }
+                    setTrialGuideOpened(true);
                   }}
-                  title={trialRemaining > 0 ? `未激活版本支持试用导出 ${trialRemaining} 次，点击查看使用引导` : "试用导出额度已用完，点击前往激活"}
+                  title={
+                    trialRemaining > 0
+                      ? `点击打开使用引导（试用剩余 ${trialRemaining} 次）`
+                      : "点击打开使用引导（试用额度已用完）"
+                  }
                 >
-                  {trialRemaining > 0 ? `未激活 (试用剩余 ${trialRemaining} 次)` : "未激活 (试用已用完)"}
+                  {trialRemaining > 0 ? `使用引导 (试用剩余 ${trialRemaining} 次)` : "使用引导 (试用已用完)"}
                 </Badge>
               )}
               <Badge variant="light" color="teal" leftSection={<ShieldCheck size={14} />}>
@@ -3756,7 +3777,7 @@ function App() {
                     />
                   </Group>
 
-                  <Paper withBorder p="xs" radius="sm" style={{ backgroundColor: "var(--mantine-color-default-hover)" }}>
+                  <Paper withBorder p="xs" radius="sm" className="export-options-paper" style={{ backgroundColor: "var(--mantine-color-default-hover)" }}>
                     <Stack gap={exportOptionsOpened ? 8 : 0}>
                       <Group
                         justify="space-between"
@@ -3765,8 +3786,8 @@ function App() {
                         onClick={() => setExportOptionsOpened((prev) => !prev)}
                       >
                         <Group gap={6} align="center">
-                          <Text size="xs" fw={700} c="dimmed">
-                            导出输出选项
+                          <Text size="xs" fw={700} c="white" style={{ color: "#fff" }}>
+                            导出选项
                           </Text>
                           {replaceOriginal && (
                             <Badge size="xs" color="red" variant="filled">
@@ -3785,7 +3806,7 @@ function App() {
                           )}
                         </Group>
                         <Group gap={4} align="center">
-                          <Text size="xs" c="dimmed">
+                          <Text size="xs" c="white" style={{ color: "#fff" }}>
                             {exportOptionsOpened ? "收起" : "展开"}
                           </Text>
                           <ChevronDown
@@ -3793,7 +3814,7 @@ function App() {
                             style={{
                               transform: exportOptionsOpened ? "rotate(180deg)" : undefined,
                               transition: "transform 200ms ease",
-                              color: "var(--mantine-color-dimmed)",
+                              color: "#fff",
                             }}
                           />
                         </Group>
@@ -3803,9 +3824,13 @@ function App() {
                         <Stack gap={8} pt={6}>
                           <Checkbox
                             size="xs"
+                            styles={{
+                              label: { color: "#fff" },
+                              description: { color: "#fff" },
+                            }}
                             label={
                               <Group gap={6} align="center">
-                                <Text size="xs" fw={replaceOriginal ? 700 : 500} c={replaceOriginal ? "red.7" : undefined}>
+                                <Text size="xs" fw={replaceOriginal ? 700 : 500} style={{ color: replaceOriginal ? "#ff8787" : "#fff" }}>
                                   直接替换原文件
                                 </Text>
                                 <Badge size="xs" color="red" variant="light">
@@ -3821,7 +3846,11 @@ function App() {
 
                           <Checkbox
                             size="xs"
-                            label="按原目录结构导出"
+                            styles={{
+                              label: { color: "#fff" },
+                              description: { color: "#fff" },
+                            }}
+                            label={<Text size="xs" style={{ color: "#fff" }}>按原目录结构导出</Text>}
                             description="任务列表文件来自多个文件夹时，在指定目录导出后依然按各自的文件夹名进行归类"
                             checked={preserveDirStructure}
                             disabled={replaceOriginal}
@@ -3830,7 +3859,11 @@ function App() {
 
                           <Checkbox
                             size="xs"
-                            label="导出文件名添加后缀"
+                            styles={{
+                              label: { color: "#fff" },
+                              description: { color: "#fff" },
+                            }}
+                            label={<Text size="xs" style={{ color: "#fff" }}>导出文件名添加后缀</Text>}
                             description="勾选后输出文件名将自动附带处理标识后缀（如 -unlocked）；取消勾选则保持原文件名"
                             checked={appendSuffix}
                             disabled={replaceOriginal}
@@ -3845,93 +3878,180 @@ function App() {
 
                   <Stack gap="sm">
                     {selectedModes.includes("unlock") && (
-                      <Stack gap={6}>
-                        {selectedModes.length > 1 && (
-                          <Group gap={6} align="center">
-                            <ThemeIcon size={20} radius="xs" color="teal" variant="light">
-                              <UnlockKeyhole size={12} />
-                            </ThemeIcon>
-                            <Text size="xs" fw={700} c="dimmed">
-                              去权限锁高级设置
-                            </Text>
+                      <Paper className="feature-setting-card">
+                        <Stack gap={8}>
+                          <Group justify="space-between" align="center">
+                            <Group gap={6} align="center">
+                              <ThemeIcon size={20} radius="xs" color="teal" variant="light">
+                                <UnlockKeyhole size={12} />
+                              </ThemeIcon>
+                              <Text size="xs" fw={700}>
+                                去权限锁高级设置
+                              </Text>
+                            </Group>
+                            <Badge size="xs" color="teal" variant="light">
+                              无损解密
+                            </Badge>
                           </Group>
-                        )}
-                        <Checkbox
-                          label="自动将 Screen 注释转换为普通图片"
-                          description="自动识别文档中的 Screen 多媒体/交互注释，将其以印刷级高清图像直接嵌入页面，并彻底移除原注释对象，避免阅读器弹出插件提示或限制编辑。"
-                          checked={convertScreenAnnotations}
-                          onChange={(event) => setConvertScreenAnnotations(event.currentTarget.checked)}
-                        />
-                      </Stack>
+                          <Text size="xs" c="dimmed">
+                            支持无损移除文档编辑与打印限制、数字签名签章及图章锁定，保留签章外观并恢复完整编辑权限。
+                          </Text>
+                          <Checkbox
+                            label="自动将 Screen 注释转换为普通图片"
+                            description="自动识别文档中的 Screen 多媒体/交互注释，将其以印刷级高清图像直接嵌入页面，并彻底移除原注释对象，避免阅读器弹出插件提示或限制编辑。"
+                            checked={convertScreenAnnotations}
+                            onChange={(event) => setConvertScreenAnnotations(event.currentTarget.checked)}
+                          />
+                        </Stack>
+                      </Paper>
                     )}
 
                     {selectedModes.includes("watermark") && (
-                      <Paper withBorder p="xs" radius="sm" style={{ backgroundColor: "rgba(20, 184, 166, 0.05)" }}>
-                        <Group gap="xs" align="center">
-                          <ThemeIcon size={22} radius="sm" color="teal" variant="light">
-                            <Wand2 size={13} />
-                          </ThemeIcon>
-                          <Text size="xs" fw={600} c="teal.4">去软水印说明</Text>
-                        </Group>
-                        <Text size="xs" c="dimmed" mt={4}>
-                          采用原生无损矢量结构过滤，自动识别 OCG 图层、平铺背景底图、透明旋转文字与水印批注。可在任务列表点击【效果预览】查看与筛选。
-                        </Text>
+                      <Paper className="feature-setting-card">
+                        <Stack gap={8}>
+                          <Group justify="space-between" align="center">
+                            <Group gap={6} align="center">
+                              <ThemeIcon size={20} radius="xs" color="cyan" variant="light">
+                                <Wand2 size={12} />
+                              </ThemeIcon>
+                              <Text size="xs" fw={700}>
+                                去软水印高级设置
+                              </Text>
+                            </Group>
+                            <Badge size="xs" color="cyan" variant="light">
+                              无损矢量过滤
+                            </Badge>
+                          </Group>
+
+                          <Text size="xs" c="dimmed">
+                            勾选要识别并清理的浮水印类型（默认全选）：
+                          </Text>
+
+                          <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
+                            <Checkbox
+                              size="xs"
+                              label="平铺半透明文字"
+                              checked={removeTiledText}
+                              onChange={(e) => {
+                                setRemoveTiledText(e.currentTarget.checked);
+                                setSoftWatermarkCustomTargets(true);
+                              }}
+                            />
+                            <Checkbox
+                              size="xs"
+                              label="平铺底图 / 浅色背景"
+                              checked={removeBackgroundImages}
+                              onChange={(e) => {
+                                setRemoveBackgroundImages(e.currentTarget.checked);
+                                setSoftWatermarkCustomTargets(true);
+                              }}
+                            />
+                            <Checkbox
+                              size="xs"
+                              label="分层 OCG / 图层"
+                              checked={removeOcgLayers}
+                              onChange={(e) => {
+                                setRemoveOcgLayers(e.currentTarget.checked);
+                                setSoftWatermarkCustomTargets(true);
+                              }}
+                            />
+                            <Checkbox
+                              size="xs"
+                              label="页眉页脚图片徽标"
+                              checked={removeFooterImages}
+                              onChange={(e) => {
+                                setRemoveFooterImages(e.currentTarget.checked);
+                                setSoftWatermarkCustomTargets(true);
+                              }}
+                            />
+                            <Checkbox
+                              size="xs"
+                              label="水印批注与图章"
+                              checked={removeWatermarkAnnots}
+                              onChange={(e) => {
+                                setRemoveWatermarkAnnots(e.currentTarget.checked);
+                                setSoftWatermarkCustomTargets(true);
+                              }}
+                            />
+                          </SimpleGrid>
+
+                          <Text size="xs" c="dimmed" mt={2}>
+                            采用原生无损矢量结构过滤。可在右侧任务列表点击【效果预览】查看与精细筛选。
+                          </Text>
+
+                          {files.length > 0 && (
+                            <Button
+                              variant="light"
+                              color="cyan"
+                              size="xs"
+                              leftSection={<Eye size={14} />}
+                              onClick={() => openEffectPreviewForFile(files[0])}
+                            >
+                              预览效果并精细筛选水印目标
+                            </Button>
+                          )}
+                        </Stack>
                       </Paper>
                     )}
 
                     {selectedModes.includes("annotations") && (
-                      <Stack gap="xs">
-                        {selectedModes.length > 1 && (
-                          <Group gap={6} align="center">
-                            <ThemeIcon size={20} radius="xs" color="blue" variant="light">
-                              <MessageSquareOff size={12} />
-                            </ThemeIcon>
-                            <Text size="xs" fw={700} c="dimmed">
-                              清理注释与页眉页脚设置
-                            </Text>
+                      <Paper className="feature-setting-card">
+                        <Stack gap={8}>
+                          <Group justify="space-between" align="center">
+                            <Group gap={6} align="center">
+                              <ThemeIcon size={20} radius="xs" color="blue" variant="light">
+                                <MessageSquareOff size={12} />
+                              </ThemeIcon>
+                              <Text size="xs" fw={700}>
+                                清理注释与页眉页脚设置
+                              </Text>
+                            </Group>
+                            <Badge size="xs" color="blue" variant="light">
+                              批注 / 边距文字
+                            </Badge>
                           </Group>
-                        )}
-                        <Group grow align="flex-start">
-                          <Checkbox
-                            label="同时清理页眉文字"
-                            description={headerRange ? "按已框选范围清理（可编辑保留背景，不可编辑背景变白）" : "勾选自动弹出框选范围（未框选则自动清理顶部短文本）"}
-                            checked={clearHeaderText}
-                            onChange={(event) => {
-                              const checked = event.currentTarget.checked;
-                              setClearHeaderText(checked);
-                              if (checked) {
-                                openRangePicker("header");
-                              }
-                            }}
-                          />
-                          <Checkbox
-                            label="同时清理页脚文字"
-                            description={footerRange ? "按已框选范围清理（可编辑保留背景，不可编辑背景变白）" : "勾选自动弹出框选范围（未框选则自动清理底部短文本）"}
-                            checked={clearFooterText}
-                            onChange={(event) => {
-                              const checked = event.currentTarget.checked;
-                              setClearFooterText(checked);
-                              if (checked) {
-                                openRangePicker("footer");
-                              }
-                            }}
-                          />
-                        </Group>
-                        <Button variant="light" leftSection={<Crop size={16} />} onClick={() => openRangePicker()} disabled={!files.length}>
-                          {headerRange || footerRange ? "调整页眉页脚框选范围" : "预览 PDF 并框选清理范围"}
-                        </Button>
-                      </Stack>
+                          <Group grow align="flex-start">
+                            <Checkbox
+                              label="同时清理页眉文字"
+                              description={headerRange ? "按已框选范围清理（可编辑保留背景，不可编辑背景变白）" : "勾选自动弹出框选范围（未框选则自动清理顶部短文本）"}
+                              checked={clearHeaderText}
+                              onChange={(event) => {
+                                const checked = event.currentTarget.checked;
+                                setClearHeaderText(checked);
+                                if (checked) {
+                                  openRangePicker("header");
+                                }
+                              }}
+                            />
+                            <Checkbox
+                              label="同时清理页脚文字"
+                              description={footerRange ? "按已框选范围清理（可编辑保留背景，不可编辑背景变白）" : "勾选自动弹出框选范围（未框选则自动清理底部短文本）"}
+                              checked={clearFooterText}
+                              onChange={(event) => {
+                                const checked = event.currentTarget.checked;
+                                setClearFooterText(checked);
+                                if (checked) {
+                                  openRangePicker("footer");
+                                }
+                              }}
+                            />
+                          </Group>
+                          <Button variant="light" leftSection={<Crop size={16} />} onClick={() => openRangePicker()} disabled={!files.length}>
+                            {headerRange || footerRange ? "调整页眉页脚框选范围" : "预览 PDF 并框选清理范围"}
+                          </Button>
+                        </Stack>
+                      </Paper>
                     )}
 
                     {selectedModes.includes("hardWatermark") && (
-                      <Stack gap="sm">
-                        {selectedModes.length > 1 && (
+                      <Paper className="feature-setting-card">
+                        <Stack gap={8}>
                           <Group justify="space-between" align="center">
                             <Group gap={6} align="center">
                               <ThemeIcon size={20} radius="xs" color="orange" variant="light">
                                 <ImageOff size={12} />
                               </ThemeIcon>
-                              <Text size="xs" fw={700} c="dimmed">
+                              <Text size="xs" fw={700}>
                                 去硬水印高级设置
                               </Text>
                             </Group>
@@ -3939,70 +4059,70 @@ function App() {
                               光栅化擦除
                             </Badge>
                           </Group>
-                        )}
-                        <Stack gap={6}>
-                          <Text size="sm" fw={600}>清晰度选择</Text>
-                          <SegmentedControl
-                            value={hardWatermarkQuality}
-                            onChange={(value) => setHardWatermarkQuality(value as HardWatermarkQuality)}
-                            data={[
-                              {
-                                label: segmentedTooltipLabel("标准 216 DPI", "适合日常阅读和普通打印，兼顾清晰度、处理速度和输出文件体积。"),
-                                value: "balanced",
-                              },
-                              {
-                                label: segmentedTooltipLabel("高清 300 DPI", "适合细小文字和高质量打印，处理时间更长，输出文件体积也更大。"),
-                                value: "high",
-                              },
-                            ]}
-                          />
+                          <Stack gap={6}>
+                            <Text size="sm" fw={600}>清晰度选择</Text>
+                            <SegmentedControl
+                              value={hardWatermarkQuality}
+                              onChange={(value) => setHardWatermarkQuality(value as HardWatermarkQuality)}
+                              data={[
+                                {
+                                  label: segmentedTooltipLabel("标准 216 DPI", "适合日常阅读和普通打印，兼顾清晰度、处理速度和输出文件体积。"),
+                                  value: "balanced",
+                                },
+                                {
+                                  label: segmentedTooltipLabel("高清 300 DPI", "适合细小文字和高质量打印，处理时间更长，输出文件体积也更大。"),
+                                  value: "high",
+                                },
+                              ]}
+                            />
+                          </Stack>
+                          <Stack gap={6}>
+                            <Text size="sm" fw={600}>自动选择功能</Text>
+                            <SegmentedControl
+                              value={hardWatermarkPreset}
+                              onChange={(value) => setHardWatermarkPreset(value as HardWatermarkPreset)}
+                              disabled={pickedWatermarkColors.length > 0}
+                              data={[
+                                {
+                                  label: segmentedTooltipLabel("保守", "只清理更浅、更接近中性的灰色像素，误伤风险较低，适合包含浅灰正文或底纹的文档。"),
+                                  value: "light",
+                                },
+                                {
+                                  label: segmentedTooltipLabel("标准", "扩大浅灰色识别范围，适合大多数普通浅灰硬水印。"),
+                                  value: "standard",
+                                },
+                              ]}
+                            />
+                          </Stack>
+                          <Stack gap={6}>
+                            <Text size="sm" fw={600}>手动选择功能（高阶）</Text>
+                            <Tooltip
+                              label="彩色水印及自动清理无法去除的水印，请框选水印区域分析色阶后再处理。启用手动选择功能后，自动选择功能将暂时禁用。"
+                              withArrow
+                              multiline
+                              w={320}
+                              openDelay={350}
+                            >
+                              <span className="advanced-feature-tooltip-target">
+                                <Button
+                                  variant="light"
+                                  leftSection={<Pipette size={16} />}
+                                  onClick={openColorPicker}
+                                  disabled={!files.length}
+                                  fullWidth
+                                >
+                                  {pickedWatermarkColors.length ? `已分析 ${pickedWatermarkColors.length} 个色阶` : "框选彩色水印并分析色阶"}
+                                </Button>
+                              </span>
+                            </Tooltip>
+                          </Stack>
+                          {pickedWatermarkColors.length > 0 && (
+                            <Text size="xs" c="dimmed">
+                              已启用手动选择功能，只擦除与分析色阶相近的像素；自动选择功能已禁用。
+                            </Text>
+                          )}
                         </Stack>
-                        <Stack gap={6}>
-                          <Text size="sm" fw={600}>自动选择功能</Text>
-                          <SegmentedControl
-                            value={hardWatermarkPreset}
-                            onChange={(value) => setHardWatermarkPreset(value as HardWatermarkPreset)}
-                            disabled={pickedWatermarkColors.length > 0}
-                            data={[
-                              {
-                                label: segmentedTooltipLabel("保守", "只清理更浅、更接近中性的灰色像素，误伤风险较低，适合包含浅灰正文或底纹的文档。"),
-                                value: "light",
-                              },
-                              {
-                                label: segmentedTooltipLabel("标准", "扩大浅灰色识别范围，适合大多数普通浅灰硬水印。"),
-                                value: "standard",
-                              },
-                            ]}
-                          />
-                        </Stack>
-                        <Stack gap={6}>
-                          <Text size="sm" fw={600}>手动选择功能（高阶）</Text>
-                          <Tooltip
-                            label="彩色水印及自动清理无法去除的水印，请框选水印区域分析色阶后再处理。启用手动选择功能后，自动选择功能将暂时禁用。"
-                            withArrow
-                            multiline
-                            w={320}
-                            openDelay={350}
-                          >
-                            <span className="advanced-feature-tooltip-target">
-                              <Button
-                                variant="light"
-                                leftSection={<Pipette size={16} />}
-                                onClick={openColorPicker}
-                                disabled={!files.length}
-                                fullWidth
-                              >
-                                {pickedWatermarkColors.length ? `已分析 ${pickedWatermarkColors.length} 个色阶` : "框选彩色水印并分析色阶"}
-                              </Button>
-                            </span>
-                          </Tooltip>
-                        </Stack>
-                        {pickedWatermarkColors.length > 0 && (
-                          <Text size="xs" c="dimmed">
-                            已启用手动选择功能，只擦除与分析色阶相近的像素；自动选择功能已禁用。
-                          </Text>
-                        )}
-                      </Stack>
+                      </Paper>
                     )}
 
                   </Stack>
@@ -4052,14 +4172,10 @@ function App() {
                       >
                         <Play size={16} className="start-processing-play-icon" />
                         {busy
-                          ? `正在处理并导出 ${Math.round(progressPercent)}%`
+                          ? `正在处理 ${Math.round(progressPercent)}%`
                           : !isActivated && trialRemaining > 0
-                          ? selectedModes.length > 1
-                            ? `开始试用导出 PDF (${selectedModes.length}项 · 剩${trialRemaining}次)`
-                            : `开始试用导出 PDF (剩${trialRemaining}次)`
-                          : selectedModes.length > 1
-                          ? `开始组合导出 PDF (${selectedModes.length}项)`
-                          : "开始导出 PDF 文件"}
+                          ? `开始处理 (试用剩${trialRemaining}次)`
+                          : "开始处理"}
                       </ShinyButton>
                     </div>
                     {!canRun && (
