@@ -887,6 +887,94 @@ Q
         self.assertEqual(os.path.abspath(item["output"]), os.path.abspath(custom_out))
         self.assertTrue(os.path.exists(custom_out))
 
+    def test_remove_header_footer_editable_text_preserves_background(self):
+        pdf_path = os.path.join(self.dir_path, "header_editable_bg.pdf")
+        doc = fitz.open()
+        p = doc.new_page(width=300, height=400)
+        # Blue banner
+        p.draw_rect(fitz.Rect(0, 0, 300, 50), fill=(0.2, 0.4, 0.8))
+        p.insert_text((50, 30), "Company Confidential", fontsize=12, color=(1, 1, 1))
+        doc.save(pdf_path)
+        doc.close()
+
+        doc2 = fitz.open(pdf_path)
+        removed = worker.remove_header_footer_text(
+            doc2,
+            clear_header=True,
+            clear_footer=False,
+            header_range={"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 0.15},
+        )
+        self.assertGreater(removed, 0)
+        p2 = doc2[0]
+        self.assertEqual(p2.get_text().strip(), "")
+        pix = p2.get_pixmap()
+        # Verify blue banner is preserved (not whitened out)
+        banner_color = pix.pixel(20, 25)
+        self.assertEqual(banner_color, (51, 102, 204))
+        # Verify where text was is now the blue background color, NOT white (255, 255, 255)
+        text_pos_color = pix.pixel(50, 30)
+        self.assertEqual(text_pos_color, (51, 102, 204))
+        doc2.close()
+
+    def test_remove_header_footer_non_editable_text_whitens_background(self):
+        pdf_path = os.path.join(self.dir_path, "footer_non_editable.pdf")
+        doc = fitz.open()
+        p = doc.new_page(width=300, height=400)
+        # Red footer banner with non-editable raster image
+        p.draw_rect(fitz.Rect(0, 350, 300, 400), fill=(0.8, 0.2, 0.2))
+        img_doc = fitz.open()
+        img_p = img_doc.new_page(width=100, height=30)
+        img_p.draw_rect(fitz.Rect(0, 0, 100, 30), fill=(0.5, 0.1, 0.1))
+        pix_img = img_p.get_pixmap()
+        p.insert_image(fitz.Rect(50, 360, 150, 390), pixmap=pix_img)
+        img_doc.close()
+        doc.save(pdf_path)
+        doc.close()
+
+        doc2 = fitz.open(pdf_path)
+        removed = worker.remove_header_footer_text(
+            doc2,
+            clear_header=False,
+            clear_footer=True,
+            footer_range={"x0": 0.0, "y0": 0.85, "x1": 1.0, "y1": 1.0},
+        )
+        self.assertGreater(removed, 0)
+        p2 = doc2[0]
+        pix = p2.get_pixmap()
+        # Verify non-editable footer is whitened out along with background
+        footer_pixel = pix.pixel(20, 375)
+        self.assertEqual(footer_pixel, (255, 255, 255))
+        image_pixel = pix.pixel(60, 375)
+        self.assertEqual(image_pixel, (255, 255, 255))
+        doc2.close()
+
+    def test_remove_header_footer_auto_mode_preserves_background(self):
+        pdf_path = os.path.join(self.dir_path, "auto_header_bg.pdf")
+        doc = fitz.open()
+        for i in range(2):
+            p = doc.new_page(width=300, height=400)
+            p.draw_rect(fitz.Rect(0, 0, 300, 40), fill=(0.3, 0.6, 0.9))
+            p.insert_text((50, 25), "Repeated Header", fontsize=11, color=(1, 1, 1))
+            p.insert_text((50, 200), f"Body content page {i + 1}")
+        doc.save(pdf_path)
+        doc.close()
+
+        doc2 = fitz.open(pdf_path)
+        removed = worker.remove_header_footer_text(
+            doc2,
+            clear_header=True,
+            clear_footer=False,
+        )
+        self.assertGreater(removed, 0)
+        for p2 in doc2:
+            self.assertNotIn("Repeated Header", p2.get_text())
+            self.assertIn("Body content", p2.get_text())
+            pix = p2.get_pixmap()
+            # Banner background is preserved (not turned white)
+            self.assertEqual(pix.pixel(20, 20), (76, 153, 229))
+            self.assertEqual(pix.pixel(50, 25), (76, 153, 229))
+        doc2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

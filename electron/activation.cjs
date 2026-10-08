@@ -9,11 +9,11 @@ const execFileAsync = promisify(execFile);
 const PRODUCT_ID = "pdf-guard-remover";
 const LICENSE_PREFIX = "PDFGR1";
 const PLAIN_LICENSE_PREFIX = "PLAIN1";
-const TRIAL_LIMIT = 0;
+const TRIAL_LIMIT = 1;
 const PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAfcyDVCbH9FZvXrWpQrt+bAuR1QkUdk7KLUQx1gd7OI0=
 -----END PUBLIC KEY-----`;
-const TRIAL_CHECKSUM_SALT = "pdf-guard-remover-trial-v1";
+const TRIAL_CHECKSUM_SALT = "pdf-guard-remover-trial-v2";
 
 function normalizeMachineCode(value) {
   return String(value || "").trim().toUpperCase().replace(/[^0-9A-F]/g, "").match(/.{1,4}/g)?.join("-") || "";
@@ -271,7 +271,7 @@ function trialChecksum(machineCode, trialExports) {
     .digest("hex");
 }
 
-function createActivationManager({ getUserDataPath, getInstallDir = () => "", log = () => undefined }) {
+function createActivationManager({ getUserDataPath, getInstallDir = () => "", getBackupDir = () => activationBackupDir(), log = () => undefined }) {
   let identityPromise;
   const identity = () => {
     if (!identityPromise) identityPromise = machineIdentity();
@@ -280,14 +280,14 @@ function createActivationManager({ getUserDataPath, getInstallDir = () => "", lo
   const activationPaths = (fileName) => {
     const paths = [
       path.join(getUserDataPath(), fileName),
-      path.join(activationBackupDir(), fileName),
+      path.join(getBackupDir(), fileName),
     ];
     const installDir = getInstallDir();
     if (installDir) paths.push(path.join(installDir, fileName));
     return uniquePaths(paths);
   };
   const licensePaths = () => activationPaths("activation-license.json");
-  const trialPaths = () => activationPaths("activation-trial.json");
+  const trialPaths = () => activationPaths("activation-trial-v2.json");
 
   function syncJsonToPaths(paths, value) {
     for (const filePath of paths) safeWriteJson(filePath, value, log);
@@ -367,7 +367,7 @@ function createActivationManager({ getUserDataPath, getInstallDir = () => "", lo
       hardwareComplete: currentIdentity.hardwareComplete,
       trialLimit: TRIAL_LIMIT,
       trialUsed,
-      trialRemaining: 0,
+      trialRemaining: license ? TRIAL_LIMIT : Math.max(0, TRIAL_LIMIT - trialUsed),
     };
   }
 

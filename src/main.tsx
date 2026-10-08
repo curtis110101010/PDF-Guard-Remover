@@ -82,6 +82,7 @@ import "@mantine/dropzone/styles.css";
 import "./styles.css";
 import { manualUpdateLinks } from "./update-links";
 import { StartupAnimation } from "./StartupAnimation";
+import { ShinyButton } from "@/components/ui/shiny-button";
 
 const COLOR_PICKER_MIN_ZOOM = 10;
 const COLOR_PICKER_MAX_ZOOM = 3000;
@@ -167,9 +168,9 @@ const pdfTool =
       permanent: false,
       machineCode: "",
       hardwareComplete: false,
-      trialLimit: 0,
+      trialLimit: 1,
       trialUsed: 0,
-      trialRemaining: 0,
+      trialRemaining: 1,
     }),
     activateLicense: async () => ({
       ok: false,
@@ -179,9 +180,9 @@ const pdfTool =
         permanent: false,
         machineCode: "",
         hardwareComplete: false,
-        trialLimit: 0,
+        trialLimit: 1,
         trialUsed: 0,
-        trialRemaining: 0,
+        trialRemaining: 1,
       },
     }),
     onActivationStateChanged: () => () => undefined,
@@ -431,7 +432,9 @@ function App() {
   }, 0) / files.length * 100 : 0;
   const isActivated = Boolean(activationState?.activated);
   const isBlacklisted = Boolean(activationState?.blacklisted);
-  const canRun = files.length > 0 && selectedModes.length > 0 && (replaceOriginal || outputDir.length > 0) && isActivated && !isBlacklisted;
+  const trialRemaining = activationState ? activationState.trialRemaining : 1;
+  const licenseAllowsRun = !isBlacklisted && (isActivated || (trialRemaining > 0 && files.length <= trialRemaining));
+  const canRun = files.length > 0 && selectedModes.length > 0 && (replaceOriginal || outputDir.length > 0) && licenseAllowsRun;
   const currentPageColorSelections = colorAnalysisSelections.filter(
     (selection) => selection.file === previewFile && selection.page === previewPage,
   );
@@ -443,8 +446,10 @@ function App() {
     ? "请先选择至少一个 PDF 文件或导入文件夹"
     : !replaceOriginal && !outputDir
       ? "还差一步：请选择输出目录"
-      : !isActivated
-        ? "未激活版本仅提供右侧任务列表“效果预览”按钮试用，导出保存文件需先激活软件"
+      : !licenseAllowsRun
+        ? trialRemaining > 0
+          ? `未激活版本支持试用导出 ${trialRemaining} 个文件，当前任务包含 ${files.length} 个文件，请减少文件数量或先激活软件`
+          : "未激活版本的试用导出额度已用完（支持试用导出 1 次），导出保存文件需先激活软件"
         : "";
 
   useEffect(() => pdfTool.onFilesDropped((paths) => { void addFiles(paths, false); }), []);
@@ -770,11 +775,19 @@ function App() {
     void loadPreview(file, 0);
   };
 
-  const openRangePicker = () => {
+  const openRangePicker = (target?: "header" | "footer") => {
     const file = previewFile && files.includes(previewFile) ? previewFile : files[0];
-    if (!file) return;
+    if (!file) {
+      setError("请先添加或导入需要处理的 PDF 文件，以便预览并框选页眉页脚清理范围");
+      return;
+    }
+    setError("");
     setPreviewFile(file);
-    setRangeTarget(clearHeaderText && !clearFooterText ? "header" : "footer");
+    if (target) {
+      setRangeTarget(target);
+    } else {
+      setRangeTarget(clearHeaderText && !clearFooterText ? "header" : "footer");
+    }
     setRangeDraft(null);
     setRangePickerOpened(true);
     void loadPreview(file, 0);
@@ -1632,8 +1645,8 @@ function App() {
 
   const exportSinglePdf = async (file: string) => {
     if (!file || exportingSingleFile || busy) return;
-    if (!isActivated) {
-      setTrialGuideOpened(true);
+    if (!isActivated && trialRemaining <= 0) {
+      setActivationOpened(true);
       return;
     }
     const base = fileName(file).replace(/\.[^/.]+$/, "");
@@ -1653,6 +1666,10 @@ function App() {
         options: getProcessOptions(saveRes.filePath),
       });
 
+      if (response.activationState) {
+        setActivationState(response.activationState);
+      }
+
       if (response.ok && response.items?.[0]?.ok) {
         const item = response.items[0];
         setResults((prev) => [...prev.filter((r) => r.file !== file), item]);
@@ -1666,7 +1683,12 @@ function App() {
             item,
           },
         }));
-        showImportFeedback(`PDF 文件导出成功：${fileName(item.output)}`, "success");
+        const trialJustEnded = !isActivated && (response.activationState?.trialRemaining === 0 || trialRemaining <= 1);
+        if (trialJustEnded) {
+          showImportFeedback(`试用导出成功：${fileName(item.output)}（试用额度已用完，后续批量导出请激活软件）`, "success");
+        } else {
+          showImportFeedback(`PDF 文件导出成功：${fileName(item.output)}`, "success");
+        }
       } else {
         const errMsg = response.items?.[0]?.message || response.error || "导出失败";
         showImportFeedback(`导出失败：${errMsg}`, "warning");
@@ -1720,6 +1742,10 @@ function App() {
     }
     setResults(response.items || []);
     if (response.ok) {
+      const trialJustEnded = !isActivated && response.activationState?.trialRemaining === 0;
+      if (trialJustEnded) {
+        showImportFeedback("试用导出完成！试用额度已用完，如需继续批量导出请激活软件", "info");
+      }
       setTaskProgress((current) => {
         const next = { ...current };
         for (const item of response.items || []) {
@@ -1796,7 +1822,7 @@ function App() {
           ) : (
             <>
               <Text size="sm" c="dimmed">
-                将机器码提供给店家，将店家提供的永久激活密钥后粘贴到下方进行激活，激活过程无需联网(一个订单只支持激活一台电脑，一机一码)。
+                将机器码提供给店家，将店家提供的永久激活密钥粘贴到下方进行激活(一个订单只支持激活一台电脑，一机一码)。
               </Text>
               <TextInput
                 label="本机机器码"
@@ -1856,7 +1882,9 @@ function App() {
                 />
               </div>
               <Text size="xs" c="dimmed">
-                软件未激活前不支持导出文件，仅支持预览处理效果；激活后可无限制批量导出。
+                {trialRemaining > 0
+                  ? `未激活支持试用导出 1 次（当前剩余 ${trialRemaining} 次）；永久激活后支持终身无限制批量导出。`
+                  : "未激活试用导出额度已用完（支持试用导出 1 次）；永久激活后支持终身无限制批量导出。"}
               </Text>
               <Group justify="flex-end">
                 <Button variant="subtle" color="gray" onClick={() => setActivationOpened(false)} disabled={activating}>取消</Button>
@@ -2006,11 +2034,16 @@ function App() {
               </div>
             </div>
           </div>
-          <Group gap="xs">
-            <Badge color={headerRange ? "cyan" : "gray"} variant="light">页眉范围：{headerRange ? "已框选" : "未框选"}</Badge>
-            <Badge color={footerRange ? "teal" : "gray"} variant="light">页脚范围：{footerRange ? "已框选" : "未框选"}</Badge>
+          <Group justify="space-between" align="center">
+            <Group gap="xs">
+              <Badge color={headerRange ? "cyan" : "gray"} variant="light">页眉范围：{headerRange ? "已框选" : "未框选"}</Badge>
+              <Badge color={footerRange ? "teal" : "gray"} variant="light">页脚范围：{footerRange ? "已框选" : "未框选"}</Badge>
+            </Group>
+            <Button size="xs" variant="filled" color="teal" onClick={() => setRangePickerOpened(false)}>
+              完成框选
+            </Button>
           </Group>
-          <Text size="xs" c="dimmed">按住鼠标拖出矩形。框选范围会按页面比例应用到本批次所有 PDF 页面，并清除框内文字、图片和线条。</Text>
+          <Text size="xs" c="dimmed">按住鼠标拖出矩形。若为可编辑文本将只删除文字并保留原背景；若为不可编辑文字（扫描件/图片等）将连同背景一起变白。</Text>
         </Stack>
       </Modal>
       <Modal
@@ -2879,7 +2912,7 @@ function App() {
                 </Text>
               )}
               <Text size="xs" c="dimmed">
-                可自由切换【处理后效果】与【原始文档】进行比对；未激活可整体截图或拍照发给淘宝卖家，激活后支持无限制批量导出。
+                可自由切换【处理后效果】与【原始文档】进行比对；未激活支持试用导出 1 次，激活后支持无限制批量导出。
               </Text>
             </Stack>
             <Group gap="xs">
@@ -2893,7 +2926,7 @@ function App() {
                   if (effectPreviewFile) void exportSinglePdf(effectPreviewFile);
                 }}
               >
-                导出此 PDF 文件
+                {!isActivated && trialRemaining > 0 ? `试用导出此 PDF (剩${trialRemaining}次)` : "导出此 PDF 文件"}
               </Button>
               {!isActivated && (
                 <Button
@@ -3294,7 +3327,7 @@ function App() {
               <Sparkles size={16} />
             </ThemeIcon>
             <Text fw={700} size="md">
-              未激活用户 · 预览使用引导
+              未激活用户 · 试用与预览使用引导
             </Text>
           </Group>
         }
@@ -3302,9 +3335,9 @@ function App() {
         size="lg"
       >
         <Stack gap="md">
-          <Alert color="teal" variant="light" icon={<Info size={18} />} title="免费预览 · 满意后再处理">
+          <Alert color="teal" variant="light" icon={<Info size={18} />} title="支持试用导出 1 次 · 免费高清预览">
             <Text size="sm">
-              欢迎使用 PDF Guard Remover！未激活版本支持<strong>免费使用【效果预览】功能</strong>，您可以实时比对去权限锁、去除水印及清理批注前后的无损效果。请按照以下 <strong>3 个步骤</strong>使用：
+              欢迎使用 PDF Guard Remover！未激活版本支持<strong>1 次免费试用导出</strong>与<strong>无限制【效果预览】</strong>，您可以实时比对去权限锁、去除水印及清理批注前后的效果，并实际导出 1 个文件验证。请按照以下 <strong>3 个步骤</strong>使用：
             </Text>
           </Alert>
 
@@ -3354,7 +3387,7 @@ function App() {
             <Card withBorder padding="sm" radius="md" style={{ background: "rgba(255, 255, 255, 0.02)" }}>
               <Group align="flex-start" wrap="nowrap" gap="sm">
                 <ThemeIcon size={32} radius="md" color="orange" variant="light">
-                  <Camera size={18} />
+                  <Download size={18} />
                 </ThemeIcon>
                 <Stack gap={2} style={{ flex: 1 }}>
                   <Group gap="xs" align="center">
@@ -3362,11 +3395,11 @@ function App() {
                       第 3 步
                     </Badge>
                     <Text fw={700} size="sm">
-                      在预览结果页面整体截图或拍照发给淘宝卖家
+                      体验 1 次试用导出或永久激活
                     </Text>
                   </Group>
                   <Text size="xs" c="dimmed">
-                    在效果预览窗口中确认去除效果满意后，将<strong>预览结果页面整体截图或拍照</strong>发送给<strong>淘宝卖家</strong>（店铺：大希软件服务），卖家将协助您完成文件导出或提供永久激活授权。
+                    在效果预览窗口或任务列表中确认去除效果满意后，可点击【导出此 PDF 文件】体验 <strong>1 次免费试用导出</strong>；若需继续批量处理，可点击右上角【软件激活】获取永久激活授权。
                   </Text>
                 </Stack>
               </Group>
@@ -3542,12 +3575,18 @@ function App() {
                 <Badge
                   size="sm"
                   variant="light"
-                  color="yellow"
+                  color={trialRemaining > 0 ? "yellow" : "red"}
                   style={{ cursor: "pointer" }}
-                  onClick={() => setTrialGuideOpened(true)}
-                  title="点击查看未激活用户预览使用引导"
+                  onClick={() => {
+                    if (trialRemaining > 0) {
+                      setTrialGuideOpened(true);
+                    } else {
+                      setActivationOpened(true);
+                    }
+                  }}
+                  title={trialRemaining > 0 ? `未激活版本支持试用导出 ${trialRemaining} 次，点击查看使用引导` : "试用导出额度已用完，点击前往激活"}
                 >
-                  未激活 (预览试用)
+                  {trialRemaining > 0 ? `未激活 (试用剩余 ${trialRemaining} 次)` : "未激活 (试用已用完)"}
                 </Badge>
               )}
               <Badge variant="light" color="teal" leftSection={<ShieldCheck size={14} />}>
@@ -3855,18 +3894,30 @@ function App() {
                         <Group grow align="flex-start">
                           <Checkbox
                             label="同时清理页眉文字"
-                            description={headerRange ? "按已框选范围清理全部内容" : "自动清理页面顶部重复短文本"}
+                            description={headerRange ? "按已框选范围清理（可编辑保留背景，不可编辑背景变白）" : "勾选自动弹出框选范围（未框选则自动清理顶部短文本）"}
                             checked={clearHeaderText}
-                            onChange={(event) => setClearHeaderText(event.currentTarget.checked)}
+                            onChange={(event) => {
+                              const checked = event.currentTarget.checked;
+                              setClearHeaderText(checked);
+                              if (checked) {
+                                openRangePicker("header");
+                              }
+                            }}
                           />
                           <Checkbox
                             label="同时清理页脚文字"
-                            description={footerRange ? "按已框选范围清理全部内容" : "自动清理底部重复短文本和页码"}
+                            description={footerRange ? "按已框选范围清理（可编辑保留背景，不可编辑背景变白）" : "勾选自动弹出框选范围（未框选则自动清理底部短文本）"}
                             checked={clearFooterText}
-                            onChange={(event) => setClearFooterText(event.currentTarget.checked)}
+                            onChange={(event) => {
+                              const checked = event.currentTarget.checked;
+                              setClearFooterText(checked);
+                              if (checked) {
+                                openRangePicker("footer");
+                              }
+                            }}
                           />
                         </Group>
-                        <Button variant="light" leftSection={<Crop size={16} />} onClick={openRangePicker} disabled={!files.length}>
+                        <Button variant="light" leftSection={<Crop size={16} />} onClick={() => openRangePicker()} disabled={!files.length}>
                           {headerRange || footerRange ? "调整页眉页脚框选范围" : "预览 PDF 并框选清理范围"}
                         </Button>
                       </Stack>
@@ -3979,29 +4030,45 @@ function App() {
                       </Paper>
                     )}
                     <div
-                      className={`start-processing-button-shell${!canRun ? " is-disabled" : ""}`}
+                      className={`start-processing-shiny-shell${!canRun ? " is-disabled" : ""}`}
                       onClick={() => {
-                        if (!isActivated && files.length > 0 && !isBlacklisted) {
-                          setTrialGuideOpened(true);
+                        if (!canRun && !isBlacklisted && files.length > 0) {
+                          if (!isActivated && trialRemaining <= 0) {
+                            setActivationOpened(true);
+                          } else if (!isActivated && files.length > trialRemaining) {
+                            showImportFeedback(
+                              `未激活版本支持试用导出 ${trialRemaining} 次，当前任务包含 ${files.length} 个文件，请减少文件数量或先激活软件`,
+                              "warning",
+                            );
+                          }
                         }
                       }}
                     >
-                      <Button
-                        className="start-processing-button"
-                        leftSection={<Play size={17} />}
+                      <ShinyButton
+                        className="start-processing-shiny-button"
                         onClick={run}
                         disabled={!canRun}
                         loading={busy}
                       >
+                        <Play size={16} className="start-processing-play-icon" />
                         {busy
                           ? `正在处理并导出 ${Math.round(progressPercent)}%`
+                          : !isActivated && trialRemaining > 0
+                          ? selectedModes.length > 1
+                            ? `开始试用导出 PDF (${selectedModes.length}项 · 剩${trialRemaining}次)`
+                            : `开始试用导出 PDF (剩${trialRemaining}次)`
                           : selectedModes.length > 1
                           ? `开始组合导出 PDF (${selectedModes.length}项)`
                           : "开始导出 PDF 文件"}
-                      </Button>
+                      </ShinyButton>
                     </div>
                     {!canRun && (
-                      <Text size="xs" c={!isActivated && files.length > 0 ? "yellow" : "dimmed"} ta="center" mt={10}>
+                      <Text
+                        size="xs"
+                        c={!isActivated && files.length > 0 ? (!licenseAllowsRun ? "red.4" : "yellow") : "dimmed"}
+                        ta="center"
+                        mt={10}
+                      >
                         {runBlockedMessage}
                       </Text>
                     )}

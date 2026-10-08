@@ -312,6 +312,28 @@ body {
   }
 }
 
+.start-processing-shiny-shell {
+  position: relative;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 100%;
+  isolation: isolate;
+  margin: 4px auto 0;
+}
+
+.start-processing-shiny-button {
+  width: auto;
+  min-width: 184px;
+  height: 40px;
+  font-size: 14px;
+}
+
+.start-processing-play-icon {
+  flex-shrink: 0;
+  margin-right: 3px;
+}
+
 .start-processing-button-shell {
   position: relative;
   display: inline-flex;

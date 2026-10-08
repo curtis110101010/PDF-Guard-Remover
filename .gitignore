@@ -48,6 +48,7 @@ temp/
 tmp-ui-check.png
 tools/hashcat/
 tools/activation-private.pem
+tools/backup-license/
 tmp/hashcat-*.7z
 
 # OS generated files

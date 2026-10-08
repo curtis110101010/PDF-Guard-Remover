@@ -1,3 +1,72 @@
+### ShinyButton 鼠标悬停（Hover）动效与原效果像素级精确还原
+
+- 问题：鼠标悬停在“开始导出 PDF” ShinyButton 上时，按钮视觉效果与原设计效果严重不一致：文字区域出现大面积高饱和度深蓝死色块覆盖，遮挡正文文字，丢失了上层暗黑背景质感与点阵纹理遮罩，流光过渡与呼吸高光不协调。
+- 原因：
+  1. 在 `src/components/ui/shiny-button.css` 中，`.shiny-cta span` 被错误赋予了 `position: relative`，导致其子伪元素 `span::before`（用于提供呼吸微光与文字发光投影 `box-shadow: inset 0 -1ex 2rem 4px ...`）的定位包含块（Containing Block）被限制在仅约 17px 高度的文字行盒内；32px（`2rem`）的投影扩散直接将文字行盒完全填满为整块实心纯蓝，遮蔽了文字与背景；而在原版规范中 `span` 必须保持 `position: static`，使 `span::before` 定位在整个圆角按钮容器上；
+  2. `transition-property` 额外加入了 `opacity, transform`，干扰了 CSS `@property` 注册变量（`--gradient-angle-offset`, `--gradient-percent`, `--gradient-shine`）的纯净线性插值；
+  3. 对于 40px 高度（保持原有紧凑宽度和高度）的按钮，按高度比例对 `span::before` 的阴影扩散与虚化进行了细微微调（`inset 0 -0.8ex 1.3rem 2px`），使上半部完整保留深黑底色与点阵微纹，下半部平滑泛起幽蓝呼吸微光，与原版 60px 演示的视觉明暗比完全一致。
+- 解决方案：
+  1. 将 `.shiny-cta span` 改为 `position: static;`，使 `span::before` 的包含块正确回归为按钮外壳 `.shiny-cta`，且保留 `display: inline-flex; align-items: center; justify-content: center; gap: 6px;` 保证图标与文字居中对齐；
+  2. 精简恢复规范定义的 `transition-property: --gradient-angle-offset, --gradient-percent, --gradient-shine;`；
+  3. 鼠标悬停时：`--gradient-percent` 平滑扩展至 20%，流光角度偏移 95°，边框光束反向缓动减速，底部幽蓝呼吸微光缓缓浮现（800ms 平滑过渡），完全还原 21st.dev / 原版 Ryan Mulligan Shiny Button 悬停质感。
+- 关键代码：`src/components/ui/shiny-button.css`；`src/components/ui/shiny-button.tsx`；`src/styles.css`。
+- 标签：ShinyButton、Hover动效、悬停效果、CSS @property、样式修复、UI/UX
+
+### 开始导出 PDF 按钮升级为 ShinyButton 发光渐变流光质感
+
+- 问题：原“开始处理并导出”按钮使用常规矩形暗色背景与静态边框，视觉层级不够突出，缺乏现代高级动效与科技感，在深色工作台面板中略显平淡。
+- 原因：原组件直接使用 Mantine 的 `<Button className="start-processing-button" ...>`，外层虽有简单渐变底衬，但缺乏微质感点阵纹理（Radial Dots Pattern）、内层微光（Inner Shimmer）、呼吸微脉冲及平滑旋转的圆角发光渐变边缘（Conic Gradient）。
+- 解决方案：
+  1. 引入与规范组件结构：
+     - 在 `src/components/ui/shiny-button.tsx` 与 `src/components/ui/shiny-button.css` 实现 `ShinyButton` 组件，支持 `@/components/ui/shiny-button` 路径别名（通过 `tsconfig.json` 与 `vite.config.ts` 别名解析）；
+     - 设计精确还原截图：采用 `10px` 现代圆角、暗黑背景（`#11141a`）、青蓝（`#00dbde`）到洋红紫（`#fc00ff`）的双色发光环绕渐变边框，并叠加微妙点阵遮罩与呼吸高光；
+     - 完整支持 `disabled`、`loading`、`onClick` 及 Mantine / Lucide 图标混排；
+  2. 业务功能无缝集成：
+     - 在 `src/main.tsx` 将导出按钮替换为 `ShinyButton`，保留原有全部业务状态（正在处理进度百分比、未激活试用导出次数提示、组合导出多项提示、点击未激活拦截引导等）；
+     - 按钮内嵌入镂空播放图标 `<Play size={17} />`，与用户设计截图实现像素级一致。
+- 关键代码：`src/components/ui/shiny-button.tsx`；`src/components/ui/shiny-button.css`；`src/main.tsx`；`src/styles.css`；`tsconfig.json`；`vite.config.ts`。
+- 标签：ShinyButton、UI/UX、按钮样式、流光渐变、组件库集成
+
+### 页眉页脚智能清理（可编辑保留背景/不可编辑变白）与勾选自动弹出框选
+
+- 问题：原软件在清理页眉页脚（包括框选范围与自动清理）时，统一使用白色矩形覆盖擦除（`fill=(1, 1, 1)`），导致带有彩色横幅、底色、图案或底图的可编辑文档被擦出突兀的白块，破坏了原文排版背景；而在前端交互上，用户勾选“同时清理页眉文字”或“同时清理页脚文字”复选框后，页面没有自动引导弹出框选界面，用户需要手动寻找下方的按钮才能进入框选，操作链路较长且不够直观。
+- 原因：
+  1. `scripts/pdf_worker.py` 的 `remove_header_footer_text` 未区分可编辑文本与非可编辑文字（如扫描件、图片、转曲路径或 OCR 不可见文本层），全部以 `fill=(1, 1, 1)` 涂白覆盖；
+  2. `src/main.tsx` 中复选框 `Checkbox` 的 `onChange` 仅更新布尔状态，未自动调用 `openRangePicker` 弹出框选窗口。
+- 解决方案：
+  1. 后端双轨智能擦除算法：
+     - 新增 `is_editable_text_in_rect(page, rect)`，通过 `page.get_text` 及 `page.get_texttrace` 精准识别区域内是否为正常可见的可编辑文本（智能过滤 OCR 隐形文本层 Tr=3 或透明层）；
+     - 对于可编辑文本：使用 `page.add_redact_annot(rect, fill=False)` 并配合 `images=PDF_REDACT_IMAGE_NONE, graphics=PDF_REDACT_LINE_ART_NONE`，只精准删除文本字形流，100% 保留底层原背景颜色、线条及图像；
+     - 对于不可编辑文字（扫描件、图片水印、转曲文字等）：使用 `page.add_redact_annot(rect, fill=(1, 1, 1))` 配合 `images=PDF_REDACT_IMAGE_PIXELS, graphics=PDF_REDACT_LINE_ART_REMOVE_IF_COVERED`，连同背景一起抹白清除；
+  2. 前端交互升级：
+     - 用户勾选【同时清理页眉文字】时，自动弹出框选窗口并直接定位至“框选页眉”；
+     - 用户勾选【同时清理页脚文字】时，自动弹出框选窗口并直接定位至“框选页脚”；
+     - 框选窗口内新增【完成框选】快捷确认按钮，提示文案同步更新说明背景保留与变白规则。
+- 关键代码：`scripts/pdf_worker.py` 的 `is_editable_text_in_rect` 与 `remove_header_footer_text`；`src/main.tsx` 的 `openRangePicker`、`Checkbox` `onChange` 与框选弹窗；`tests/test_pdf_worker.py`。
+- 标签：PDF、页眉页脚、可编辑文本、保留背景、不可编辑变白、自动弹窗、框选范围、UI/UX
+
+### 支持未激活试用导出 1 次与试用额度管理
+
+- 问题：软件原先完全禁止未激活用户导出文件（`TRIAL_LIMIT` 为 0），未激活用户只能通过效果预览查看效果，无法导出单个测试文件验证真实阅读器（如 Acrobat、Edge、WPS）中的编辑和排版效果，降低了试用体验与转化率。
+- 原因：此前将 `TRIAL_LIMIT` 改为 0 并在主进程 `pdf:process` IPC 强行拦截未激活导出；前端界面也直接以 `!isActivated` 禁用导出，未维护试用额度扣减与状态同步逻辑。
+- 解决方案：
+  1. 激活管理层恢复与升级试用机制：
+     - 在 `electron/activation.cjs` 将 `TRIAL_LIMIT` 设置为 1，升级存储文件为 `activation-trial-v2.json` 与 `TRIAL_CHECKSUM_SALT` 盐值防篡改；
+     - `getState()` 恢复动态计算 `trialRemaining`（未激活时为 `Math.max(0, TRIAL_LIMIT - trialUsed)`，已激活无限制）；
+     - `createActivationManager` 支持注入 `getBackupDir`，保证自动化测试与真实授权隔离；
+  2. 主进程 IPC 额度扣减与并发安全：
+     - 在 `electron/main.cjs` 的 `pdf:process` 中恢复 `reservedTrialExports` 预扣机制，防止多任务并发透支；
+     - 校验当前任务文件数量是否超出剩余额度（未激活且超出时提示减少文件数量或激活软件）；
+     - 成功导出后调用 `activationManager.recordExports` 准确记录导出次数，并通过 IPC 向前端广播最新激活状态；
+  3. 前端交互与视觉闭环：
+     - `canRun` 与 `runBlockedMessage` 动态响应试用额度：当未激活且任务文件数 ≤ 试用额度时允许导出，超出时提示具体数量；
+     - 导出按钮文案自适应：未激活且有试用额度时显示【开始试用导出 PDF (剩1次)】；
+     - 效果预览弹窗与任务列表右键菜单均支持试用导出此单文件，导出完成后反馈试用额度消耗与激活提示；
+     - 顶部状态栏徽章动态显示【未激活 (试用剩余 1 次)】（黄色）或【未激活 (试用已用完)】（红色），点击分别弹出试用引导或激活窗口；
+     - 试用引导弹窗更新为“支持试用导出 1 次 · 免费高清预览”三步操作说明。
+- 关键代码：`electron/activation.cjs` 的 `TRIAL_LIMIT`、`TRIAL_CHECKSUM_SALT`、`getState`；`electron/main.cjs` 的 `reservedTrialExports`、`pdf:process`；`src/main.tsx` 的 `licenseAllowsRun`、`runBlockedMessage`、`exportSinglePdf`、UI 按钮与引导弹窗；`tests/test_activation.cjs`。
+- 标签：激活、试用导出、额度管理、1次试用、UI/UX
+
 ### 控制面板内容溢出时增加垂直滚动条与拖动滑块
 
 - 问题：当左侧控制面板内容较多（如组合多项功能、展开导出输出选项、低分辨率或高缩放比例屏幕）导致内容显示不全时，页面底部的内容和“开始处理”导出按钮被截断，且没有任何上下拖动的滚动条或滑块，用户无法拖拽浏览和点击下方操作。

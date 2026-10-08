@@ -35,16 +35,30 @@ async function runTests() {
   const invalid2 = verifyLicenseKey("PDFGR1.badpayload.badsig", identity.machineCode);
   assert.strictEqual(invalid2.valid, false, "Corrupted prefix/payload should fail");
 
-  // Test 4: Manager instance initialization
+  // Test 4: Manager instance initialization & trial quota
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pdf-activation-test-"));
   try {
     const manager = createActivationManager({
       getUserDataPath: () => tempDir,
       getInstallDir: () => tempDir,
+      getBackupDir: () => path.join(tempDir, "backup"),
     });
     const state = await manager.getState();
-    assert.strictEqual(state.trialLimit, TRIAL_LIMIT, `Trial limit should be ${TRIAL_LIMIT}`);
+    assert.strictEqual(state.trialLimit, 1, `Trial limit should be 1 (got ${state.trialLimit})`);
+    assert.strictEqual(state.trialUsed, 0, "Initial trial used should be 0");
+    assert.strictEqual(state.trialRemaining, 1, "Initial trial remaining should be 1");
+    assert.strictEqual(state.activated, false, "Initial state should not be activated");
     assert.strictEqual(state.machineCode, identity.machineCode, "State machine code should match identity");
+
+    // Test 5: Trial export recording & quota deduction
+    const afterOneExport = await manager.recordExports(1);
+    assert.strictEqual(afterOneExport.trialUsed, 1, "Trial used should be 1 after recording 1 export");
+    assert.strictEqual(afterOneExport.trialRemaining, 0, "Trial remaining should be 0 after recording 1 export");
+
+    // Test 6: Subsequent exports remain capped at trial limit
+    const afterMoreExports = await manager.recordExports(1);
+    assert.strictEqual(afterMoreExports.trialUsed, 1, "Trial used should cap at trial limit of 1");
+    assert.strictEqual(afterMoreExports.trialRemaining, 0, "Trial remaining should stay 0");
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }

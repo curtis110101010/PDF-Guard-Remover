@@ -2031,6 +2031,29 @@ def normalized_page_rect(page, value) -> fitz.Rect | None:
     )
 
 
+def is_editable_text_in_rect(page, rect: fitz.Rect) -> bool:
+    """
+    判断指定区域内是否含有可编辑的正常可见文本。
+    若是不可编辑文字（如纯图片/扫描件/无文字流/或仅有 OCR 渲染模式 Tr=3 的隐藏文字层），返回 False。
+    """
+    text = page.get_text("text", clip=rect).strip()
+    if not text:
+        return False
+    try:
+        traces = page.get_texttrace()
+        traces_in_rect = [
+            t for t in traces
+            if fitz.Rect(t.get("bbox", (0, 0, 0, 0))).intersects(rect)
+        ]
+        if traces_in_rect:
+            all_invisible = all(t.get("type") == 3 or t.get("opacity") == 0 for t in traces_in_rect)
+            if all_invisible:
+                return False
+    except Exception:
+        pass
+    return True
+
+
 def remove_header_footer_text(
     doc,
     clear_header: bool,
@@ -2052,11 +2075,36 @@ def remove_header_footer_text(
         for page in doc:
             page_ranges = [normalized_page_rect(page, value) for _zone, value in custom_ranges]
             page_ranges = [rect for rect in page_ranges if rect is not None]
+
+            editable_rects = []
+            non_editable_rects = []
             for rect in page_ranges:
-                page.add_redact_annot(rect, fill=(1, 1, 1))
-                removed += 1
-            if page_ranges:
-                page.apply_redactions()
+                if is_editable_text_in_rect(page, rect):
+                    editable_rects.append(rect)
+                else:
+                    non_editable_rects.append(rect)
+
+            # 1. 可编辑文本：只删除文本即可，保留原背景（不填充白色，不修改底层图片和矢量图形）
+            if editable_rects:
+                for rect in editable_rects:
+                    page.add_redact_annot(rect, fill=False)
+                    removed += 1
+                page.apply_redactions(
+                    images=fitz.PDF_REDACT_IMAGE_NONE,
+                    graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                    text=fitz.PDF_REDACT_TEXT_REMOVE,
+                )
+
+            # 2. 不可编辑文字（扫描件/图片/转曲等）：连同背景一起变白（填充白色，抹白图片和线框）
+            if non_editable_rects:
+                for rect in non_editable_rects:
+                    page.add_redact_annot(rect, fill=(1, 1, 1))
+                    removed += 1
+                page.apply_redactions(
+                    images=fitz.PDF_REDACT_IMAGE_PIXELS,
+                    graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
+                    text=fitz.PDF_REDACT_TEXT_REMOVE,
+                )
 
     auto_clear_header = clear_header and not header_range
     auto_clear_footer = clear_footer and not footer_range
@@ -2077,6 +2125,9 @@ def remove_header_footer_text(
             normalized = normalize_footer_text(text)
             if normalized:
                 zones_by_text.setdefault(normalized, set()).add(zone)
+
+        editable_auto_rects = []
+        non_editable_auto_rects = []
         for rect, text, _zone in candidates:
             normalized = normalize_footer_text(text)
             appears_in_header_and_footer = zones_by_text.get(normalized, set()) == {"header", "footer"}
@@ -2085,11 +2136,30 @@ def remove_header_footer_text(
             if not zone_allowed or not should_remove:
                 continue
             redaction_rect = rect + (-2, -1, 2, 1)
-            page.add_redact_annot(redaction_rect, fill=(1, 1, 1))
+            if is_editable_text_in_rect(page, redaction_rect):
+                editable_auto_rects.append(redaction_rect)
+            else:
+                non_editable_auto_rects.append(redaction_rect)
             removed += 1
             page_removed += 1
-        if page_removed:
-            page.apply_redactions()
+
+        if editable_auto_rects:
+            for r in editable_auto_rects:
+                page.add_redact_annot(r, fill=False)
+            page.apply_redactions(
+                images=fitz.PDF_REDACT_IMAGE_NONE,
+                graphics=fitz.PDF_REDACT_LINE_ART_NONE,
+                text=fitz.PDF_REDACT_TEXT_REMOVE,
+            )
+
+        if non_editable_auto_rects:
+            for r in non_editable_auto_rects:
+                page.add_redact_annot(r, fill=(1, 1, 1))
+            page.apply_redactions(
+                images=fitz.PDF_REDACT_IMAGE_PIXELS,
+                graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
+                text=fitz.PDF_REDACT_TEXT_REMOVE,
+            )
     return removed
 
 

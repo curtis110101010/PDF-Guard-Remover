@@ -1031,24 +1031,46 @@ ipcMain.handle("pdf:process", async (_event, payload) => {
       activationState,
     };
   }
+  const requestedFiles = Array.isArray(payload?.files) ? payload.files : [];
+  let reservation = 0;
   if (!activationState.activated) {
-    return {
-      ok: false,
-      error: "软件未激活，未激活版本不能导出文件，请先激活软件（可使用效果预览功能免费预览）",
-      items: [],
-      activationState,
-    };
+    const available = Math.max(0, activationState.trialRemaining - reservedTrialExports);
+    if (requestedFiles.length > available) {
+      return {
+        ok: false,
+        error: available > 0
+          ? `未激活版本还可试用导出 ${available} 个文件，请减少本次任务数量或先激活软件`
+          : `未激活版本的 ${activationState.trialLimit} 次试用导出额度已用完，请先激活软件（可使用效果预览功能免费预览）`,
+        items: [],
+        activationState,
+      };
+    }
+    reservation = requestedFiles.length;
+    reservedTrialExports += reservation;
   }
 
-  const result = await runPdfWorker(
-    { ...payload, streamProgress: true },
-    "pdf",
-    (progress) => {
-      if (!_event.sender.isDestroyed()) _event.sender.send("pdf:progress", progress);
-    },
-    (request) => requestProcessPassword(_event.sender, request),
-  );
-  return { ...result, activationState };
+  try {
+    const result = await runPdfWorker(
+      { ...payload, streamProgress: true },
+      "pdf",
+      (progress) => {
+        if (!_event.sender.isDestroyed()) _event.sender.send("pdf:progress", progress);
+      },
+      (request) => requestProcessPassword(_event.sender, request),
+    );
+    const successfulExports = (result.items || []).filter((item) => item.ok && item.output).length;
+    let nextActivationState = activationState;
+    if (!activationState.activated && successfulExports > 0) {
+      await activationManager.recordExports(successfulExports);
+      nextActivationState = await getActivationStateWithBlacklist();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("activation:state-changed", nextActivationState);
+      }
+    }
+    return { ...result, activationState: nextActivationState };
+  } finally {
+    reservedTrialExports = Math.max(0, reservedTrialExports - reservation);
+  }
 });
 
 ipcMain.handle("update:check", async () => {
