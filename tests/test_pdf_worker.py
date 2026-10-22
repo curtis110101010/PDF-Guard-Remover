@@ -405,6 +405,35 @@ Q
         self.assertGreaterEqual(len(out_page.get_images()), 1)
         out_doc.close()
 
+    def test_stamp_annotation_conversion(self):
+        input_pdf = os.path.join(self.temp_dir.name, "stamp_input.pdf")
+        output_pdf = os.path.join(self.temp_dir.name, "stamp_output.pdf")
+        doc = fitz.open()
+        page = doc.new_page(width=400, height=400)
+        rect = fitz.Rect(50, 50, 250, 150)
+        annot = page.add_stamp_annot(rect)
+        doc.xref_set_key(annot.xref, "F", "84")
+        doc.save(input_pdf)
+        doc.close()
+
+        # 检查 inspect_pdf_edit_lock 检测到图章注释
+        doc_check = fitz.open(input_pdf)
+        lock_info = worker.inspect_pdf_edit_lock(doc_check)
+        doc_check.close()
+        self.assertTrue(any("图章" in r for r in lock_info.get("restrictions", [])))
+
+        # 执行解锁任务并转换图章注释
+        job_result = worker.remove_edit_lock_job(input_pdf, output_pdf, "", {"convertScreenAnnotations": True})
+        self.assertTrue(job_result["ok"])
+        self.assertIn("转换为普通图片", job_result["message"])
+
+        # 验证输出文件：注释已彻底移除，页面内已生成普通图片
+        out_doc = fitz.open(output_pdf)
+        out_page = out_doc[0]
+        self.assertEqual(len(list(out_page.annots())), 0)
+        self.assertGreaterEqual(len(out_page.get_images()), 1)
+        out_doc.close()
+
     def test_signature_and_stamp_lock_inspection(self):
         input_pdf = os.path.join(self.temp_dir.name, "signed_indirect_acro.pdf")
         doc = fitz.open()
@@ -974,6 +1003,36 @@ Q
             self.assertEqual(pix.pixel(20, 20), (76, 153, 229))
             self.assertEqual(pix.pixel(50, 25), (76, 153, 229))
         doc2.close()
+
+
+    def test_remove_soft_watermark_vector_tiled_form_and_pattern(self):
+        sample_path = os.path.join(os.path.dirname(__file__), "sample_tiled_watermark.pdf")
+        if not os.path.isfile(sample_path):
+            return
+
+        res0 = worker.analyze_soft_watermark_targets(sample_path, "", 0)
+        t_tiled0 = next(t for t in res0["targets"] if t["key"] == "removeTiledText")
+        self.assertTrue(t_tiled0["detected"])
+
+        res1 = worker.analyze_soft_watermark_targets(sample_path, "", 1)
+        t_bg1 = next(t for t in res1["targets"] if t["key"] == "removeBackgroundImages")
+        self.assertTrue(t_bg1["detected"])
+
+        out_path = os.path.join(self.dir_path, "sample_tiled_clean.pdf")
+        worker.remove_soft_watermark(sample_path, out_path, "", {})
+
+        doc = fitz.open(out_path)
+        orig = fitz.open(sample_path)
+        self.assertEqual(doc[0].get_text(), orig[0].get_text())
+        self.assertEqual(doc[1].get_text(), orig[1].get_text())
+
+        c0 = doc.xref_stream(doc[0].get_contents()[0]).decode("latin1", errors="ignore")
+        self.assertNotIn("/X5 Do", c0)
+
+        c1 = doc.xref_stream(doc[1].get_contents()[0]).decode("latin1", errors="ignore")
+        self.assertNotIn("/P56 scn", c1)
+        doc.close()
+        orig.close()
 
 
 if __name__ == "__main__":

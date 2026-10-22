@@ -366,6 +366,27 @@ def is_screen_annotation(document: fitz.Document, annot: fitz.Annot) -> bool:
     return False
 
 
+def is_stamp_annotation(document: fitz.Document, annot: fitz.Annot) -> bool:
+    try:
+        if annot.type[0] == fitz.PDF_ANNOT_STAMP:
+            return True
+        if annot.type[1] and str(annot.type[1]).lower() == "stamp":
+            return True
+    except Exception:
+        pass
+    try:
+        subtype_type, subtype_val = document.xref_get_key(annot.xref, "Subtype")
+        if subtype_val and subtype_val.strip("/").lower() == "stamp":
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def is_convertible_image_annotation(document: fitz.Document, annot: fitz.Annot) -> bool:
+    return is_screen_annotation(document, annot) or is_stamp_annotation(document, annot)
+
+
 def determine_screen_annot_render_dpi(document: fitz.Document, annot: fitz.Annot, rect: fitz.Rect) -> int:
     base_dpi = 300
     try:
@@ -412,7 +433,7 @@ def convert_screen_annotations_to_images(document: fitz.Document) -> int:
 
         for annot in annots:
             try:
-                if not is_screen_annotation(document, annot):
+                if not is_convertible_image_annotation(document, annot):
                     continue
 
                 rect = annot.rect
@@ -512,7 +533,7 @@ def remove_edit_lock_job(file_path: str, output_path: str, password: str, option
     if removed_signatures:
         details.append("已保留签章外观并移除数字签名验证")
     if converted_screens:
-        details.append(f"已将 {converted_screens} 个 Screen 注释转换为普通图片")
+        details.append(f"已将 {converted_screens} 个 Screen 注释/电子图章转换为普通图片")
     message = "已移除编辑限制"
     if details:
         message += f"，{'，'.join(details)}"
@@ -1488,28 +1509,87 @@ def form_xobject_internal_low_alpha(xobj, max_alpha: float = 0.35) -> bool:
     return False
 
 
+def is_vector_tiled_form(obj, pdf) -> bool:
+    try:
+        data = obj.get_data().decode("latin1", errors="ignore")
+    except Exception:
+        return False
+    if "BT" in data and "ET" in data:
+        return False
+    res = resolved_object(obj.get("/Resources") or {})
+    xobjs = resolved_object(res.get("/XObject") or {})
+    if any(str(resolved_object(v).get("/Subtype", "")) == "/Image" for v in xobjs.values()):
+        return False
+    cms = re.findall(r'([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+cm', data)
+    if len(cms) >= 2:
+        a0, b0 = float(cms[0][0]), float(cms[0][1])
+        match_count = sum(1 for cm in cms if abs(float(cm[0]) - a0) < 0.01 and abs(float(cm[1]) - b0) < 0.01)
+        if match_count >= 2:
+            return True
+    return False
+
+
 def collect_transparent_form_xobject_blocks(content, page, max_alpha: float = 0.35) -> tuple[list[tuple[int, int]], set[str]]:
     resources = resolved_object(page.get("/Resources") or {})
     xobjects = resolved_object(resources.get("/XObject") or {})
     if not isinstance(xobjects, dict):
         return [], set()
 
-    low_alpha_forms: set[str] = set()
-    for name, ref in xobjects.items():
-        if form_xobject_internal_low_alpha(ref, max_alpha=max_alpha):
-            low_alpha_forms.add(str(name))
+    low_alpha_states = low_alpha_graphics_states(page, max_alpha=max_alpha)
 
-    if not low_alpha_forms:
-        return [], set()
+    watermark_forms: set[str] = set()
+    for name, ref in xobjects.items():
+        obj = resolved_object(ref)
+        if str(obj.get("/Subtype", "")) != "/Form":
+            continue
+        if form_xobject_internal_low_alpha(ref, max_alpha=max_alpha):
+            watermark_forms.add(str(name))
+        elif is_vector_tiled_form(obj, page.pdf):
+            watermark_forms.add(str(name))
 
     blocks: list[tuple[int, int]] = []
     clean_forms: set[str] = set()
     operations = content.operations
+    gs_stack: list[bool] = [False]
+    active_low_alpha = False
+
     for index, (operands, operator) in enumerate(operations):
-        if operator_name(operator) != "Do" or not operands or str(operands[0]) not in low_alpha_forms:
+        op = operator_name(operator)
+        if op == "q":
+            gs_stack.append(active_low_alpha)
+        elif op == "Q":
+            active_low_alpha = gs_stack.pop() if len(gs_stack) > 1 else False
+        elif op == "gs":
+            active_low_alpha = bool(operands and str(operands[0]) in low_alpha_states)
+
+        if op != "Do" or not operands:
             continue
         name = str(operands[0])
+
+        is_candidate = False
+        if name in watermark_forms:
+            is_candidate = True
+        elif active_low_alpha:
+            ref = xobjects.get(NameObject(name))
+            if ref and str(resolved_object(ref).get("/Subtype", "")) == "/Form":
+                is_candidate = True
+
+        if not is_candidate:
+            continue
+
         start, end = find_xobject_block_bounds(operations, index)
+        if (
+            start >= 4
+            and operator_name(operations[start - 1][1]) == "n"
+            and operator_name(operations[start - 2][1]) in ("W*", "W")
+            and operator_name(operations[start - 3][1]) == "re"
+            and operator_name(operations[start - 4][1]) == "q"
+            and end + 1 < len(operations)
+            and operator_name(operations[end + 1][1]) == "Q"
+        ):
+            start -= 4
+            end += 1
+
         blocks.append((start, end))
         clean_forms.add(name)
 
@@ -1529,11 +1609,27 @@ def is_footer_image_rect(rect, page_rect) -> bool:
     return is_small and is_footer and is_side_logo
 
 
-def is_light_bg_watermark_pixmap(pix) -> bool:
+def is_light_bg_watermark_pixmap(pix, doc=None, xref: int = 0) -> bool:
     if not pix or not pix.colorspace or pix.colorspace.n not in (1, 3):
         return False
     if pix.width < 500 or pix.height < 500:
         return False
+    if doc is not None and xref > 0:
+        try:
+            smask_info = doc.xref_get_key(xref, "SMask")
+            if smask_info and smask_info[0] == "xref":
+                m_xref = int(smask_info[1].split()[0])
+                m_pix = fitz.Pixmap(doc, m_xref)
+                if m_pix and m_pix.colorspace and m_pix.colorspace.n == 1:
+                    m_arr = np.frombuffer(m_pix.samples, dtype=np.uint8)
+                    if m_arr.size > 0:
+                        max_alpha = int(m_arr.max())
+                        mean_alpha = float(m_arr.mean())
+                        non_zero_ratio = float(np.mean(m_arr > 0))
+                        if (max_alpha <= 64 or mean_alpha <= 10) and non_zero_ratio <= 0.20:
+                            return True
+        except Exception:
+            pass
     try:
         samples = pix.samples
         if pix.colorspace.n == 1:
@@ -1573,7 +1669,7 @@ def collect_background_watermark_image_xrefs(doc_or_path, password: str = "") ->
                     if xr not in cache:
                         try:
                             pix = fitz.Pixmap(doc, xr)
-                            cache[xr] = is_light_bg_watermark_pixmap(pix)
+                            cache[xr] = is_light_bg_watermark_pixmap(pix, doc, xr)
                             if cache[xr]:
                                 info_by_xref[xr] = {
                                     "xref": xr,
@@ -1600,7 +1696,7 @@ def collect_background_watermark_image_xrefs(doc_or_path, password: str = "") ->
                             if ixr not in cache:
                                 try:
                                     pix = fitz.Pixmap(doc, ixr)
-                                    cache[ixr] = is_light_bg_watermark_pixmap(pix)
+                                    cache[ixr] = is_light_bg_watermark_pixmap(pix, doc, ixr)
                                     if cache[ixr]:
                                         info_by_xref[ixr] = {
                                             "xref": ixr,
@@ -1638,6 +1734,11 @@ def clean_background_watermark_images_in_doc(doc: fitz.Document, target_xrefs: s
                 white_bytes = b"\xff" * (w * h * 3)
                 doc.update_stream(xref, white_bytes)
                 doc.xref_set_key(xref, "Filter", "/FlateDecode")
+                smask_info = doc.xref_get_key(xref, "SMask")
+                if smask_info and smask_info[0] == "xref":
+                    m_xref = int(smask_info[1].split()[0])
+                    doc.update_stream(m_xref, b"\x00" * (w * h))
+                    doc.xref_set_key(m_xref, "Filter", "/FlateDecode")
                 cleaned_count += 1
         except Exception:
             pass
@@ -1835,6 +1936,101 @@ def extract_non_primary_images(input_path: str, password: str, current_page: int
         doc.close()
 
 
+def collect_watermark_patterns(page) -> set[str]:
+    resources = resolved_object(page.get("/Resources") or {})
+    patterns = resolved_object(resources.get("/Pattern") or {})
+    if not isinstance(patterns, dict):
+        return set()
+    watermark_patterns = set()
+    for name, ref in patterns.items():
+        obj = resolved_object(ref)
+        if not isinstance(obj, dict):
+            continue
+        pt = obj.get("/PatternType")
+        if pt != 1:
+            continue
+        name_str = str(name).lower()
+        if any(h in name_str for h in WATERMARK_HINTS):
+            watermark_patterns.add(str(name))
+            continue
+        p_res = resolved_object(obj.get("/Resources") or {})
+        extg = resolved_object(p_res.get("/ExtGState") or {})
+        has_low_alpha = False
+        if isinstance(extg, dict):
+            for _, s_ref in extg.items():
+                st = resolved_object(s_ref)
+                if isinstance(st, dict):
+                    ca = st.get("/ca")
+                    CA = st.get("/CA")
+                    if (ca is not None and float(ca) <= 0.35) or (CA is not None and float(CA) <= 0.35):
+                        has_low_alpha = True
+                        break
+        xobjs = resolved_object(p_res.get("/XObject") or {})
+        has_watermark_image = False
+        if isinstance(xobjs, dict):
+            for _, xo_ref in xobjs.items():
+                xo = resolved_object(xo_ref)
+                if isinstance(xo, dict) and str(xo.get("/Subtype", "")) == "/Image":
+                    if xo.get("/SMask"):
+                        has_watermark_image = True
+                        break
+        if has_low_alpha or has_watermark_image:
+            watermark_patterns.add(str(name))
+            continue
+        try:
+            xstep = float(obj.get("/XStep") or 0)
+            ystep = float(obj.get("/YStep") or 0)
+            if xstep >= 200 or ystep >= 200:
+                watermark_patterns.add(str(name))
+        except (TypeError, ValueError):
+            pass
+    return watermark_patterns
+
+
+def collect_pattern_watermark_blocks(content, watermark_patterns: set[str]) -> list[tuple[int, int]]:
+    if not watermark_patterns:
+        return []
+    blocks = []
+    operations = content.operations
+    idx = 0
+    while idx < len(operations):
+        operands, operator = operations[idx]
+        op_name = operator_name(operator)
+        if op_name in {"scn", "SCN"} and operands and any(str(x) in watermark_patterns for x in operands):
+            start = idx
+            for b_idx in range(idx - 1, max(-1, idx - 5), -1):
+                b_op = operator_name(operations[b_idx][1])
+                b_opnds = operations[b_idx][0]
+                if b_op in {"CS", "cs"} and b_opnds and str(b_opnds[0]) == "/Pattern":
+                    start = b_idx
+                elif b_op in {"RG", "rg", "G", "g", "k", "K"}:
+                    break
+                elif b_op == "q":
+                    if b_idx == start - 1:
+                        start = b_idx
+                    break
+            end = idx
+            for f_idx in range(idx + 1, min(len(operations), idx + 8)):
+                f_op = operator_name(operations[f_idx][1])
+                if f_op in {"f", "f*", "F", "B", "B*", "b", "b*", "S", "s"}:
+                    end = f_idx
+                    break
+            if (
+                start > 0
+                and operator_name(operations[start - 1][1]) == "q"
+                and end + 1 < len(operations)
+                and operator_name(operations[end + 1][1]) == "Q"
+            ):
+                start -= 1
+                end += 1
+            blocks.append((start, end))
+            idx = end + 1
+            continue
+        idx += 1
+    return blocks
+
+
+
 def filter_content_watermarks(
     page,
     layer_names: set[str],
@@ -1882,6 +2078,12 @@ def filter_content_watermarks(
     if remove_form_watermarks:
         transparent_form_blocks, transparent_form_names = collect_transparent_form_xobject_blocks(content, page)
 
+    remove_bg_images = options.get("removeBackgroundImages", True)
+    pattern_blocks: list[tuple[int, int]] = []
+    if remove_bg_images or remove_tiled_text:
+        watermark_patterns = collect_watermark_patterns(page)
+        pattern_blocks = collect_pattern_watermark_blocks(content, watermark_patterns)
+
     edge_vector_blocks: list[tuple[int, int]] = []
     if remove_edge_vector_watermarks:
         edge_vector_blocks = collect_edge_vector_watermark_blocks(
@@ -1905,6 +2107,7 @@ def filter_content_watermarks(
     blocks.extend(collect_transparent_xobject_blocks(content, low_alpha_states, watermark_xobjects))
     blocks.extend(collect_named_xobject_blocks(content, tiled_form_xobjects))
     blocks.extend(transparent_form_blocks)
+    blocks.extend(pattern_blocks)
     blocks.extend(edge_vector_blocks)
 
     if remove_footer_images and footer_image_names:
@@ -2854,18 +3057,28 @@ def analyze_soft_watermark_targets(input_path: str, password: str, page_number: 
             h = info.get("height", 0)
             thumb = ""
             try:
-                pix = fitz.Pixmap(doc, xref)
-                while max(pix.width, pix.height) > 200:
-                    pix.shrink(1)
-                arr = np.frombuffer(pix.samples, dtype=np.uint8).copy()
-                if pix.colorspace and pix.colorspace.n == 1:
-                    mask = arr < 252
-                    arr[mask] = np.clip((arr[mask].astype(int) - 230) * 8, 0, 255)
-                elif pix.colorspace and pix.colorspace.n == 3:
-                    arr_rgb = arr.reshape(-1, 3)
-                    mask = np.any(arr_rgb < 252, axis=1)
-                    arr_rgb[mask] = np.clip((arr_rgb[mask].astype(int) - 230) * 8, 0, 255)
-                enhanced_pix = fitz.Pixmap(pix.colorspace, pix.width, pix.height, arr.tobytes(), False)
+                smask_info = doc.xref_get_key(xref, "SMask")
+                if smask_info and smask_info[0] == "xref":
+                    m_xref = int(smask_info[1].split()[0])
+                    m_pix = fitz.Pixmap(doc, m_xref)
+                    while max(m_pix.width, m_pix.height) > 200:
+                        m_pix.shrink(1)
+                    m_arr = np.frombuffer(m_pix.samples, dtype=np.uint8).copy()
+                    m_arr = np.clip(m_arr.astype(int) * 16, 0, 255).astype(np.uint8)
+                    enhanced_pix = fitz.Pixmap(fitz.csGRAY, m_pix.width, m_pix.height, m_arr.tobytes(), False)
+                else:
+                    pix = fitz.Pixmap(doc, xref)
+                    while max(pix.width, pix.height) > 200:
+                        pix.shrink(1)
+                    arr = np.frombuffer(pix.samples, dtype=np.uint8).copy()
+                    if pix.colorspace and pix.colorspace.n == 1:
+                        mask = arr < 252
+                        arr[mask] = np.clip((arr[mask].astype(int) - 230) * 8, 0, 255)
+                    elif pix.colorspace and pix.colorspace.n == 3:
+                        arr_rgb = arr.reshape(-1, 3)
+                        mask = np.any(arr_rgb < 252, axis=1)
+                        arr_rgb[mask] = np.clip((arr_rgb[mask].astype(int) - 230) * 8, 0, 255)
+                    enhanced_pix = fitz.Pixmap(pix.colorspace, pix.width, pix.height, arr.tobytes(), False)
                 thumb = "data:image/png;base64," + base64.b64encode(enhanced_pix.tobytes("png")).decode("ascii")
             except Exception:
                 pass
@@ -3291,11 +3504,14 @@ def inspect_pdf_edit_lock(document: fitz.Document, input_path: str = None, passw
             pass
 
     screen_annot_count = 0
+    stamp_annot_count = 0
     try:
         for p in document:
             for a in (p.annots() or []):
                 if is_screen_annotation(document, a):
                     screen_annot_count += 1
+                elif is_stamp_annotation(document, a):
+                    stamp_annot_count += 1
     except Exception:
         pass
 
@@ -3311,11 +3527,14 @@ def inspect_pdf_edit_lock(document: fitz.Document, input_path: str = None, passw
             if pt not in restrictions:
                 restrictions.append(pt)
 
-    if locked_stamps_count > 0:
+    if locked_stamps_count > 0 and stamp_annot_count == 0:
         restrictions.append(f"包含 {locked_stamps_count} 处锁定状态的电子印章/图章")
 
     if screen_annot_count > 0:
         restrictions.append(f"包含 {screen_annot_count} 个 Screen 签章注释（将转为普通图片）")
+
+    if stamp_annot_count > 0:
+        restrictions.append(f"包含 {stamp_annot_count} 处电子图章注释（将转为普通图片）")
 
     has_sig_lock = (
         total_sigs > 0
@@ -3324,6 +3543,7 @@ def inspect_pdf_edit_lock(document: fitz.Document, input_path: str = None, passw
         or (sig_flags > 0)
         or (locked_stamps_count > 0)
         or (screen_annot_count > 0)
+        or (stamp_annot_count > 0)
     )
 
     has_lock = len(restrictions) > 0 or has_sig_lock or document.is_encrypted or (perms not in (-4, 0xFFFFFFFC))

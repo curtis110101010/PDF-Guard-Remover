@@ -2269,7 +2269,7 @@ function App() {
           </Group>
         </Stack>
       </Modal>
-      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${updateInfo?.version || appInfo.version || "0.1.13"}`} centered>
+      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${updateInfo?.version || appInfo.version || "0.2.4"}`} centered>
         <Stack gap="xs">
           {displayedChangelog.map((item, index) => <Text key={`${index}-${item}`}>{index + 1}. {item}</Text>)}
           {updateInfo?.publishedAt && <Text size="xs" c="dimmed">发布时间：{updateInfo.publishedAt}</Text>}
@@ -3897,8 +3897,8 @@ function App() {
                             支持无损移除文档编辑与打印限制、数字签名签章及图章锁定，保留签章外观并恢复完整编辑权限。
                           </Text>
                           <Checkbox
-                            label="自动将 Screen 注释转换为普通图片"
-                            description="自动识别文档中的 Screen 多媒体/交互注释，将其以印刷级高清图像直接嵌入页面，并彻底移除原注释对象，避免阅读器弹出插件提示或限制编辑。"
+                            label="自动将 Screen 注释及电子图章转换为普通图片"
+                            description="自动识别文档中的 Screen 多媒体注释以及 Stamp 电子印章/图章注释，将其以印刷级高清带透明通道图像直接嵌入页面底层，彻底解除注释锁定，以便在 Adobe Acrobat 等编辑模式下直接点选、拖动、缩放与另存导出。"
                             checked={convertScreenAnnotations}
                             onChange={(event) => setConvertScreenAnnotations(event.currentTarget.checked)}
                           />

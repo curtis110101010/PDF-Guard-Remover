@@ -1,3 +1,36 @@
+### 支持识别与无损清理 PDF Tiling Pattern 图样填充及透明矢量 Form XObject 平铺水印
+
+- 问题：部分由 Chromium/Puppeteer/Skia 渲染引擎生成的试卷、公文与报告（如粉笔题库、在线考试系统导出的 PDF），背景带有倾斜密集的半透明平铺水印。原软件在处理时显示“已清理浮水印”，但导出的 PDF 中水印仍然完好无损，且在效果预览中也未能检测到此类平铺水印。
+- 原因：
+  1. 机制一（PDF 图样填充 Pattern）：文档在做题页使用 PDF 规范的图样色彩空间（`/Type /Pattern`, `/PatternType 1`），以 `/Pattern CS ... /P... scn ... re f` 作为画刷填充矩形，内部图样由带 `/SMask` 软掩码的图像组成。原检测算法 `is_light_bg_watermark_pixmap` 仅读取图像 RGB 原始像素（全黑 0），未检测其透明度通道 `/SMask`，导致判定为非水印；且在正文过滤中未切断 `/Pattern CS /Pattern cs /P... SCN/scn` 绘图指令。
+  2. 机制二（矢量表单 Form XObject）：封面及部分主页将整页 10~15 处倾斜水印合并在单一全页尺寸的透明表单对象（`/Subtype /Form`）中，并在内容流中通过 `/G... gs`（`/ca 0.06` 极低透明度）仅调用了一次（`Do` 1 次）。原 `collect_transparent_xobject_blocks` 要求无水印命名提示时至少出现 2 次才触发拦截，且 `is_repeated_tiled_form` 仅检测子 Form 嵌套调用，未检测内联的重复矢量变换矩阵 `cm`，导致单次全页矢量表单水印被完全穿透。
+- 解决方案：
+  1. Pattern 图样水印识别与切除：
+     - 在 `scripts/pdf_worker.py` 中新增 `collect_watermark_patterns` 与 `collect_pattern_watermark_blocks`，精准识别 PatternType 1 的图样资源及其在内容流中的 `CS/cs/SCN/scn ... re f` 着色指令并无损切除；
+     - 升级 `is_light_bg_watermark_pixmap`：检测图像的 `/SMask` 软掩码透明度与非零分布（`max_alpha <= 64` 且覆盖率适中），实现对软掩码平铺图样的 100% 检出；
+     - 升级 `clean_background_watermark_images_in_doc`：在重置图像字节的同时将关联的 `/SMask` 掩码流置零（全透明），形成内容流切断与底层图元擦除的双保险；
+  2. 矢量 Form XObject 平铺水印识别与切除：
+     - 新增 `is_vector_tiled_form`，深度解析 Form XObject 的内容流，检测是否存在重复的倾斜旋转变换矩阵 `cm`（旋转比例一致）且无主体正文文本，精准过滤矢量水印表单；
+     - 升级 `collect_transparent_form_xobject_blocks`：支持在低透明度（`active_low_alpha`）下检出单次调用的矢量表单水印，并智能连同外层的包围裁剪路径（`q ... re W* n ... Q`）一同无损移除；
+  3. 目标分析与预览缩略图增强：
+     - 在 `analyze_soft_watermark_targets` 中针对带 `/SMask` 的图样水印自动提取其 Alpha 掩码并进行高对比度灰度增强，生成清晰直观的水印缩略图预览；
+  4. 自动化测试保障：
+     - 在 `tests/test_pdf_worker.py` 中新增 `test_remove_soft_watermark_vector_tiled_form_and_pattern`，并配套提取真实两页测试样本 `sample_tiled_watermark.pdf`，确保全量 38 项自动化测试全部通过。
+- 关键代码：`scripts/pdf_worker.py` 的 `is_light_bg_watermark_pixmap`、`clean_background_watermark_images_in_doc`、`collect_watermark_patterns`、`collect_pattern_watermark_blocks`、`is_vector_tiled_form`、`collect_transparent_form_xobject_blocks`、`filter_content_watermarks`、`analyze_soft_watermark_targets`；`tests/test_pdf_worker.py`。
+- 标签：平铺水印、软水印、Tiling Pattern、Form XObject、SMask、矢量路径、Skia/PDF、粉笔题库、无损移除、UI/UX
+
+### 支持将 Stamp 电子图章与印章注释自动转换为普通图片
+
+- 问题：部分电子发票（如增值税专用发票、数电发票）、电子合同及公函中的印章/监制章采用 Stamp 注释（`/Subtype /Stamp`）构建，并带有只读（Flags: 84 / ReadOnly）或锁定保护；去权限后用户在 Adobe Acrobat 等软件中使用默认“编辑 PDF”模式时，由于 Acrobat 的编辑模式天然不支持选中或编辑任何注释对象，导致鼠标点上去完全选不中图章，无法像普通图片一样拖动、缩放、删除或右键“另存为图像”。
+- 原因：此前软件的“转为普通图片”功能仅识别 `/Subtype /Screen` 多媒体注释，未涵盖 `/Subtype /Stamp` 图章注释，导致此类图章在解锁后仍保留为 Stamp 注释形态，在 Acrobat 编辑模式下被穿透忽略。
+- 解决方案：
+  1. 识别增强：在 `scripts/pdf_worker.py` 中新增 `is_stamp_annotation` 及 `is_convertible_image_annotation`，将 `/Subtype /Stamp` 与 `/Subtype /Screen` 一同纳入可转换范围；
+  2. 高保真自适应光栅化：分析 Stamp 注释的 `/AP` 外观流内嵌图像分辨率，动态计算满血 DPI（最高 600 DPI，如发票图章达 550 DPI），生成带透明通道（Alpha Mask）的真正图片（`Image XObject`），并通过 `page.insert_image` 嵌入页面正文底层；
+  3. 彻底删除原注释：调用 `page.delete_annot` 移除原只读图章注释，解除一切注释锁；在 Adobe Acrobat 的“编辑 PDF”模式下实现一键点击直接出现 8 个控制点，支持自由移动、缩放、删除与右键导出；
+  4. 界面与检测对齐：更新 `inspect_pdf_edit_lock` 统计图章注释并提示“将转为普通图片”；更新 `src/main.tsx` 复选框文案为【自动将 Screen 注释及电子图章转换为普通图片】。
+- 关键代码：`scripts/pdf_worker.py` 的 `is_stamp_annotation`、`is_convertible_image_annotation`、`convert_screen_annotations_to_images`、`inspect_pdf_edit_lock`；`src/main.tsx`；`tests/test_pdf_worker.py`。
+- 标签：Stamp注释、电子图章、发票章、转换为普通图片、Adobe Acrobat编辑、去权限锁、UI/UX
+
 ### 主处理导出按钮文案统一为“开始处理”
 
 - 问题：工作台底部主操作按钮在单功能时显示“开始导出 PDF 文件”，多功能勾选时显示“开始组合导出 PDF (N项)”，与界面底部使用说明第 4 条“点击‘开始处理’，完成后可在任务列表中打开输出文件”的文案不一致，导致用户对照使用说明操作时产生困惑。
