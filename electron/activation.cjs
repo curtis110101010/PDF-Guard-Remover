@@ -2,7 +2,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { execFile } = require("child_process");
+const { execFile, spawnSync } = require("child_process");
 const { promisify } = require("util");
 
 const execFileAsync = promisify(execFile);
@@ -14,6 +14,7 @@ const PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAfcyDVCbH9FZvXrWpQrt+bAuR1QkUdk7KLUQx1gd7OI0=
 -----END PUBLIC KEY-----`;
 const TRIAL_CHECKSUM_SALT = "pdf-guard-remover-trial-v2";
+const WINDOWS_REG_KEY = "HKCU\\Software\\PDFGuardRemover";
 
 function normalizeMachineCode(value) {
   return String(value || "").trim().toUpperCase().replace(/[^0-9A-F]/g, "").match(/.{1,4}/g)?.join("-") || "";
@@ -25,6 +26,15 @@ function normalizedHardwareValue(value, fallback) {
     .toUpperCase()
     .replace(/\s+/g, " ");
   return normalized || fallback;
+}
+
+function isValidSystemUuid(value) {
+  const str = String(value || "").trim().toUpperCase();
+  if (!str) return false;
+  if (/^(?:0{8}-0{4}-0{4}-0{4}-0{12}|F{8}-F{4}-F{4}-F{4}-F{12}|0+|F+)$/i.test(str)) return false;
+  if (/DEFAULT STRING|TO BE FILLED|NONE|SYSTEM SERIAL|NOT APPLICABLE|OEM/i.test(str)) return false;
+  const hexOnly = str.replace(/[^0-9A-F]/g, "");
+  return hexOnly.length >= 16;
 }
 
 function fallbackMacAddress() {
@@ -39,11 +49,70 @@ function fallbackMacAddress() {
   return candidates[0]?.mac || "NO-WIRED-MAC";
 }
 
+function allCandidateMacAddresses() {
+  const macs = new Set();
+  for (const addresses of Object.values(os.networkInterfaces())) {
+    for (const address of addresses || []) {
+      if (address.internal || !address.mac || address.mac === "00:00:00:00:00:00") continue;
+      macs.add(address.mac.toUpperCase().replace(/[^0-9A-F]/g, ""));
+    }
+  }
+  macs.add(fallbackMacAddress().replace(/[^0-9A-F]/g, ""));
+  macs.add("NO-WIRED-MAC");
+  return Array.from(macs);
+}
+
+function computeMachineCode(board, cpu, mac) {
+  const normBoard = normalizedHardwareValue(board, "NO-BOARD-SN");
+  const normCpu = normalizedHardwareValue(cpu, "NO-CPU-ID");
+  const normMac = normalizedHardwareValue(mac, "NO-WIRED-MAC").replace(/[^0-9A-F]/g, "");
+  const digest = crypto
+    .createHash("sha256")
+    .update(`${PRODUCT_ID}|${normBoard}|${normCpu}|${normMac}`)
+    .digest("hex")
+    .slice(0, 32)
+    .toUpperCase();
+  return digest.match(/.{1,4}/g).join("-");
+}
+
+function readWindowsRegistryValue(valueName) {
+  if (process.platform !== "win32") return null;
+  try {
+    const result = spawnSync("reg.exe", ["query", WINDOWS_REG_KEY, "/v", valueName], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 3000,
+    });
+    if (result.status === 0 && result.stdout) {
+      const match = result.stdout.match(new RegExp(`${valueName}\\s+REG_SZ\\s+(.+)`, "i"));
+      return match ? match[1].trim() : null;
+    }
+  } catch {
+    // Ignore registry read errors
+  }
+  return null;
+}
+
+function writeWindowsRegistryValue(valueName, valueData) {
+  if (process.platform !== "win32" || !valueData) return false;
+  try {
+    const result = spawnSync("reg.exe", ["add", WINDOWS_REG_KEY, "/v", valueName, "/d", String(valueData), "/f"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 3000,
+    });
+    return result.status === 0;
+  } catch {
+    return false;
+  }
+}
+
 async function windowsHardwareIdentity() {
   const script = `
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
 $board = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty SerialNumber
 $cpu = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty ProcessorId
+$uuid = Get-CimInstance Win32_ComputerSystemProduct -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty UUID
 $wired = Get-CimInstance Win32_NetworkAdapter -ErrorAction SilentlyContinue |
   Where-Object {
     $_.PhysicalAdapter -eq $true -and
@@ -56,6 +125,7 @@ $wired = Get-CimInstance Win32_NetworkAdapter -ErrorAction SilentlyContinue |
 [PSCustomObject]@{
   board = $board
   cpu = $cpu
+  uuid = $uuid
   mac = $wired.MACAddress
 } | ConvertTo-Json -Compress
 `;
@@ -65,6 +135,58 @@ $wired = Get-CimInstance Win32_NetworkAdapter -ErrorAction SilentlyContinue |
     { encoding: "utf8", timeout: 10000, windowsHide: true, maxBuffer: 1024 * 1024 },
   );
   return JSON.parse(stdout.trim());
+}
+
+async function darwinHardwareIdentity() {
+  let board = "";
+  let cpu = "";
+
+  // 1. 优先使用绝对路径 /usr/sbin/ioreg 与 PATH 中的 ioreg
+  const ioregBins = ["/usr/sbin/ioreg", "ioreg"];
+  for (const bin of ioregBins) {
+    try {
+      const { stdout } = await execFileAsync(bin, ["-rd1", "-c", "IOPlatformExpertDevice"], {
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      board = stdout.match(/"IOPlatformSerialNumber"\s*=\s*"([^"]+)"/)?.[1] || "";
+      cpu = stdout.match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/)?.[1] || "";
+      if (board && cpu) break;
+    } catch {
+      // Continue to next probe
+    }
+  }
+
+  // 2. 备用尝试 system_profiler
+  if (!board || !cpu) {
+    const profilerBins = ["/usr/sbin/system_profiler", "system_profiler"];
+    for (const bin of profilerBins) {
+      try {
+        const { stdout } = await execFileAsync(bin, ["SPHardwareDataType"], {
+          encoding: "utf8",
+          timeout: 6000,
+        });
+        if (!board) {
+          board = stdout.match(/(?:Serial Number \(system\)|Serial Number)\s*:\s*([^\r\n]+)/i)?.[1]?.trim() || "";
+        }
+        if (!cpu) {
+          cpu = stdout.match(/Hardware UUID\s*:\s*([^\r\n]+)/i)?.[1]?.trim() || "";
+        }
+        if (board && cpu) break;
+      } catch {
+        // Continue
+      }
+    }
+  }
+
+  // 3. 兜底保护：绝不退化为随网络环境漂移的 os.hostname()
+  if (!board) board = "DARWIN-STABLE-BOARD";
+  if (!cpu) cpu = os.cpus()[0]?.model || "APPLE-SILICON-OR-INTEL";
+
+  // 4. 网卡部分：macOS 下由于 Private Wi-Fi MAC 随机轮换、VPN 虚拟网卡、Type-C 扩展坞热插拔，
+  // 极易导致 MAC 变动。因此在 macOS 平台，将硬件基础固化为物理机特征 "DARWIN-PLATFORM"
+  const mac = "DARWIN-PLATFORM";
+  return { board, cpu, mac };
 }
 
 async function genericHardwareIdentity() {
@@ -82,44 +204,151 @@ async function genericHardwareIdentity() {
       cpu = os.cpus()[0]?.model || "";
     }
   } else if (process.platform === "darwin") {
-    try {
-      const { stdout } = await execFileAsync("ioreg", ["-rd1", "-c", "IOPlatformExpertDevice"], {
-        encoding: "utf8",
-        timeout: 8000,
-      });
-      board = stdout.match(/"IOPlatformSerialNumber"\s*=\s*"([^"]+)"/)?.[1] || "";
-      cpu = stdout.match(/"IOPlatformUUID"\s*=\s*"([^"]+)"/)?.[1] || "";
-    } catch {
-      board = os.hostname();
-      cpu = os.cpus()[0]?.model || "";
-    }
+    return await darwinHardwareIdentity();
   }
   return { board, cpu, mac: fallbackMacAddress() };
 }
 
-function identityCachePaths() {
-  const fileName = "machine-identity-cache.json";
-  const paths = [path.join(activationBackupDir(), fileName)];
+function activationBackupDir() {
   if (process.platform === "win32") {
     const baseDir = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-    paths.push(path.join(baseDir, "PDF Guard Remover", fileName));
+    return path.join(baseDir, "PDF Guard Remover", "activation-backup");
+  }
+  if (process.platform === "darwin") {
+    return path.join(os.homedir(), "Library", "Preferences", "PDF Guard Remover Activation");
+  }
+  return path.join(os.homedir(), ".pdf-guard-remover", "activation-backup");
+}
+
+function activationBackupDirs() {
+  const dirs = [activationBackupDir()];
+  if (process.platform === "darwin") {
+    dirs.push(path.join(os.homedir(), "Library", "Application Support", "PDF Guard Remover"));
+    dirs.push(path.join(os.homedir(), ".pdf-guard-remover", "activation-backup"));
+  } else if (process.platform === "win32") {
+    const baseDir = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    dirs.push(path.join(baseDir, "PDF Guard Remover"));
+  }
+  return uniquePaths(dirs);
+}
+
+function tryHealDarwinLegacyMachineCode(board, cpu) {
+  const fileName = "activation-license.json";
+  const paths = [];
+  for (const dir of activationBackupDirs()) {
+    paths.push(path.join(dir, fileName));
+  }
+  const candidateMacs = allCandidateMacAddresses();
+  for (const filePath of uniquePaths(paths)) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const data = readJsonFile(filePath);
+      if (!data || !data.licenseKey) continue;
+      for (const candidateMac of candidateMacs) {
+        const candidateCode = computeMachineCode(board, cpu, candidateMac);
+        const verification = verifyLicenseKey(data.licenseKey, candidateCode);
+        if (verification.valid) {
+          return candidateCode;
+        }
+      }
+    } catch {
+      // Ignore errors reading candidate license
+    }
+  }
+  return null;
+}
+
+function tryHealWindowsLegacyMachineCode(board, cpu, uuid) {
+  const candidateMacs = [];
+  if (isValidSystemUuid(uuid)) {
+    candidateMacs.push(`UUID-${uuid}`);
+  }
+  candidateMacs.push(...allCandidateMacAddresses());
+
+  const licenseKeys = new Set();
+  const fileName = "activation-license.json";
+  const paths = [];
+  for (const dir of activationBackupDirs()) {
+    paths.push(path.join(dir, fileName));
+  }
+  for (const filePath of uniquePaths(paths)) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const data = readJsonFile(filePath);
+        if (data?.licenseKey) licenseKeys.add(String(data.licenseKey).trim());
+      }
+    } catch {
+      // Ignore
+    }
+  }
+  const regLicenseKey = readWindowsRegistryValue("LicenseKey");
+  if (regLicenseKey) licenseKeys.add(regLicenseKey);
+
+  for (const licenseKey of licenseKeys) {
+    for (const candidateMac of candidateMacs) {
+      const candidateCode = computeMachineCode(board, cpu, candidateMac);
+      const verification = verifyLicenseKey(licenseKey, candidateCode);
+      if (verification.valid) {
+        return candidateCode;
+      }
+    }
+  }
+  return null;
+}
+
+function identityCachePaths() {
+  const fileName = "machine-identity-cache.json";
+  const paths = [];
+  for (const dir of activationBackupDirs()) {
+    paths.push(path.join(dir, fileName));
   }
   return uniquePaths(paths);
 }
 
 function readCachedIdentity() {
-  for (const filePath of identityCachePaths()) {
+  const paths = identityCachePaths();
+  let found = null;
+  for (const filePath of paths) {
     try {
       const data = readJsonFile(filePath);
       if (data && typeof data.machineCode === "string" && /^(?:[0-9A-F]{4}-){7}[0-9A-F]{4}$/.test(data.machineCode)) {
-        return {
+        found = {
           machineCode: data.machineCode,
           hardwareComplete: Boolean(data.hardwareComplete),
         };
+        break;
       }
     } catch {
       // Ignore missing or invalid cache
     }
+  }
+
+  // Windows 注册表兜底自愈：如果文件全部被清理工具删空，但注册表里存有当时的 MachineCode
+  if (!found && process.platform === "win32") {
+    const regMachineCode = readWindowsRegistryValue("MachineCode");
+    if (regMachineCode && /^(?:[0-9A-F]{4}-){7}[0-9A-F]{4}$/.test(regMachineCode)) {
+      found = {
+        machineCode: regMachineCode,
+        hardwareComplete: true,
+      };
+    }
+  }
+
+  if (found) {
+    // 冗余自愈：自动同步回写到所有镜像文件路径与 Windows 注册表
+    for (const filePath of paths) {
+      try {
+        if (!fs.existsSync(filePath)) {
+          safeWriteJson(filePath, found);
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    if (process.platform === "win32") {
+      writeWindowsRegistryValue("MachineCode", found.machineCode);
+    }
+    return found;
   }
   return null;
 }
@@ -128,33 +357,63 @@ function writeCachedIdentity(identity) {
   for (const filePath of identityCachePaths()) {
     safeWriteJson(filePath, identity);
   }
+  if (process.platform === "win32" && identity?.machineCode) {
+    writeWindowsRegistryValue("MachineCode", identity.machineCode);
+  }
 }
 
 async function queryHardwareIdentity() {
   let hardware;
   try {
-    hardware = process.platform === "win32"
-      ? await windowsHardwareIdentity()
-      : await genericHardwareIdentity();
+    if (process.platform === "win32") {
+      hardware = await windowsHardwareIdentity();
+    } else if (process.platform === "darwin") {
+      hardware = await darwinHardwareIdentity();
+    } else {
+      hardware = await genericHardwareIdentity();
+    }
   } catch {
     hardware = {};
   }
   const hardwareComplete = Boolean(
     String(hardware.board || "").trim()
     && String(hardware.cpu || "").trim()
-    && String(hardware.mac || "").trim(),
+    && String(hardware.mac || hardware.uuid || "").trim(),
   );
   const board = normalizedHardwareValue(hardware.board, normalizedHardwareValue(os.hostname(), "NO-BOARD-SN"));
   const cpu = normalizedHardwareValue(hardware.cpu, normalizedHardwareValue(os.cpus()[0]?.model, "NO-CPU-ID"));
-  const mac = normalizedHardwareValue(hardware.mac, fallbackMacAddress()).replace(/[^0-9A-F]/g, "");
-  const digest = crypto
-    .createHash("sha256")
-    .update(`${PRODUCT_ID}|${board}|${cpu}|${mac}`)
-    .digest("hex")
-    .slice(0, 32)
-    .toUpperCase();
+
+  let targetMachineCode;
+
+  if (process.platform === "win32") {
+    // 改造 1：主板 UUID 兜底防线（彻底解决笔记本机器码漂移）
+    // 逻辑：如果笔记本没有物理有线网卡（hardware.mac 为空），不要退回到动态 Wi-Fi 网卡，而是退回到主板出厂 UUID！
+    let effectiveMac = hardware.mac;
+    if (!effectiveMac && isValidSystemUuid(hardware.uuid)) {
+      effectiveMac = `UUID-${hardware.uuid}`;
+    }
+    const mac = normalizedHardwareValue(effectiveMac, fallbackMacAddress());
+    targetMachineCode = computeMachineCode(board, cpu, mac);
+
+    // Windows 老激活自愈回溯：如果检测到本地或注册表已存在合法激活，且用历史网卡组合能匹配上，自动认领并自愈
+    const healedCode = tryHealWindowsLegacyMachineCode(board, cpu, hardware.uuid);
+    if (healedCode) {
+      targetMachineCode = healedCode;
+    }
+  } else if (process.platform === "darwin") {
+    const mac = normalizedHardwareValue(hardware.mac, fallbackMacAddress());
+    targetMachineCode = computeMachineCode(board, cpu, mac);
+    const healedCode = tryHealDarwinLegacyMachineCode(board, cpu);
+    if (healedCode) {
+      targetMachineCode = healedCode;
+    }
+  } else {
+    const mac = normalizedHardwareValue(hardware.mac, fallbackMacAddress());
+    targetMachineCode = computeMachineCode(board, cpu, mac);
+  }
+
   const identity = {
-    machineCode: digest.match(/.{1,4}/g).join("-"),
+    machineCode: targetMachineCode,
     hardwareComplete,
   };
   writeCachedIdentity(identity);
@@ -164,7 +423,8 @@ async function queryHardwareIdentity() {
 async function machineIdentity() {
   const cached = readCachedIdentity();
   if (cached) {
-    void queryHardwareIdentity().catch(() => {});
+    // 存在合法缓存，镜像同步到所有备份路径（及注册表），绝不重新覆写！
+    writeCachedIdentity(cached);
     return cached;
   }
   return await queryHardwareIdentity();
@@ -233,7 +493,7 @@ function readJsonFile(filePath) {
   return JSON.parse(fs.readFileSync(filePath, "utf8"));
 }
 
-function safeWriteJson(targetPath, value, log) {
+function safeWriteJson(targetPath, value, log = () => undefined) {
   try {
     atomicWriteJson(targetPath, value);
     return true;
@@ -253,17 +513,6 @@ function uniquePaths(paths) {
   });
 }
 
-function activationBackupDir() {
-  if (process.platform === "win32") {
-    const baseDir = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
-    return path.join(baseDir, "PDF Guard Remover", "activation-backup");
-  }
-  if (process.platform === "darwin") {
-    return path.join(os.homedir(), "Library", "Preferences", "PDF Guard Remover Activation");
-  }
-  return path.join(os.homedir(), ".pdf-guard-remover", "activation-backup");
-}
-
 function trialChecksum(machineCode, trialExports) {
   return crypto
     .createHash("sha256")
@@ -271,17 +520,30 @@ function trialChecksum(machineCode, trialExports) {
     .digest("hex");
 }
 
-function createActivationManager({ getUserDataPath, getInstallDir = () => "", getBackupDir = () => activationBackupDir(), log = () => undefined }) {
+function createActivationManager({
+  getUserDataPath,
+  getInstallDir = () => "",
+  getBackupDir = () => activationBackupDir(),
+  enableRegistry,
+  log = () => undefined,
+}) {
   let identityPromise;
   const identity = () => {
     if (!identityPromise) identityPromise = machineIdentity();
     return identityPromise;
   };
+
+  const isCustomBackup = Boolean(getBackupDir && getBackupDir !== activationBackupDir && getBackupDir() !== activationBackupDir());
+  const backupDirs = isCustomBackup ? [getBackupDir()] : activationBackupDirs();
+  const useRegistry = enableRegistry !== undefined ? Boolean(enableRegistry) : !isCustomBackup;
+
   const activationPaths = (fileName) => {
     const paths = [
       path.join(getUserDataPath(), fileName),
-      path.join(getBackupDir(), fileName),
     ];
+    for (const dir of backupDirs) {
+      paths.push(path.join(dir, fileName));
+    }
     const installDir = getInstallDir();
     if (installDir) paths.push(path.join(installDir, fileName));
     return uniquePaths(paths);
@@ -295,18 +557,44 @@ function createActivationManager({ getUserDataPath, getInstallDir = () => "", ge
 
   function readLicense(machineCode) {
     const paths = licensePaths();
+    // 1. 先从文件系统备份路径读取
     for (const filePath of paths) {
       try {
         const value = readJsonFile(filePath);
         const verification = verifyLicenseKey(value.licenseKey, machineCode);
         if (verification.valid) {
           syncJsonToPaths(paths, value);
+          // 确保注册表也镜像同步一份
+          if (useRegistry && process.platform === "win32") {
+            writeWindowsRegistryValue("LicenseKey", value.licenseKey);
+            if (value.activatedAt) writeWindowsRegistryValue("ActivatedAt", value.activatedAt);
+            writeWindowsRegistryValue("MachineCode", machineCode);
+          }
           return value;
         }
       } catch {
         // Try the paired activation store before treating the license as absent.
       }
     }
+
+    // 2. 改造 2：Windows 注册表镜像自愈防线
+    // 如果 AppData 被清理软件删空了，从注册表读取并毫秒级自动还原写回所有文件路径！
+    if (useRegistry && process.platform === "win32") {
+      const regLicenseKey = readWindowsRegistryValue("LicenseKey");
+      if (regLicenseKey) {
+        const verification = verifyLicenseKey(regLicenseKey, machineCode);
+        if (verification.valid) {
+          const activatedAt = readWindowsRegistryValue("ActivatedAt") || new Date().toISOString();
+          const restoredValue = {
+            licenseKey: regLicenseKey,
+            activatedAt,
+          };
+          syncJsonToPaths(paths, restoredValue);
+          return restoredValue;
+        }
+      }
+    }
+
     return null;
   }
 
@@ -375,10 +663,17 @@ function createActivationManager({ getUserDataPath, getInstallDir = () => "", ge
     const currentIdentity = await identity();
     const verification = verifyLicenseKey(licenseKey, currentIdentity.machineCode);
     if (!verification.valid) return { ok: false, error: verification.error, state: await getState() };
+    const activatedAt = new Date().toISOString();
     syncJsonToPaths(licensePaths(), {
       licenseKey: String(licenseKey).trim(),
-      activatedAt: new Date().toISOString(),
+      activatedAt,
     });
+    // 改造 2：Windows 注册表同步写入镜像
+    if (useRegistry && process.platform === "win32") {
+      writeWindowsRegistryValue("LicenseKey", String(licenseKey).trim());
+      writeWindowsRegistryValue("ActivatedAt", activatedAt);
+      writeWindowsRegistryValue("MachineCode", currentIdentity.machineCode);
+    }
     log("activation:success", { machineCode: currentIdentity.machineCode });
     return { ok: true, state: await getState() };
   }
@@ -398,9 +693,18 @@ module.exports = {
   LICENSE_PREFIX,
   PRODUCT_ID,
   TRIAL_LIMIT,
+  WINDOWS_REG_KEY,
   activationBackupDir,
+  activationBackupDirs,
+  allCandidateMacAddresses,
+  computeMachineCode,
   createActivationManager,
+  darwinHardwareIdentity,
+  isValidSystemUuid,
   machineIdentity,
   normalizeMachineCode,
+  readWindowsRegistryValue,
   verifyLicenseKey,
+  windowsHardwareIdentity,
+  writeWindowsRegistryValue,
 };

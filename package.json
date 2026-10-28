@@ -1,6 +1,6 @@
 {
   "name": "pdf-guard-remover",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "private": true,
   "description": "Batch PDF guard removal and cleanup utility",
   "author": "大希软件服务",

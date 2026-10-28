@@ -550,9 +550,9 @@ function App() {
   const displayedChangelog = updateInfo?.releaseNotes?.length
     ? updateInfo.releaseNotes
     : [
-      "去硬水印支持框选区域分析色阶。",
-      "修复“选择 PDF”无法导入文件的问题。",
-      "优化默认窗口大小和内容显示。",
+      "强化 macOS 与 Windows 机器码稳定性，彻底杜绝机器码漂移。",
+      "引入 Windows 注册表与 macOS 多目录镜像自愈防线，防御清理软件误删激活。",
+      "老用户平滑自愈兼容，升级自动延续永久激活授权。",
     ];
 
   const openManualUpdateLink = async (url: string) => {
@@ -2269,7 +2269,7 @@ function App() {
           </Group>
         </Stack>
       </Modal>
-      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${updateInfo?.version || appInfo.version || "0.2.4"}`} centered>
+      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${updateInfo?.version || appInfo.version || "0.2.5"}`} centered>
         <Stack gap="xs">
           {displayedChangelog.map((item, index) => <Text key={`${index}-${item}`}>{index + 1}. {item}</Text>)}
           {updateInfo?.publishedAt && <Text size="xs" c="dimmed">发布时间：{updateInfo.publishedAt}</Text>}

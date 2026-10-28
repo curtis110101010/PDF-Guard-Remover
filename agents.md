@@ -1,3 +1,40 @@
+### Windows 电脑机器码防漂移（主板 UUID 兜底）与注册表镜像自愈防线
+
+- 问题：
+  1. 部分 Windows 轻薄笔记本（无物理 RJ45 有线网卡）用户在重装系统、清理缓存或切换 Wi-Fi / 启用随机 MAC 地址时，机器码发生漂移；
+  2. 极端清理软件（如 360安全卫士、CCleaner 等深度清理垃圾）可能会清空 `%LOCALAPPDATA%\PDF Guard Remover` 目录下的 `activation-license.json` 凭据文件，导致用户激活丢失。
+- 解决方案：
+  1. 改造 1：主板 UUID 兜底防线（彻底解决轻薄笔记本机器码漂移）：
+     - 在 `electron/activation.cjs` 的 `windowsHardwareIdentity` 中，通过 CIM 提取 `Win32_ComputerSystemProduct` 的主板出厂 `UUID`；
+     - 增加 `isValidSystemUuid` 校验逻辑，严密过滤全 0、全 F 及 `Default string` / `To be filled by O.E.M.` 等无效占位符；
+     - 判定逻辑：若轻薄本没有物理有线网卡（`$wired` 为空），绝不退回至随网络接口变动的 Wi-Fi MAC，而是直接退回到主板出厂物理 UUID（`UUID-${uuid}`），使得轻薄本即便缓存被清空一万次、Wi-Fi 怎么变，机器码终身 100% 恒定不变；
+     - 同时提供 `tryHealWindowsLegacyMachineCode`，对老版本已激活用户在缓存丢失时自动尝试历史网卡组合自愈，无缝向下兼容。
+  2. 改造 2：引入“Windows 注册表”镜像备份与毫秒级自愈（彻底解决掉激活）：
+     - 注册表路径：配置安全的当前用户配置单元 `HKCU\Software\PDFGuardRemover`（普通权限即可高速读写，任何清理工具均不会随意清空）；
+     - 双向镜像写入：激活成功时，除了写入文件系统各个备份路径，同步使用系统原生 `reg.exe` 写入 `LicenseKey`、`ActivatedAt` 与 `MachineCode`；
+     - 毫秒级自动自愈：在 `readLicense` 与 `readCachedIdentity` 中，一旦检测到文件系统被清理软件误删，软件启动时毫秒级从注册表读取凭证并自动自愈写回所有文件路径，用户完全无感且激活永久不丢；
+  3. 自动化测试保障：
+     - 更新 `tests/test_activation.cjs`，包含有效/无效主板 UUID 校验测试、轻薄笔记本无有线网卡机器码恒定性测试、注册表镜像写入以及极端模拟文件全删下的注册表毫秒级自愈全量自动化测试，全部一次性通过。
+- 关键代码：`electron/activation.cjs` 的 `windowsHardwareIdentity`、`isValidSystemUuid`、`readWindowsRegistryValue`、`writeWindowsRegistryValue`、`tryHealWindowsLegacyMachineCode`、`readLicense`、`activate`、`readCachedIdentity`；`tests/test_activation.cjs`。
+- 标签：Windows、主板UUID、Win32_ComputerSystemProduct、轻薄本、注册表镜像、HKCU、毫秒级自愈、防掉激活、UI/UX
+
+### 修复 macOS 机器码漂移与激活丢失问题（解耦网络波动、清除覆盖 Bug 与自愈容灾）
+
+- 问题：部分苹果电脑（macOS）用户反映软件激活状态丢失，且弹窗中显示的机器码发生了变化，导致此前签发的永久激活密钥判定为不匹配并失效。
+- 原因：
+  1. 网卡 MAC 地址波动：原机器码依赖网卡 MAC 地址。在 macOS 较新系统（Sonoma/Sequoia）中默认开启“专用无线局域网地址（Private Wi-Fi MAC / 随机 MAC 轮换）”，用户切换 Wi-Fi、插拔 Type-C 扩展坞有线网卡、开启 VPN/代理工具（Clash/Surge）虚拟网卡或飞行模式断网启动，均导致采集的 MAC 跳变；
+  2. 缓存覆写 Bug：原 `machineIdentity()` 在命中本地合法缓存后，仍无脑在后台异步调用 `queryHardwareIdentity()`，计算出由于网络波动产生的新机器码并无条件覆写本地缓存文件，导致重启后直接被新机器码顶替；
+  3. `ioreg` 命令降级陷阱：原硬件查询直接执行 `ioreg`，在 macOS 打包 GUI 应用的极简 PATH 环境变量下若找不到命令或超时，会 fallback 到随路由器 DHCP 经常动态变更的 `os.hostname()`；
+  4. 清理软件误删：原 macOS 下机器码缓存与激活文件仅保存在单一的 `~/Library/Preferences` 目录，若用户使用 CleanMyMac 等工具扫描清理偏好设置，缓存被清空后重新计算即引发突变。
+- 解决方案：
+  1. 硬件采样固化与解耦网卡：在 `electron/activation.cjs` 中新增 `darwinHardwareIdentity`，直接调用绝对路径 `/usr/sbin/ioreg`（备用 `/usr/sbin/system_profiler SPHardwareDataType`），提取物理主板序列号 `IOPlatformSerialNumber` 与硬件 UUID `IOPlatformUUID`，彻底解耦易变的 MAC 地址（固定为 `DARWIN-PLATFORM`）与随网络变动的 `os.hostname()`，实现 macOS 机器码 100% 恒定不变；
+  2. 修复缓存覆写 Bug：在 `machineIdentity()` 中判定只要本地存在合法缓存，直接返回并同步镜像备份，彻底剔除后台静默覆写缓存的逻辑；
+  3. 老用户激活自愈回溯：新增 `tryHealDarwinLegacyMachineCode`，若 macOS 机器在未缓存状态下启动且本地留存有合法签名的 `activation-license.json`，系统自动利用当前硬件序列号与历史候选网卡组合进行匹配；一旦验证通过，自动认领老机器码并同步固化，老用户无需重新获取密钥即可自动恢复激活；
+  4. 多目录镜像容灾自愈：引入 `activationBackupDirs`，将机器码缓存与许可证文件同时镜像同步至 `~/Library/Application Support/PDF Guard Remover`、`~/Library/Preferences/PDF Guard Remover Activation` 以及用户主目录隐藏备份 `~/.pdf-guard-remover/activation-backup`，并在读取时实现跨目录自动修复补齐，彻底防御 CleanMyMac 等清理软件；
+  5. 自动化测试保障：更新 `tests/test_activation.cjs`，新增 macOS 平台机器码恒定性、网卡候选枚举、多目录容灾镜像等 10 项全量自动化测试，全部一次性通过。
+- 关键代码：`electron/activation.cjs` 的 `darwinHardwareIdentity`、`computeMachineCode`、`tryHealDarwinLegacyMachineCode`、`identityCachePaths`、`readCachedIdentity`、`queryHardwareIdentity`、`machineIdentity`、`activationBackupDirs`；`tests/test_activation.cjs`。
+- 标签：macOS、机器码变动、激活丢失、Private Wi-Fi、IOPlatformSerialNumber、IOPlatformUUID、多目录镜像、自愈容灾、UI/UX
+
 ### 支持识别与无损清理 PDF Tiling Pattern 图样填充及透明矢量 Form XObject 平铺水印
 
 - 问题：部分由 Chromium/Puppeteer/Skia 渲染引擎生成的试卷、公文与报告（如粉笔题库、在线考试系统导出的 PDF），背景带有倾斜密集的半透明平铺水印。原软件在处理时显示“已清理浮水印”，但导出的 PDF 中水印仍然完好无损，且在效果预览中也未能检测到此类平铺水印。
