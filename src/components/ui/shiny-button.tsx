@@ -18,12 +18,14 @@ export function ShinyButton({
   type = "button",
   ...props
 }: ShinyButtonProps) {
+  const isActuallyDisabled = disabled && !loading;
   return (
     <button
       type={type}
-      className={`shiny-cta ${disabled || loading ? "is-disabled" : ""} ${className}`.trim()}
-      onClick={disabled || loading ? undefined : onClick}
-      disabled={disabled || loading}
+      className={`shiny-cta ${isActuallyDisabled ? "is-disabled" : ""} ${loading ? "is-loading" : ""} ${className}`.trim()}
+      onClick={isActuallyDisabled || loading ? undefined : onClick}
+      disabled={isActuallyDisabled}
+      aria-busy={loading}
       {...props}
     >
       <span className="shiny-content">{children}</span>

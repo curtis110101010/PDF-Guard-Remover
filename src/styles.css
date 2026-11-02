@@ -334,6 +334,21 @@ body {
   margin-right: 3px;
 }
 
+.start-processing-spin-icon {
+  flex-shrink: 0;
+  margin-right: 5px;
+  animation: start-processing-spin 1s linear infinite;
+}
+
+@keyframes start-processing-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .start-processing-button-shell {
   position: relative;
   display: inline-flex;
@@ -746,14 +761,30 @@ body {
 }
 
 .task-file-cell {
-  width: calc((100% - 152px) * 0.66);
+  width: calc((100% - 152px) * 0.62);
   min-width: 0;
 }
 
 .task-status-cell {
-  width: calc((100% - 152px) * 0.34);
-  min-width: 140px;
+  width: calc((100% - 152px) * 0.38);
+  min-width: 156px;
   text-align: center;
+}
+
+.task-status-spinner {
+  flex-shrink: 0;
+  animation: task-daisy-spin 1s linear infinite;
+  display: inline-block;
+  vertical-align: middle;
+}
+
+@keyframes task-daisy-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .task-output-cell {

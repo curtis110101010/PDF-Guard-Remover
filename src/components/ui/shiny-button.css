@@ -169,19 +169,51 @@
   opacity: 1;
 }
 
-.shiny-cta:disabled,
-.shiny-cta.is-disabled {
+/* Loading state - keep animations actively running and button vividly visible */
+.shiny-cta.is-loading,
+.shiny-cta.is-loading:disabled {
+  --gradient-percent: 22%;
+  --gradient-angle-offset: 95deg;
+  --gradient-shine: var(--shiny-cta-highlight-subtle);
+  cursor: wait;
+  opacity: 1;
+  filter: none;
+  pointer-events: none;
+}
+
+.shiny-cta.is-loading,
+.shiny-cta.is-loading::before,
+.shiny-cta.is-loading::after {
+  animation: var(--animation) var(--duration),
+    var(--animation) calc(var(--duration) / 0.4) reverse running;
+  animation-composition: add;
+  animation-play-state: running !important;
+}
+
+.shiny-cta.is-loading::before,
+.shiny-cta.is-loading::after {
+  display: block !important;
+}
+
+.shiny-cta.is-loading span::before {
+  opacity: 1;
+  animation: calc(var(--duration) * 1.5) breathe linear infinite;
+  animation-play-state: running !important;
+}
+
+.shiny-cta:disabled:not(.is-loading),
+.shiny-cta.is-disabled:not(.is-loading) {
   opacity: 0.38;
   cursor: not-allowed;
   filter: grayscale(40%);
   animation: none !important;
 }
 
-.shiny-cta:disabled::before,
-.shiny-cta:disabled::after,
-.shiny-cta.is-disabled::before,
-.shiny-cta.is-disabled::after {
-  display: none;
+.shiny-cta:disabled:not(.is-loading)::before,
+.shiny-cta:disabled:not(.is-loading)::after,
+.shiny-cta.is-disabled:not(.is-loading)::before,
+.shiny-cta.is-disabled:not(.is-loading)::after {
+  display: none !important;
 }
 
 @keyframes gradient-angle {

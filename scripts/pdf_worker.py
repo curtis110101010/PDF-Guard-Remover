@@ -705,13 +705,20 @@ def collect_soft_watermark_properties(reader: PdfReader, extra_hints: list[str])
 
     for page in reader.pages:
         resources = page.get("/Resources") or {}
+        resources = resources.get_object() if hasattr(resources, "get_object") else resources
+        if not isinstance(resources, dict):
+            continue
         properties = resources.get("/Properties") or {}
         properties = properties.get_object() if hasattr(properties, "get_object") else properties
+        if not isinstance(properties, dict):
+            continue
         for prop_name, prop_ref in properties.items():
             try:
-                prop = prop_ref.get_object()
+                prop = prop_ref.get_object() if hasattr(prop_ref, "get_object") else prop_ref
             except Exception:
                 prop = prop_ref
+            if not isinstance(prop, dict):
+                continue
             values = [str(prop_name)]
             for key in ("/Name", "/Intent", "/Usage"):
                 if key in prop:
@@ -720,17 +727,36 @@ def collect_soft_watermark_properties(reader: PdfReader, extra_hints: list[str])
                 matches.add(str(prop_name))
 
     try:
-        for ocg in reader.trailer["/Root"].get("/OCProperties", {}).get("/OCGs", []):
-            ocg_obj = ocg.get_object()
-            name = str(ocg_obj.get("/Name", ""))
-            if text_matches_hints(name, hints):
-                for page in reader.pages:
-                    resources = page.get("/Resources") or {}
-                    properties = resources.get("/Properties") or {}
-                    properties = properties.get_object() if hasattr(properties, "get_object") else properties
-                    for prop_name, prop_ref in properties.items():
-                        if getattr(prop_ref, "idnum", None) == getattr(ocg, "idnum", None):
-                            matches.add(str(prop_name))
+        root = reader.trailer.get("/Root")
+        root = root.get_object() if hasattr(root, "get_object") else root
+        if isinstance(root, dict):
+            ocprops = root.get("/OCProperties") or {}
+            ocprops = ocprops.get_object() if hasattr(ocprops, "get_object") else ocprops
+            if isinstance(ocprops, dict):
+                ocgs = ocprops.get("/OCGs") or []
+                ocgs = ocgs.get_object() if hasattr(ocgs, "get_object") else ocgs
+                if isinstance(ocgs, list):
+                    for ocg in ocgs:
+                        try:
+                            ocg_obj = ocg.get_object() if hasattr(ocg, "get_object") else ocg
+                        except Exception:
+                            ocg_obj = ocg
+                        if not isinstance(ocg_obj, dict):
+                            continue
+                        name = str(ocg_obj.get("/Name", ""))
+                        if text_matches_hints(name, hints):
+                            for page in reader.pages:
+                                resources = page.get("/Resources") or {}
+                                resources = resources.get_object() if hasattr(resources, "get_object") else resources
+                                if not isinstance(resources, dict):
+                                    continue
+                                properties = resources.get("/Properties") or {}
+                                properties = properties.get_object() if hasattr(properties, "get_object") else properties
+                                if not isinstance(properties, dict):
+                                    continue
+                                for prop_name, prop_ref in properties.items():
+                                    if getattr(prop_ref, "idnum", None) == getattr(ocg, "idnum", None):
+                                        matches.add(str(prop_name))
     except Exception:
         pass
 
@@ -739,18 +765,28 @@ def collect_soft_watermark_properties(reader: PdfReader, extra_hints: list[str])
 
 def low_alpha_graphics_states(page, max_alpha: float = 0.50) -> set[str]:
     resources = page.get("/Resources") or {}
+    resources = resources.get_object() if hasattr(resources, "get_object") else resources
+    if not isinstance(resources, dict):
+        return set()
     states = resources.get("/ExtGState") or {}
     states = states.get_object() if hasattr(states, "get_object") else states
+    if not isinstance(states, dict):
+        return set()
     matches: set[str] = set()
     for name, value in states.items():
         try:
-            state = value.get_object()
+            state = value.get_object() if hasattr(value, "get_object") else value
         except Exception:
             state = value
+        if not isinstance(state, dict):
+            continue
         fill_alpha = state.get("/ca")
         stroke_alpha = state.get("/CA")
-        if (fill_alpha is not None and float(fill_alpha) <= max_alpha) or (stroke_alpha is not None and float(stroke_alpha) <= max_alpha):
-            matches.add(str(name))
+        try:
+            if (fill_alpha is not None and float(fill_alpha) <= max_alpha) or (stroke_alpha is not None and float(stroke_alpha) <= max_alpha):
+                matches.add(str(name))
+        except (TypeError, ValueError):
+            pass
     return matches
 
 
@@ -841,6 +877,8 @@ def collect_tiled_rotated_text_blocks(content, low_alpha_states: set[str]) -> li
     active_low_alpha = False
     index = 0
 
+    candidate_individual_blocks: list[tuple[int, int, list[str]]] = []
+
     while index < len(operations):
         operands, operator = operations[index]
         op = operator_name(operator)
@@ -886,7 +924,7 @@ def collect_tiled_rotated_text_blocks(content, low_alpha_states: set[str]) -> li
                     sub_op = operator_name(sub_operator)
                     if sub_op == "gs" and sub_operands and str(sub_operands[0]) in low_alpha_states:
                         has_alpha = True
-                    elif sub_op == "Tm":
+                    elif sub_op in {"Tm", "cm"}:
                         current_rotated = is_rotated_matrix(sub_operands)
                     elif sub_op in {"Tj", "TJ", "'", '"'}:
                         total_text_ops += 1
@@ -908,9 +946,18 @@ def collect_tiled_rotated_text_blocks(content, low_alpha_states: set[str]) -> li
                         index = end + 1
                         matched_candidate = True
                         break
+                elif has_alpha and rotated_text_ops >= 1 and rotated_text_ops == total_text_ops:
+                    candidate_individual_blocks.append((index, end, text_tokens))
 
         if not matched_candidate:
             index += 1
+
+    if candidate_individual_blocks:
+        all_tokens = [t for _, _, toks in candidate_individual_blocks for t in toks]
+        counts = Counter(all_tokens)
+        for s, e, toks in candidate_individual_blocks:
+            if any(counts[t] >= 2 for t in toks) or len(candidate_individual_blocks) >= 3:
+                blocks.append((s, e))
 
     return blocks
 
@@ -1309,14 +1356,21 @@ def collect_footer_image_blocks(content, footer_image_names: set[str]) -> list[t
 
 def collect_watermark_xobjects(page) -> set[str]:
     resources = page.get("/Resources") or {}
+    resources = resources.get_object() if hasattr(resources, "get_object") else resources
+    if not isinstance(resources, dict):
+        return set()
     xobjects = resources.get("/XObject") or {}
     xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
+    if not isinstance(xobjects, dict):
+        return set()
     matches: set[str] = set()
     for name, ref in xobjects.items():
         try:
-            obj = ref.get_object()
+            obj = ref.get_object() if hasattr(ref, "get_object") else ref
         except Exception:
             obj = ref
+        if not isinstance(obj, dict):
+            continue
         values = [str(name)]
         for key in ("/Name", "/Subtype", "/Type"):
             if key in obj:
@@ -1327,20 +1381,30 @@ def collect_watermark_xobjects(page) -> set[str]:
 
 
 def resolved_object(value):
+    if value is None:
+        return None
     try:
-        return value.get_object()
+        return value.get_object() if hasattr(value, "get_object") else value
     except Exception:
         return value
 
 
 def form_xobjects(value) -> dict:
     obj = resolved_object(value)
+    if not isinstance(obj, dict):
+        return {}
     resources = resolved_object(obj.get("/Resources") or {})
-    return resolved_object(resources.get("/XObject") or {})
+    if not isinstance(resources, dict):
+        return {}
+    res = resolved_object(resources.get("/XObject") or {})
+    return res if isinstance(res, dict) else {}
 
 
 def form_bbox_size(value) -> tuple[float, float]:
-    bbox = resolved_object(value).get("/BBox") or []
+    obj = resolved_object(value)
+    if not isinstance(obj, dict):
+        return 0.0, 0.0
+    bbox = obj.get("/BBox") or []
     if len(bbox) != 4:
         return 0.0, 0.0
     try:
@@ -1351,6 +1415,8 @@ def form_bbox_size(value) -> tuple[float, float]:
 
 def form_structure_signature(value, pdf):
     obj = resolved_object(value)
+    if not isinstance(obj, dict):
+        return None
     try:
         content = ContentStream(obj, pdf)
     except Exception:
@@ -1358,13 +1424,18 @@ def form_structure_signature(value, pdf):
     child_types = []
     for _name, child_ref in form_xobjects(obj).items():
         child = resolved_object(child_ref)
+        if not isinstance(child, dict):
+            continue
         child_types.append((str(child.get("/Subtype", "")), form_bbox_size(child)))
-    return obj.get_data(), form_bbox_size(obj), tuple(sorted(child_types))
+    data = obj.get_data() if hasattr(obj, "get_data") else None
+    return data, form_bbox_size(obj), tuple(sorted(child_types))
 
 
 def contains_text_or_image(value, pdf, visited=None) -> bool:
     visited = visited if visited is not None else set()
     obj = resolved_object(value)
+    if not isinstance(obj, dict):
+        return False
     marker = id(obj)
     if marker in visited:
         return False
@@ -1384,7 +1455,7 @@ def is_repeated_tiled_form(value, pdf, page_width: float, page_height: float, de
     if depth > 3:
         return False
     obj = resolved_object(value)
-    if str(obj.get("/Subtype", "")) != "/Form":
+    if not isinstance(obj, dict) or str(obj.get("/Subtype", "")) != "/Form":
         return False
     try:
         content = ContentStream(obj, pdf)
@@ -1394,7 +1465,7 @@ def is_repeated_tiled_form(value, pdf, page_width: float, page_height: float, de
     calls = [str(operands[0]) for operands, operator in content.operations if operator_name(operator) == "Do" and operands]
     xobjects = form_xobjects(obj)
     children = [xobjects.get(NameObject(name)) for name in calls]
-    children = [child for child in children if child is not None and str(resolved_object(child).get("/Subtype", "")) == "/Form"]
+    children = [child for child in children if child is not None and isinstance(resolved_object(child), dict) and str(resolved_object(child).get("/Subtype", "")) == "/Form"]
 
     if len(calls) == 1 and len(children) == 1:
         return is_repeated_tiled_form(children[0], pdf, page_width, page_height, depth + 1)
@@ -1402,7 +1473,7 @@ def is_repeated_tiled_form(value, pdf, page_width: float, page_height: float, de
         return False
 
     signatures = [form_structure_signature(child, pdf) for child in children]
-    if not signatures[0] or any(signature != signatures[0] for signature in signatures[1:]):
+    if not signatures or not signatures[0] or any(signature != signatures[0] for signature in signatures[1:]):
         return False
 
     tile_width, tile_height = form_bbox_size(children[0])
@@ -1411,7 +1482,10 @@ def is_repeated_tiled_form(value, pdf, page_width: float, page_height: float, de
 
     placements = []
     for child in children:
-        matrix = resolved_object(child).get("/Matrix") or []
+        child_obj = resolved_object(child)
+        if not isinstance(child_obj, dict):
+            return False
+        matrix = child_obj.get("/Matrix") or []
         if len(matrix) != 6:
             return False
         try:
@@ -1427,12 +1501,18 @@ def is_repeated_tiled_form(value, pdf, page_width: float, page_height: float, de
 
 def collect_tiled_form_watermark_xobjects(page) -> set[str]:
     resources = resolved_object(page.get("/Resources") or {})
+    if not isinstance(resources, dict):
+        return set()
     xobjects = resolved_object(resources.get("/XObject") or {})
+    if not isinstance(xobjects, dict):
+        return set()
     page_width = float(page.mediabox.width)
     page_height = float(page.mediabox.height)
     matches = set()
     for name, ref in xobjects.items():
         obj = resolved_object(ref)
+        if not isinstance(obj, dict):
+            continue
         if str(obj.get("/Subtype", "")) != "/Form":
             continue
         width, height = form_bbox_size(obj)
@@ -1455,8 +1535,13 @@ def collect_named_xobject_blocks(content, names: set[str]) -> list[tuple[int, in
 
 def page_xobject_names_by_xref(page) -> dict[int, str]:
     resources = page.get("/Resources") or {}
+    resources = resources.get_object() if hasattr(resources, "get_object") else resources
+    if not isinstance(resources, dict):
+        return {}
     xobjects = resources.get("/XObject") or {}
     xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
+    if not isinstance(xobjects, dict):
+        return {}
     names: dict[int, str] = {}
     for name, ref in xobjects.items():
         xref = getattr(ref, "idnum", None)
@@ -1467,11 +1552,15 @@ def page_xobject_names_by_xref(page) -> dict[int, str]:
 
 def page_image_xobject_names(page) -> set[str]:
     resources = resolved_object(page.get("/Resources") or {})
+    if not isinstance(resources, dict):
+        return set()
     xobjects = resolved_object(resources.get("/XObject") or {})
+    if not isinstance(xobjects, dict):
+        return set()
     return {
         str(name)
         for name, ref in xobjects.items()
-        if str(resolved_object(ref).get("/Subtype", "")) == "/Image"
+        if isinstance(resolved_object(ref), dict) and str(resolved_object(ref).get("/Subtype", "")) == "/Image"
     }
 
 
@@ -1479,8 +1568,13 @@ def remove_xobject_resource_entries(page, names: set[str]):
     if not names:
         return
     resources = page.get("/Resources") or {}
+    resources = resources.get_object() if hasattr(resources, "get_object") else resources
+    if not isinstance(resources, dict):
+        return
     xobjects = resources.get("/XObject") or {}
     xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
+    if not isinstance(xobjects, dict):
+        return
     for name in names:
         key = NameObject(name)
         if key in xobjects:
@@ -1489,9 +1583,11 @@ def remove_xobject_resource_entries(page, names: set[str]):
 
 def form_xobject_internal_low_alpha(xobj, max_alpha: float = 0.35) -> bool:
     obj = resolved_object(xobj)
-    if str(obj.get("/Subtype", "")) != "/Form":
+    if not isinstance(obj, dict) or str(obj.get("/Subtype", "")) != "/Form":
         return False
     resources = resolved_object(obj.get("/Resources") or {})
+    if not isinstance(resources, dict):
+        return False
     extgstates = resolved_object(resources.get("/ExtGState") or {})
     if not isinstance(extgstates, dict):
         return False
@@ -1510,6 +1606,8 @@ def form_xobject_internal_low_alpha(xobj, max_alpha: float = 0.35) -> bool:
 
 
 def is_vector_tiled_form(obj, pdf) -> bool:
+    if not isinstance(obj, dict) or not hasattr(obj, "get_data"):
+        return False
     try:
         data = obj.get_data().decode("latin1", errors="ignore")
     except Exception:
@@ -1517,8 +1615,12 @@ def is_vector_tiled_form(obj, pdf) -> bool:
     if "BT" in data and "ET" in data:
         return False
     res = resolved_object(obj.get("/Resources") or {})
+    if not isinstance(res, dict):
+        return False
     xobjs = resolved_object(res.get("/XObject") or {})
-    if any(str(resolved_object(v).get("/Subtype", "")) == "/Image" for v in xobjs.values()):
+    if not isinstance(xobjs, dict):
+        return False
+    if any(isinstance(resolved_object(v), dict) and str(resolved_object(v).get("/Subtype", "")) == "/Image" for v in xobjs.values()):
         return False
     cms = re.findall(r'([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+cm', data)
     if len(cms) >= 2:
@@ -1531,6 +1633,8 @@ def is_vector_tiled_form(obj, pdf) -> bool:
 
 def collect_transparent_form_xobject_blocks(content, page, max_alpha: float = 0.35) -> tuple[list[tuple[int, int]], set[str]]:
     resources = resolved_object(page.get("/Resources") or {})
+    if not isinstance(resources, dict):
+        return [], set()
     xobjects = resolved_object(resources.get("/XObject") or {})
     if not isinstance(xobjects, dict):
         return [], set()
@@ -1540,7 +1644,7 @@ def collect_transparent_form_xobject_blocks(content, page, max_alpha: float = 0.
     watermark_forms: set[str] = set()
     for name, ref in xobjects.items():
         obj = resolved_object(ref)
-        if str(obj.get("/Subtype", "")) != "/Form":
+        if not isinstance(obj, dict) or str(obj.get("/Subtype", "")) != "/Form":
             continue
         if form_xobject_internal_low_alpha(ref, max_alpha=max_alpha):
             watermark_forms.add(str(name))
@@ -1571,7 +1675,8 @@ def collect_transparent_form_xobject_blocks(content, page, max_alpha: float = 0.
             is_candidate = True
         elif active_low_alpha:
             ref = xobjects.get(NameObject(name))
-            if ref and str(resolved_object(ref).get("/Subtype", "")) == "/Form":
+            ref_obj = resolved_object(ref) if ref else None
+            if isinstance(ref_obj, dict) and str(ref_obj.get("/Subtype", "")) == "/Form":
                 is_candidate = True
 
         if not is_candidate:
@@ -1779,6 +1884,116 @@ def collect_repeated_footer_image_xrefs(input_path: str, password: str) -> dict[
         elif allow_single_page_footer and not has_multiple_pages and len(xrefs) == 1:
             result[page_index] = set(xrefs)
     return result
+
+
+def collect_soft_watermark_scan_assets(
+    doc_or_path,
+    password: str = "",
+    page_progress=None,
+) -> tuple[dict[int, set[int]], dict[int, dict], dict[int, set[int]]]:
+    opened_locally = False
+    if isinstance(doc_or_path, fitz.Document):
+        doc = doc_or_path
+    else:
+        doc = fitz.open(doc_or_path)
+        opened_locally = True
+        if doc.needs_pass and password:
+            doc.authenticate(password)
+
+    cache: dict[int, bool] = {}
+    info_by_xref: dict[int, dict] = {}
+    page_xrefs: dict[int, set[int]] = {}
+    page_footer_candidates: dict[int, set[int]] = {}
+    footer_appearances: dict[int, int] = {}
+    allow_single_page_footer = metadata_matches_scan_app(doc.metadata or {})
+    total_pages = len(doc)
+
+    try:
+        for p_idx, page in enumerate(doc):
+            if page_progress and total_pages > 0:
+                page_progress(max(1, int((p_idx + 1) * 0.5)), total_pages)
+            cur_xrefs: set[int] = set()
+            page_footer_candidates[p_idx] = set()
+
+            for img in page.get_image_info(xrefs=True):
+                xr = int(img.get("xref") or 0)
+                if xr <= 0:
+                    continue
+
+                bbox = fitz.Rect(img.get("bbox"))
+                if is_footer_image_rect(bbox, page.rect):
+                    page_footer_candidates[p_idx].add(xr)
+                    footer_appearances[xr] = footer_appearances.get(xr, 0) + 1
+
+                if xr not in cache:
+                    try:
+                        w = int(img.get("width") or 0)
+                        h = int(img.get("height") or 0)
+                        if w < 500 or h < 500:
+                            cache[xr] = False
+                        else:
+                            pix = fitz.Pixmap(doc, xr)
+                            cache[xr] = is_light_bg_watermark_pixmap(pix, doc, xr)
+                            if cache[xr]:
+                                info_by_xref[xr] = {
+                                    "xref": xr,
+                                    "width": pix.width,
+                                    "height": pix.height,
+                                    "pages": [],
+                                }
+                    except Exception:
+                        cache[xr] = False
+                if cache[xr]:
+                    cur_xrefs.add(xr)
+
+            res_str = ""
+            try:
+                res_str = doc.xref_object(page.xref)
+            except Exception:
+                pass
+            if "/Pattern" in res_str:
+                for px_str in re.findall(r"/P\d+\s+(\d+)\s+0\s+R", res_str):
+                    try:
+                        p_obj = doc.xref_object(int(px_str))
+                        for ix_str in re.findall(r"/X\d+\s+(\d+)\s+0\s+R", p_obj):
+                            ixr = int(ix_str)
+                            if ixr not in cache:
+                                try:
+                                    pix = fitz.Pixmap(doc, ixr)
+                                    cache[ixr] = is_light_bg_watermark_pixmap(pix, doc, ixr)
+                                    if cache[ixr]:
+                                        info_by_xref[ixr] = {
+                                            "xref": ixr,
+                                            "width": pix.width,
+                                            "height": pix.height,
+                                            "pages": [],
+                                        }
+                                except Exception:
+                                    cache[ixr] = False
+                            if cache[ixr]:
+                                cur_xrefs.add(ixr)
+                    except Exception:
+                        pass
+
+            if cur_xrefs:
+                page_xrefs[p_idx] = cur_xrefs
+                for xr in cur_xrefs:
+                    if xr in info_by_xref:
+                        info_by_xref[xr]["pages"].append(p_idx + 1)
+
+        has_multiple_pages = doc.page_count >= 2
+        footer_result: dict[int, set[int]] = {}
+        for page_index, xrefs in page_footer_candidates.items():
+            repeated = {xr for xr in xrefs if footer_appearances.get(xr, 0) >= 2}
+            if repeated:
+                footer_result[page_index] = repeated
+            elif allow_single_page_footer and not has_multiple_pages and len(xrefs) == 1:
+                footer_result[page_index] = set(xrefs)
+
+        return page_xrefs, info_by_xref, footer_result
+    finally:
+        if opened_locally:
+            doc.close()
 
 
 def collect_primary_page_image_xrefs(input_path: str, password: str) -> dict[int, int]:
@@ -2366,10 +2581,12 @@ def remove_header_footer_text(
     return removed
 
 
-def remove_soft_watermark(input_path: str, output_path: str, password: str, options: dict) -> int:
+def remove_soft_watermark(input_path: str, output_path: str, password: str, options: dict, page_progress=None) -> int:
     remove_bg_images = options.get("removeBackgroundImages", True)
     selected_bg_ids = options.get("selectedBackgroundImageIds")
-    bg_page_xrefs, _bg_info = collect_background_watermark_image_xrefs(input_path, password)
+    bg_page_xrefs, _bg_info, footer_image_xrefs = collect_soft_watermark_scan_assets(
+        input_path, password, page_progress=page_progress
+    )
     target_bg_xrefs: set[int] = set()
     if selected_bg_ids is not None:
         allowed_bg_set = {int(x) for x in selected_bg_ids if str(x).isdigit() and int(x) > 0}
@@ -2396,7 +2613,6 @@ def remove_soft_watermark(input_path: str, output_path: str, password: str, opti
     if options.get("selectedOcgLayers") is not None:
         layer_names = {n for n in layer_names if n in set(options["selectedOcgLayers"])}
 
-    footer_image_xrefs = collect_repeated_footer_image_xrefs(input_path, password)
     if options.get("selectedFooterImageXrefs") is not None:
         allowed_footer_set = set(options["selectedFooterImageXrefs"])
         footer_image_xrefs = {p: {x for x in xrefs if x in allowed_footer_set} for p, xrefs in footer_image_xrefs.items()}
@@ -2410,8 +2626,11 @@ def remove_soft_watermark(input_path: str, output_path: str, password: str, opti
     writer = PdfWriter()
     removed_content = 0
     non_primary_image_pages = 0
+    total_pages = len(reader.pages)
 
     for page_index, page in enumerate(reader.pages):
+        if page_progress and total_pages > 0:
+            page_progress(max(1, int(total_pages * 0.5 + (page_index + 1) * 0.5)), total_pages)
         names_by_xref = page_xobject_names_by_xref(page)
         footer_image_names = {names_by_xref[xref] for xref in footer_image_xrefs.get(page_index, set()) if xref in names_by_xref}
         removable_image_names: set[str] = set()
@@ -2463,14 +2682,17 @@ def remove_soft_watermark(input_path: str, output_path: str, password: str, opti
     raise RuntimeError("未发现可安全自动移除的浮水印")
 
 
-def remove_all_annotations(input_path: str, output_path: str, password: str, options: dict) -> tuple[int, int]:
+def remove_all_annotations(input_path: str, output_path: str, password: str, options: dict, page_progress=None) -> tuple[int, int]:
     doc = fitz.open(input_path)
     if doc.needs_pass:
         if not doc.authenticate(password or ""):
             raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
 
     removed_annotations = 0
-    for page in doc:
+    total_pages = len(doc)
+    for p_idx, page in enumerate(doc):
+        if page_progress and total_pages > 0:
+            page_progress(p_idx + 1, total_pages)
         for annot in list(page.annots() or []):
             page.delete_annot(annot)
             removed_annotations += 1
@@ -3246,12 +3468,13 @@ def render_and_clean_hard_watermark_page(input_path: str, password: str, page_in
         source.close()
 
 
-def remove_watermark_job(file_path: str, output_path: str, password: str, options: dict):
+def remove_watermark_job(file_path: str, output_path: str, password: str, options: dict, page_progress=None):
     non_primary_image_pages = remove_soft_watermark(
         file_path,
         output_path,
         password,
         options,
+        page_progress=page_progress,
     )
     message = "已清理浮水印"
     if options.get("removeNonPrimaryImages"):
@@ -3259,12 +3482,13 @@ def remove_watermark_job(file_path: str, output_path: str, password: str, option
     return Result(file_path, True, output_path, message).__dict__
 
 
-def remove_annotations_job(file_path: str, output_path: str, password: str, options: dict):
+def remove_annotations_job(file_path: str, output_path: str, password: str, options: dict, page_progress=None):
     removed_annotations, removed_header_footer_text = remove_all_annotations(
         file_path,
         output_path,
         password,
         options,
+        page_progress=page_progress,
     )
     if removed_header_footer_text:
         clear_header = bool(options.get("clearHeaderText") or options.get("clearHeaderFooterText"))
@@ -4085,7 +4309,7 @@ def run_pipeline_file_job(
             elif mode == "watermark":
                 try:
                     non_primary_image_pages = remove_soft_watermark(
-                        current_file, step_output, current_password, options
+                        current_file, step_output, current_password, options, page_progress=page_progress
                     )
                     current_file = step_output
                     modified_by_any = True
@@ -4104,7 +4328,7 @@ def run_pipeline_file_job(
             elif mode == "annotations":
                 try:
                     removed_annots, removed_hf = remove_all_annotations(
-                        current_file, step_output, current_password, options
+                        current_file, step_output, current_password, options, page_progress=page_progress
                     )
                     current_file = step_output
                     modified_by_any = True
@@ -4225,6 +4449,57 @@ def run_pipeline_batch(modes, files, output_dir, options, progress_callback, inp
             emit_result(index, Result(file_path, False, "", str(exc)).__dict__)
 
     if not jobs:
+        return {"ok": True, "items": results}
+
+    if len(jobs) == 1:
+        index, file_path, output_path, source_password = jobs[0]
+        if progress_callback:
+            progress_callback({
+                "file": file_path,
+                "status": "processing",
+                "index": index,
+                "total": total_files,
+            })
+
+        def emit_single_pipeline_progress(page_number, page_total):
+            if progress_callback:
+                progress_callback({
+                    "file": file_path,
+                    "status": "processing",
+                    "index": index,
+                    "total": total_files,
+                    "page": page_number,
+                    "pageTotal": page_total,
+                })
+
+        try:
+            item = run_pipeline_file_job(
+                file_path,
+                output_path,
+                source_password,
+                options,
+                modes,
+                page_progress=emit_single_pipeline_progress,
+            )
+        except Exception as exc:
+            item = Result(file_path, False, "", str(exc)).__dict__
+
+        if replace_original and output_path in replace_jobs:
+            orig_path = replace_jobs[output_path]
+            if item.get("ok"):
+                try:
+                    os.replace(output_path, orig_path)
+                    item["output"] = orig_path
+                except Exception as replace_err:
+                    item["ok"] = False
+                    item["message"] = f"替换原文件失败：{replace_err}"
+            else:
+                try:
+                    os.unlink(output_path)
+                except Exception:
+                    pass
+
+        emit_result(index, item)
         return {"ok": True, "items": results}
 
     concurrency = min(DEFAULT_CONCURRENCY, len(jobs) or 1)
@@ -4367,8 +4642,63 @@ def run_generic_batch(mode, files, output_dir, options, progress_callback, input
     if not jobs:
         return {"ok": True, "items": results}
 
-    concurrency = min(DEFAULT_CONCURRENCY, len(jobs) or 1)
     runner = job_fn_map[mode]
+    if len(jobs) == 1:
+        index, file_path, output_path, source_password = jobs[0]
+        if progress_callback:
+            progress_callback({
+                "file": file_path,
+                "status": "processing",
+                "index": index,
+                "total": total_files,
+            })
+
+        def emit_single_generic_progress(page_number, page_total):
+            if progress_callback:
+                progress_callback({
+                    "file": file_path,
+                    "status": "processing",
+                    "index": index,
+                    "total": total_files,
+                    "page": page_number,
+                    "pageTotal": page_total,
+                })
+
+        try:
+            import inspect
+            sig = inspect.signature(runner)
+            if "page_progress" in sig.parameters:
+                item = runner(
+                    file_path,
+                    output_path,
+                    source_password,
+                    options,
+                    page_progress=emit_single_generic_progress,
+                )
+            else:
+                item = runner(file_path, output_path, source_password, options)
+        except Exception as exc:
+            item = Result(file_path, False, "", str(exc)).__dict__
+
+        if replace_original and output_path in replace_jobs:
+            orig_path = replace_jobs[output_path]
+            if item.get("ok"):
+                try:
+                    os.replace(output_path, orig_path)
+                    item["output"] = orig_path
+                except Exception as replace_err:
+                    item["ok"] = False
+                    item["message"] = f"替换原文件失败：{replace_err}"
+            else:
+                try:
+                    os.unlink(output_path)
+                except Exception:
+                    pass
+
+        emit_result(index, item)
+        return {"ok": True, "items": results}
+
+    concurrency = min(DEFAULT_CONCURRENCY, len(jobs) or 1)
     next_job = 0
     active = {}
     try:

@@ -15,6 +15,7 @@ multiprocessing.freeze_support()
 
 import fitz
 import numpy as np
+import pypdf
 import scripts.pdf_worker as worker
 
 
@@ -1033,6 +1034,71 @@ Q
         self.assertNotIn("/P56 scn", c1)
         doc.close()
         orig.close()
+
+    def test_remove_soft_watermark_with_dangling_xobjects_and_individual_tiled_text(self):
+        # Create a PDF with dangling XObject reference and individual rotated low-alpha text blocks
+        pdf_path = os.path.join(self.dir_path, "dangling_and_individual_tiled.pdf")
+        out_path = os.path.join(self.dir_path, "dangling_and_individual_tiled_clean.pdf")
+
+        writer = pypdf.PdfWriter()
+        page = pypdf.PageObject.create_blank_page(width=400, height=600)
+
+        # Set ExtGState with low alpha
+        gs1 = pypdf.generic.DictionaryObject({
+            pypdf.generic.NameObject("/Type"): pypdf.generic.NameObject("/ExtGState"),
+            pypdf.generic.NameObject("/ca"): pypdf.generic.FloatObject(0.2),
+            pypdf.generic.NameObject("/CA"): pypdf.generic.FloatObject(0.2),
+        })
+        gs1_ref = writer._add_object(gs1)
+
+        # Dangling indirect object pointing to non-existent xref (e.g. 99999)
+        dangling_ref = pypdf.generic.IndirectObject(99999, 0, writer)
+
+        extg_dict = pypdf.generic.DictionaryObject({
+            pypdf.generic.NameObject("/Gs1"): gs1_ref
+        })
+        xobj_dict = pypdf.generic.DictionaryObject({
+            pypdf.generic.NameObject("/DanglingX"): dangling_ref
+        })
+
+        res_dict = pypdf.generic.DictionaryObject({
+            pypdf.generic.NameObject("/ExtGState"): extg_dict,
+            pypdf.generic.NameObject("/XObject"): xobj_dict,
+        })
+        page[pypdf.generic.NameObject("/Resources")] = res_dict
+
+        # Build content: 5 individual rotated watermark blocks + 1 normal text block
+        stream_parts = []
+        for i in range(5):
+            stream_parts.append(
+                f"q BT /Gs1 gs /F1 12 Tf 0.70711 -0.70711 0.70711 0.70711 100 {100 + i * 80} Tm (WATERMARK_CONFIDENTIAL) Tj ET Q\n"
+            )
+        stream_parts.append(
+            "q BT /F1 14 Tf 1 0 0 1 50 500 Tm (Important Document Content) Tj ET Q\n"
+        )
+        content_stream = pypdf.generic.DecodedStreamObject()
+        content_stream.set_data("".join(stream_parts).encode("latin1"))
+        page[pypdf.generic.NameObject("/Contents")] = writer._add_object(content_stream)
+
+        writer.add_page(page)
+        with open(pdf_path, "wb") as f:
+            writer.write(f)
+
+        # 1. Verify analyze_soft_watermark_targets does not crash on dangling XObject and detects tiled text
+        analysis = worker.analyze_soft_watermark_targets(pdf_path, "", 0)
+        self.assertTrue(analysis["ok"])
+        t_tiled = next(t for t in analysis["targets"] if t["key"] == "removeTiledText")
+        self.assertTrue(t_tiled["detected"])
+
+        # 2. Verify remove_soft_watermark cleanly removes the 5 watermark blocks and keeps body text
+        res = worker.remove_soft_watermark(pdf_path, out_path, "", {})
+        self.assertGreaterEqual(res, 0)
+
+        doc_clean = fitz.open(out_path)
+        clean_text = doc_clean[0].get_text()
+        self.assertNotIn("WATERMARK_CONFIDENTIAL", clean_text)
+        self.assertIn("Important Document Content", clean_text)
+        doc_clean.close()
 
 
 if __name__ == "__main__":
