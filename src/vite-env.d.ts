@@ -39,6 +39,8 @@ interface PdfProcessPayload {
     removeArtifacts?: boolean;
     removeFooterImages?: boolean;
     removeWatermarkAnnots?: boolean;
+    removeWatermarkTextLayer?: boolean;
+    removeTextLayer?: boolean;
     removeNonPrimaryImages?: boolean;
     removeImageXrefs?: number[];
     removeImageHashes?: string[];

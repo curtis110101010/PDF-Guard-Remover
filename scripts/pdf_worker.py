@@ -2246,6 +2246,72 @@ def collect_pattern_watermark_blocks(content, watermark_patterns: set[str]) -> l
 
 
 
+TEXT_LAYER_NON_TEXT_OPERATORS = {
+    "Do", "BI", "ID", "EI",  # Images
+    "m", "l", "c", "v", "y", "h", "re",  # Path construction
+    "S", "s", "f", "F", "f*", "B", "B*", "b", "b*", "n", "W", "W*",  # Path painting & clipping
+    "sh",  # Shading
+}
+
+
+def collect_text_layer_blocks(content) -> list[tuple[int, int]]:
+    """Collect all text blocks (BT ... ET), safely expanding to wrapping dedicated q...Q
+    if the enclosing block contains only text styling and no images or drawings.
+    """
+    blocks: list[tuple[int, int]] = []
+    operations = content.operations
+    n = len(operations)
+    i = 0
+    while i < n:
+        op = operator_name(operations[i][1])
+        if op == "BT":
+            bt_idx = i
+            j = i + 1
+            while j < n and operator_name(operations[j][1]) != "ET":
+                j += 1
+            et_idx = min(j, n - 1)
+
+            cand_start = bt_idx
+            cand_end = et_idx
+
+            q_found = -1
+            has_non_text_before = False
+            for k in range(bt_idx - 1, -1, -1):
+                prev_op = operator_name(operations[k][1])
+                if prev_op in TEXT_LAYER_NON_TEXT_OPERATORS:
+                    has_non_text_before = True
+                    break
+                if prev_op == "Q":
+                    break
+                if prev_op == "q":
+                    q_found = k
+                    break
+
+            Q_found = -1
+            has_non_text_after = False
+            if q_found != -1 and not has_non_text_before:
+                for k in range(et_idx + 1, n):
+                    next_op = operator_name(operations[k][1])
+                    if next_op in TEXT_LAYER_NON_TEXT_OPERATORS:
+                        has_non_text_after = True
+                        break
+                    if next_op == "q":
+                        break
+                    if next_op == "Q":
+                        Q_found = k
+                        break
+
+            if q_found != -1 and Q_found != -1 and not has_non_text_before and not has_non_text_after:
+                cand_start = q_found
+                cand_end = Q_found
+
+            blocks.append((cand_start, cand_end))
+            i = cand_end + 1
+        else:
+            i += 1
+    return blocks
+
+
 def filter_content_watermarks(
     page,
     layer_names: set[str],
@@ -2261,6 +2327,7 @@ def filter_content_watermarks(
     remove_footer_images = options.get("removeFooterImages", True)
     remove_form_watermarks = options.get("removeFormWatermarks", True)
     remove_edge_vector_watermarks = options.get("removeEdgeVectorWatermarks", True)
+    remove_watermark_text_layer = bool(options.get("removeWatermarkTextLayer") or options.get("removeTextLayer"))
 
     if not remove_footer_images:
         remove_edge_vector_watermarks = False
@@ -2318,6 +2385,8 @@ def filter_content_watermarks(
         blocks.extend(collect_repeated_transparent_text_blocks(content, low_alpha_states))
     if remove_tiled_text:
         blocks.extend(collect_tiled_rotated_text_blocks(content, low_alpha_states))
+    if remove_watermark_text_layer:
+        blocks.extend(collect_text_layer_blocks(content))
 
     blocks.extend(collect_transparent_xobject_blocks(content, low_alpha_states, watermark_xobjects))
     blocks.extend(collect_named_xobject_blocks(content, tiled_form_xobjects))
@@ -3106,7 +3175,24 @@ def analyze_soft_watermark_targets(input_path: str, password: str, page_number: 
             edge_vector_details = []
             edge_vector_count = 0
 
+        text_layer_count = 0
+        has_invisible_text = False
+        if contents is not None:
+            for _opnd, _op in content.operations:
+                if operator_name(_op) == "BT":
+                    text_layer_count += 1
+            raw_c = page.get_contents()
+            if raw_c is not None:
+                try:
+                    c_data = raw_c.get_data() if hasattr(raw_c, "get_data") else b""
+                    if b"3 Tr" in c_data or b"3.0 Tr" in c_data or b"/Tr 3" in c_data:
+                        has_invisible_text = True
+                except Exception:
+                    pass
+
         fitz_blocks = fitz_page.get_text("blocks")
+        if not text_layer_count and fitz_blocks:
+            text_layer_count = len(fitz_blocks)
         text_list = [b[4].strip() for b in fitz_blocks if b[4].strip() and len(b[4].strip()) <= 40]
         text_counts = Counter(text_list)
         repeated_samples = [t for t, c in text_counts.items() if c >= 2]
@@ -3396,6 +3482,24 @@ def analyze_soft_watermark_targets(input_path: str, password: str, page_number: 
             "default": False,
         })
 
+        text_detected = text_layer_count > 0
+        text_detail = (
+            f"检测到页面包含约 {text_layer_count} 处文本块"
+            + ("（含双层 OCR 不可见文本层）" if has_invisible_text else "（普通文本层）")
+            + "。建议仅在 OCR 扫描件残留水印碎屑时勾选试用，纯排版电子文档请勿勾选"
+            if text_detected
+            else "未检测到文本层"
+        )
+        targets.append({
+            "key": "removeWatermarkTextLayer",
+            "name": "去除水印文本层 (OCR残留)",
+            "detected": text_detected,
+            "count": text_layer_count,
+            "detail": text_detail,
+            "safe": False,
+            "default": False,
+        })
+
         return {
             "ok": True,
             "page": selected_page_idx,
@@ -3477,6 +3581,8 @@ def remove_watermark_job(file_path: str, output_path: str, password: str, option
         page_progress=page_progress,
     )
     message = "已清理浮水印"
+    if options.get("removeWatermarkTextLayer") or options.get("removeTextLayer"):
+        message += "（已清理水印文本层）"
     if options.get("removeNonPrimaryImages"):
         message += f"，{non_primary_image_pages} 页已删除主体图片以外的图片"
     return Result(file_path, True, output_path, message).__dict__
@@ -4314,6 +4420,8 @@ def run_pipeline_file_job(
                     current_file = step_output
                     modified_by_any = True
                     msg = "已清理软水印"
+                    if options.get("removeWatermarkTextLayer") or options.get("removeTextLayer"):
+                        msg += "（已清理水印文本层）"
                     if options.get("removeNonPrimaryImages") and non_primary_image_pages:
                         msg += f"（{non_primary_image_pages} 页已删除非主体图片）"
                     step_results.append(msg)

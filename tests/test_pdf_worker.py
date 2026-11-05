@@ -1101,6 +1101,67 @@ Q
         doc_clean.close()
 
 
+
+    def test_remove_watermark_text_layer_dual_layer_ocr(self):
+        """Verify removing text layer in dual-layer OCR PDF cleans OCR watermark residue while preserving images."""
+        pdf_path = os.path.join(self.temp_dir.name, "test_ocr_dual_layer.pdf")
+        out_default = os.path.join(self.temp_dir.name, "test_ocr_out_default.pdf")
+        out_removed = os.path.join(self.temp_dir.name, "test_ocr_out_removed.pdf")
+
+        # Create a synthetic document with 1 image and OCR invisible text layer
+        doc = fitz.open()
+        page = doc.new_page(width=600, height=800)
+
+        # Insert a synthetic scan image
+        img_pix = fitz.Pixmap(fitz.csRGB, (0, 0, 100, 100), 1)
+        img_pix.clear_with(240)
+        page.insert_image(page.rect, pixmap=img_pix)
+        doc.save(pdf_path)
+        doc.close()
+
+        # Add OCR text (3 Tr mode) and normal text to contents
+        reader = pypdf.PdfReader(pdf_path)
+        writer = pypdf.PdfWriter()
+        p = reader.pages[0]
+        orig_contents = p.get_contents()
+        orig_stream = orig_contents.get_data().decode("latin1") if orig_contents else ""
+        
+        # Add 3 Tr invisible text simulating OCR watermark residue
+        ocr_stream = (
+            orig_stream
+            + "\nq BT /F0 12 Tf 3 Tr 1 0 0 1 100 200 Tm (WATERMARK_OCR_RESIDUE_1991) Tj ET Q\n"
+            + "q BT /F0 14 Tf 3 Tr 1 0 0 1 100 300 Tm (NORMAL_OCR_BODY_TEXT) Tj ET Q\n"
+        )
+        new_c = pypdf.generic.DecodedStreamObject()
+        new_c.set_data(ocr_stream.encode("latin1"))
+        p[pypdf.generic.NameObject("/Contents")] = writer._add_object(new_c)
+        writer.add_page(p)
+        with open(pdf_path, "wb") as f:
+            writer.write(f)
+
+        # 1. Check analyze_soft_watermark_targets detects removeWatermarkTextLayer
+        analysis = worker.analyze_soft_watermark_targets(pdf_path, "", 0)
+        self.assertTrue(analysis["ok"])
+        target = next(t for t in analysis["targets"] if t["key"] == "removeWatermarkTextLayer")
+        self.assertTrue(target["detected"])
+        self.assertFalse(target["safe"])
+        self.assertFalse(target["default"])
+        self.assertIn("双层 OCR", target["detail"])
+
+        # 2. When option is NOT set (default) and no other watermark exists, safely raises error without modifying
+        with self.assertRaises(RuntimeError) as ctx:
+            worker.remove_soft_watermark(pdf_path, out_default, "", {"removeWatermarkTextLayer": False})
+        self.assertIn("未发现可安全自动移除的浮水印", str(ctx.exception))
+
+        # 3. When removeWatermarkTextLayer is True, text layer is stripped cleanly, image intact
+        worker.remove_soft_watermark(pdf_path, out_removed, "", {"removeWatermarkTextLayer": True})
+        doc_rem = fitz.open(out_removed)
+        rem_text = doc_rem[0].get_text()
+        self.assertEqual(rem_text.strip(), "")
+        self.assertEqual(len(doc_rem[0].get_images()), 1)
+        doc_rem.close()
+
+
 if __name__ == "__main__":
     unittest.main()
 

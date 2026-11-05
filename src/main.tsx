@@ -70,6 +70,7 @@ import {
   FileImage,
   MessageSquareQuote,
   AlertTriangle,
+  AlertCircle,
   Camera,
   FileUp,
   Sparkles,
@@ -318,6 +319,7 @@ function App() {
   const [removeOcgLayers, setRemoveOcgLayers] = useState(true);
   const [removeFooterImages, setRemoveFooterImages] = useState(true);
   const [removeWatermarkAnnots, setRemoveWatermarkAnnots] = useState(true);
+  const [removeWatermarkTextLayer, setRemoveWatermarkTextLayer] = useState(false);
   const [softWatermarkCustomTargets, setSoftWatermarkCustomTargets] = useState(false);
   const [softWatermarkAnalysisTargets, setSoftWatermarkAnalysisTargets] = useState<SoftWatermarkTargetItem[]>([]);
   const [softWatermarkAnalysisLoading, setSoftWatermarkAnalysisLoading] = useState(false);
@@ -969,6 +971,7 @@ function App() {
       removeOcgLayers?: boolean;
       removeFooterImages?: boolean;
       removeWatermarkAnnots?: boolean;
+      removeWatermarkTextLayer?: boolean;
       removeNonPrimaryImages?: boolean;
       removeImageXrefs?: number[];
       removeImageHashes?: string[];
@@ -997,6 +1000,7 @@ function App() {
       removeOcgLayers: optionsOverride?.removeOcgLayers ?? (isCustom ? removeOcgLayers : true),
       removeFooterImages: optionsOverride?.removeFooterImages ?? (isCustom ? removeFooterImages : true),
       removeWatermarkAnnots: optionsOverride?.removeWatermarkAnnots ?? (isCustom ? removeWatermarkAnnots : true),
+      removeWatermarkTextLayer: optionsOverride?.removeWatermarkTextLayer ?? removeWatermarkTextLayer,
       selectedFooterImageXrefs: optionsOverride?.selectedFooterImageXrefs ?? (
         selectedTargetItemIds["removeFooterImages"]
           ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
@@ -1629,6 +1633,7 @@ function App() {
     removeOcgLayers: softWatermarkCustomTargets ? removeOcgLayers : true,
     removeFooterImages: softWatermarkCustomTargets ? removeFooterImages : true,
     removeWatermarkAnnots: softWatermarkCustomTargets ? removeWatermarkAnnots : true,
+    removeWatermarkTextLayer,
     selectedFooterImageXrefs: selectedTargetItemIds["removeFooterImages"]
       ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
           ? undefined
@@ -2298,7 +2303,7 @@ function App() {
           </Group>
         </Stack>
       </Modal>
-      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${updateInfo?.version || appInfo.version || "0.2.6"}`} centered>
+      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${updateInfo?.version || appInfo.version || "0.2.7"}`} centered>
         <Stack gap="xs">
           {displayedChangelog.map((item, index) => <Text key={`${index}-${item}`}>{index + 1}. {item}</Text>)}
           {updateInfo?.publishedAt && <Text size="xs" c="dimmed">发布时间：{updateInfo.publishedAt}</Text>}
@@ -2853,6 +2858,53 @@ function App() {
                             <Badge size="xs" color="gray" variant="outline">已停用</Badge>
                           )
                         ) : null}
+                      </Group>
+                    );
+                  })()}
+
+                  {(() => {
+                    const key = "removeWatermarkTextLayer";
+                    const detected = isTargetDetected(key);
+                    const target = getTargetItem(key);
+                    const checked = removeWatermarkTextLayer;
+
+                    return (
+                      <Group gap={6} align="center">
+                        <Checkbox
+                          size="xs"
+                          color="yellow"
+                          label={
+                            <Group gap={4} align="center" wrap="nowrap" style={{ display: "inline-flex" }}>
+                              <span>去除水印文本层 (OCR残留)</span>
+                              <Tooltip
+                                multiline
+                                w={300}
+                                withArrow
+                                position="top"
+                                label="何时勾选试用？仅建议在处理 OCR 双层扫描件 PDF 时勾选。当去水印后文本层中仍残留被 OCR 误识别的水印文字或乱码碎片时勾选（底层高清扫描图片完全保留，外观不受影响，便于重新 OCR 或防止残留文本泄露）。纯排版电子文档（如 Word 导出的电子书/公文）切勿勾选，以免丢失文字。"
+                              >
+                                <span
+                                  style={{ display: "inline-flex", alignItems: "center", cursor: "help", color: "#e5a93c" }}
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <AlertCircle size={13} />
+                                </span>
+                              </Tooltip>
+                            </Group>
+                          }
+                          checked={checked}
+                          disabled={!detected}
+                          onChange={(e) => {
+                            const nextChecked = e.currentTarget.checked;
+                            setRemoveWatermarkTextLayer(nextChecked);
+                            void loadEffectPreview(effectPreviewFile, effectPreviewPage, { removeWatermarkTextLayer: nextChecked });
+                          }}
+                        />
+                        {!detected ? (
+                          <Badge size="xs" color="gray" variant="light">未检测到</Badge>
+                        ) : (
+                          <Badge size="xs" color="yellow" variant="light">试用·默认不勾选</Badge>
+                        )}
                       </Group>
                     );
                   })()}
@@ -3903,6 +3955,73 @@ function App() {
                     </Stack>
                   </Paper>
 
+                  <Stack gap={6} align="center" style={{ width: "100%" }}>
+                    {selectedModes.length > 1 && (
+                      <Paper withBorder p="xs" radius="sm" style={{ backgroundColor: "var(--mantine-color-default-hover)", width: "100%" }}>
+                        <Stack gap={4}>
+                          <Group justify="space-between" align="center">
+                            <Text size="xs" fw={700} c="dimmed">
+                              多功能组合流水线
+                            </Text>
+                            <Badge size="xs" color="teal" variant="light">
+                              一次导出 · 串联处理 ({selectedModes.length}项)
+                            </Badge>
+                          </Group>
+                          <Text size="xs" c="dimmed">
+                            执行顺序：
+                            {MODE_ORDER
+                              .filter((m) => selectedModes.includes(m))
+                              .map((m) => MODE_NAMES[m])
+                              .join(" ➔ ")}
+                          </Text>
+                        </Stack>
+                      </Paper>
+                    )}
+                    <div
+                      className={`start-processing-shiny-shell${!canRun && !busy ? " is-disabled" : ""}`}
+                      onClick={() => {
+                        if (!canRun && !isBlacklisted && files.length > 0) {
+                          if (!isActivated && trialRemaining <= 0) {
+                            setActivationOpened(true);
+                          } else if (!isActivated && files.length > trialRemaining) {
+                            showImportFeedback(
+                              `未激活版本支持试用导出 ${trialRemaining} 次，当前任务包含 ${files.length} 个文件，请减少文件数量或先激活软件`,
+                              "warning",
+                            );
+                          }
+                        }
+                      }}
+                    >
+                      <ShinyButton
+                        className="start-processing-shiny-button"
+                        onClick={run}
+                        disabled={!canRun}
+                        loading={busy}
+                      >
+                        {busy ? (
+                          <Loader2 size={16} className="start-processing-spin-icon" />
+                        ) : (
+                          <Play size={16} className="start-processing-play-icon" />
+                        )}
+                        {busy
+                          ? `正在处理 ${Math.round(displayProgressPercent)}%`
+                          : !isActivated && trialRemaining > 0
+                          ? `开始处理 (试用剩${trialRemaining}次)`
+                          : "开始处理"}
+                      </ShinyButton>
+                    </div>
+                    {!canRun && (
+                      <Text
+                        size="xs"
+                        c={!isActivated && files.length > 0 ? (!licenseAllowsRun ? "red.4" : "yellow") : "dimmed"}
+                        ta="center"
+                        mt={10}
+                      >
+                        {runBlockedMessage}
+                      </Text>
+                    )}
+                  </Stack>
+
                   <Divider />
 
                   <Stack gap="sm">
@@ -3999,6 +4118,34 @@ function App() {
                               checked={removeWatermarkAnnots}
                               onChange={(e) => {
                                 setRemoveWatermarkAnnots(e.currentTarget.checked);
+                                setSoftWatermarkCustomTargets(true);
+                              }}
+                            />
+                            <Checkbox
+                              size="xs"
+                              color="yellow"
+                              label={
+                                <Group gap={4} align="center" wrap="nowrap" style={{ display: "inline-flex" }}>
+                                  <span>去除水印文本层 (OCR残留)</span>
+                                  <Tooltip
+                                    multiline
+                                    w={300}
+                                    withArrow
+                                    position="top"
+                                    label="何时勾选试用？仅建议在处理 OCR 双层扫描件 PDF 时勾选。当去水印后文本层中仍残留被 OCR 误识别的水印文字或乱码碎片时勾选（底层高清扫描图片完全保留，外观不受影响，便于重新 OCR 或防止残留文本泄露）。纯排版电子文档（如 Word 导出的电子书/公文）切勿勾选，以免丢失文字。"
+                                  >
+                                    <span
+                                      style={{ display: "inline-flex", alignItems: "center", cursor: "help", color: "#e5a93c" }}
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      <AlertCircle size={13} />
+                                    </span>
+                                  </Tooltip>
+                                </Group>
+                              }
+                              checked={removeWatermarkTextLayer}
+                              onChange={(e) => {
+                                setRemoveWatermarkTextLayer(e.currentTarget.checked);
                                 setSoftWatermarkCustomTargets(true);
                               }}
                             />
@@ -4156,72 +4303,7 @@ function App() {
 
                   </Stack>
 
-                  <Stack gap={6} align="center" style={{ width: "100%" }}>
-                    {selectedModes.length > 1 && (
-                      <Paper withBorder p="xs" radius="sm" style={{ backgroundColor: "var(--mantine-color-default-hover)", width: "100%" }}>
-                        <Stack gap={4}>
-                          <Group justify="space-between" align="center">
-                            <Text size="xs" fw={700} c="dimmed">
-                              多功能组合流水线
-                            </Text>
-                            <Badge size="xs" color="teal" variant="light">
-                              一次导出 · 串联处理 ({selectedModes.length}项)
-                            </Badge>
-                          </Group>
-                          <Text size="xs" c="dimmed">
-                            执行顺序：
-                            {MODE_ORDER
-                              .filter((m) => selectedModes.includes(m))
-                              .map((m) => MODE_NAMES[m])
-                              .join(" ➔ ")}
-                          </Text>
-                        </Stack>
-                      </Paper>
-                    )}
-                    <div
-                      className={`start-processing-shiny-shell${!canRun && !busy ? " is-disabled" : ""}`}
-                      onClick={() => {
-                        if (!canRun && !isBlacklisted && files.length > 0) {
-                          if (!isActivated && trialRemaining <= 0) {
-                            setActivationOpened(true);
-                          } else if (!isActivated && files.length > trialRemaining) {
-                            showImportFeedback(
-                              `未激活版本支持试用导出 ${trialRemaining} 次，当前任务包含 ${files.length} 个文件，请减少文件数量或先激活软件`,
-                              "warning",
-                            );
-                          }
-                        }
-                      }}
-                    >
-                      <ShinyButton
-                        className="start-processing-shiny-button"
-                        onClick={run}
-                        disabled={!canRun}
-                        loading={busy}
-                      >
-                        {busy ? (
-                          <Loader2 size={16} className="start-processing-spin-icon" />
-                        ) : (
-                          <Play size={16} className="start-processing-play-icon" />
-                        )}
-                        {busy
-                          ? `正在处理 ${Math.round(displayProgressPercent)}%`
-                          : !isActivated && trialRemaining > 0
-                          ? `开始处理 (试用剩${trialRemaining}次)`
-                          : "开始处理"}
-                      </ShinyButton>
-                    </div>
-                    {!canRun && (
-                      <Text
-                        size="xs"
-                        c={!isActivated && files.length > 0 ? (!licenseAllowsRun ? "red.4" : "yellow") : "dimmed"}
-                        ta="center"
-                        mt={10}
-                      >
-                        {runBlockedMessage}
-                      </Text>
-                    )}
-                  </Stack>
+
                 </Stack>
               </section>
 
@@ -4425,7 +4507,7 @@ function App() {
                     <div className="usage-grid">
                       <Text size="sm">1. 选择功能后拖入 PDF，或点击“选择 PDF”批量导入。</Text>
                       <Text size="sm">2. 选择输出目录，原文件不会被覆盖。</Text>
-                      <Text size="sm">3. 如果 PDF 有打开密码，请先填写“源文件打开密码”。</Text>
+                      <Text size="sm">3. 勾选需要试用的功能或功能组合</Text>
                       <Text size="sm">4. 点击“开始处理”，完成后可在任务列表中打开输出文件。</Text>
                       <Text size="sm">Tips: 去除水印先试“去软水印”功能，软水印的更多高级功能在效果预览窗口里，实在去不了就再用“去硬水印”功能。</Text>
                     </div>
