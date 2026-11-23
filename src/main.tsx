@@ -724,9 +724,10 @@ function App() {
   const displayedChangelog = updateInfo?.releaseNotes?.length
     ? updateInfo.releaseNotes
     : [
-      "优化处理中主按钮动画常驻流转，新增旋转加载动效与实时总进度展示。",
-      "任务列表状态新增经典 8 辐条菊花旋转动画，精细化呈现单任务进度与页码。",
-      "软水印全文档分析提速 2 倍以上，打通逐页真实进度透传，彻底消除 96% 停滞。",
+      "硬水印AI修复清除：支持LaMa深度学习AI涂抹修复，复杂彩色或图片背景无痕清除。",
+      "手动涂抹画板支持高倍放大（最高3000%）、空格拖拽平移漫游与动态笔触光标。",
+      "模型全生命周期管理：支持国内高速镜像下载、加载本地模型与一键卸载释放空间。",
+      "效果预览全新即时刷新与居中高光加载动效，任务列表完成后常驻效果预览按钮。",
     ];
 
   const openManualUpdateLink = async (url: string) => {
@@ -2981,7 +2982,7 @@ function App() {
           </Group>
         </Stack>
       </Modal>
-      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${updateInfo?.version || appInfo.version || "0.2.7"}`} centered>
+      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${updateInfo?.version || appInfo.version || "0.2.8"}`} centered>
         <Stack gap="xs">
           {displayedChangelog.map((item, index) => <Text key={`${index}-${item}`}>{index + 1}. {item}</Text>)}
           {updateInfo?.publishedAt && <Text size="xs" c="dimmed">发布时间：{updateInfo.publishedAt}</Text>}
