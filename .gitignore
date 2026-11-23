@@ -66,6 +66,7 @@ Desktop.ini
 !.vscode/extensions.json
 !.vscode/settings.json
 .idea/
+.workbuddy/
 *.swp
 *.swo
 

@@ -1,8 +1,42 @@
 /// <reference types="vite/client" />
 
 type ProcessMode = "unlock" | "watermark" | "hardWatermark" | "annotations";
+type RecoverCharset = "digits" | "lower" | "upper" | "letters" | "alnum" | "custom";
+type RecoverBuiltinDictionary = "none" | "common-weak" | "digits6" | "birthday";
 type HardWatermarkPreset = "light" | "standard";
 type HardWatermarkQuality = "balanced" | "high";
+type HardWatermarkAiMode = "auto" | "brush" | "both";
+
+interface BrushStrokePoint {
+  x: number;
+  y: number;
+}
+
+interface BrushStroke {
+  id: string;
+  points: BrushStrokePoint[];
+  size: number;
+  page: number;
+  isEraser?: boolean;
+}
+
+interface LamaModelInfo {
+  exists: boolean;
+  path: string;
+  size: number;
+  filename: string;
+  defaultDir?: string;
+}
+
+interface LamaDownloadProgress {
+  status: "downloading" | "completed" | "error";
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  speedMBs?: number;
+  path?: string;
+  error?: string;
+}
 
 interface PickedWatermarkColor {
   r: number;
@@ -54,6 +88,16 @@ interface PdfProcessPayload {
     hardWatermarkQuality?: HardWatermarkQuality;
     hardWatermarkColors?: PickedWatermarkColor[];
     hardWatermarkColorTolerance?: number;
+    hardWatermarkAiEnabled?: boolean;
+    hardWatermarkAiMode?: HardWatermarkAiMode;
+    hardWatermarkAiAutoTarget?: "all" | "color" | "gray";
+    hardWatermarkAiAutoSensitivity?: "standard" | "sensitive" | "light";
+    hardWatermarkLevelsEnabled?: boolean;
+    hardWatermarkBrushStrokes?: BrushStroke[];
+    hardWatermarkBrushScope?: "currentPage" | "allPages";
+    lamaModelPath?: string;
+    hardWatermarkSkipPages?: number[];
+    hardWatermarkSkipPagesByFile?: Record<string, number[]>;
     clearHeaderText?: boolean;
     clearFooterText?: boolean;
     clearHeaderFooterText?: boolean;
@@ -135,8 +179,10 @@ interface PdfPreviewEffectResponse {
   renderScale?: number;
   dataUrl?: string;
   info?: string;
+  message?: string;
   warning?: string;
   removedPixels?: number;
+  skipped?: boolean;
   hasLock?: boolean;
   canRemove?: boolean;
   lockStatus?: "locked" | "unlocked" | "needs_password";
@@ -148,6 +194,59 @@ interface PdfPasswordCheckResponse {
   error?: string;
   requiresPassword?: boolean;
   authenticated?: boolean;
+}
+
+interface PdfEncryptionInfo {
+  encrypted: boolean;
+  V: number;
+  R: number;
+  algorithm: string;
+}
+
+interface PdfRecoverOptions {
+  recoverManualCandidates?: string;
+  recoverDictionaryPath?: string;
+  recoverBuiltinDictionary?: RecoverBuiltinDictionary;
+  recoverBruteEnabled?: boolean;
+  recoverCharset?: RecoverCharset;
+  recoverCustomCharset?: string;
+  recoverMinLength?: number;
+  recoverMaxLength?: number;
+  recoverPrefix?: string;
+  recoverSuffix?: string;
+  recoverWorkers?: number;
+  recoverMaxCandidates?: number;
+  recoverTimeLimitSeconds?: number;
+}
+
+interface PdfRecoverProgressState {
+  tried: number;
+  total: number;
+  speed: number;
+  elapsed: number;
+  current: string;
+  workers: number;
+}
+
+interface PdfRecoverProgress {
+  file: string;
+  status: "pending" | "processing" | "completed" | "failed";
+  index: number;
+  total: number;
+  recover?: PdfRecoverProgressState;
+}
+
+interface PdfRecoverResponse {
+  ok: boolean;
+  error?: string;
+  found?: boolean;
+  password?: string;
+  passwordType?: "user" | "owner" | "none" | "";
+  reason?: "found" | "exhausted" | "limit" | "timeout" | "not-encrypted";
+  tried?: number;
+  elapsed?: number;
+  speed?: number;
+  encryption?: PdfEncryptionInfo;
 }
 
 interface PdfPreviewRegionResponse {
@@ -302,6 +401,11 @@ interface Window {
     getAnnouncementDismissal: () => Promise<AnnouncementDismissalResponse>;
     setAnnouncementDismissal: (dismissedUntil: string) => Promise<AnnouncementDismissalResponse>;
     checkPdfPassword: (file: string, sourcePassword?: string) => Promise<PdfPasswordCheckResponse>;
+    getPdfEncryptionInfo: (file: string) => Promise<{ ok: boolean; error?: string; encryption?: PdfEncryptionInfo }>;
+    selectDictionaryFile: () => Promise<string>;
+    recoverPdfPassword: (file: string, options: PdfRecoverOptions) => Promise<PdfRecoverResponse>;
+    cancelRecover: () => Promise<{ ok: boolean; error?: string }>;
+    onRecoverProgress: (callback: (payload: PdfRecoverProgress) => void) => () => void;
     previewPdf: (file: string, sourcePassword: string, page?: number) => Promise<PdfPreviewResponse>;
     previewPdfEffect: (
       file: string,
@@ -344,6 +448,11 @@ interface Window {
     downloadUpdate: () => Promise<{ ok: boolean; message?: string }>;
     installUpdate: () => Promise<void>;
     onUpdateStatus: (callback: (payload: UpdateStatusPayload) => void) => () => void;
+    getLamaModelInfo: (customPath?: string) => Promise<LamaModelInfo>;
+    selectLamaModelFile: () => Promise<string | null>;
+    downloadLamaModel: () => Promise<{ ok: boolean; error?: string; path?: string }>;
+    deleteLamaModel: (targetPath?: string) => Promise<{ ok: boolean; error?: string; deletedPaths?: string[] }>;
+    onLamaDownloadProgress: (callback: (payload: LamaDownloadProgress) => void) => () => void;
     onFilesDropped: (callback: (paths: string[]) => void) => () => void;
   };
 }

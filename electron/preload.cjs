@@ -46,6 +46,10 @@ contextBridge.exposeInMainWorld("pdfTool", {
   getAnnouncementDismissal: () => ipcRenderer.invoke("announcement:dismissal:get"),
   setAnnouncementDismissal: (dismissedUntil) => ipcRenderer.invoke("announcement:dismissal:set", dismissedUntil),
   checkPdfPassword: (file, sourcePassword = "") => ipcRenderer.invoke("pdf:check-password", { file, sourcePassword }),
+  getPdfEncryptionInfo: (file) => ipcRenderer.invoke("pdf:encryption-info", file),
+  selectDictionaryFile: () => ipcRenderer.invoke("dialog:select-dictionary"),
+  recoverPdfPassword: (file, options) => ipcRenderer.invoke("pdf:recover-password", { file, options }),
+  cancelRecover: () => ipcRenderer.invoke("pdf:cancel-recover"),
   previewPdf: (file, sourcePassword, page = 0) => ipcRenderer.invoke("pdf:preview", { file, sourcePassword, page }),
   previewPdfRegion: (file, sourcePassword, page, scale, clip) => ipcRenderer.invoke("pdf:preview-region", {
     file,
@@ -91,6 +95,11 @@ contextBridge.exposeInMainWorld("pdfTool", {
     ipcRenderer.on("pdf:progress", listener);
     return () => ipcRenderer.removeListener("pdf:progress", listener);
   },
+  onRecoverProgress: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("pdf:recover-progress", listener);
+    return () => ipcRenderer.removeListener("pdf:recover-progress", listener);
+  },
   onProcessPasswordRequired: (callback) => {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on("pdf:password-required", listener);
@@ -103,6 +112,15 @@ contextBridge.exposeInMainWorld("pdfTool", {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on("update:status", listener);
     return () => ipcRenderer.removeListener("update:status", listener);
+  },
+  getLamaModelInfo: (customPath) => ipcRenderer.invoke("lama:get-info", customPath),
+  selectLamaModelFile: () => ipcRenderer.invoke("lama:select-model-file"),
+  downloadLamaModel: () => ipcRenderer.invoke("lama:download-model"),
+  deleteLamaModel: (targetPath) => ipcRenderer.invoke("lama:delete-model", targetPath),
+  onLamaDownloadProgress: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("lama:download-progress", listener);
+    return () => ipcRenderer.removeListener("lama:download-progress", listener);
   },
   onFilesDropped: (callback) => {
     const listener = (event) => callback(event.detail || []);

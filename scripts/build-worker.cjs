@@ -44,6 +44,10 @@ const args = [
   "build/pyinstaller",
   "--specpath",
   "build",
+  "--collect-all",
+  "onnxruntime",
+  "--collect-all",
+  "cv2",
   "scripts/pdf_worker.py",
 ];
 

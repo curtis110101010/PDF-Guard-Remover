@@ -1,4 +1,5 @@
 import base64
+import itertools
 import json
 import multiprocessing
 import os
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 # Add project root to sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -1160,6 +1162,445 @@ Q
         self.assertEqual(rem_text.strip(), "")
         self.assertEqual(len(doc_rem[0].get_images()), 1)
         doc_rem.close()
+
+
+
+    def test_render_brush_strokes_to_mask(self):
+        strokes = [
+            {
+                "points": [{"x": 0.2, "y": 0.3}, {"x": 0.5, "y": 0.3}],
+                "size": 24,
+                "page": 0,
+            }
+        ]
+        mask = worker.render_brush_strokes_to_mask(strokes, 800, 600, page_index=0, scope="currentPage")
+        self.assertEqual(mask.shape, (600, 800))
+        self.assertGreater(mask.sum(), 0)
+        self.assertEqual(mask[180, 280], 255)
+
+        mask_p1 = worker.render_brush_strokes_to_mask(strokes, 800, 600, page_index=1, scope="currentPage")
+        self.assertEqual(mask_p1.sum(), 0)
+
+        mask_all = worker.render_brush_strokes_to_mask(strokes, 800, 600, page_index=1, scope="allPages")
+        self.assertGreater(mask_all.sum(), 0)
+
+        strokes_with_eraser = [
+            {"points": [{"x": 0.2, "y": 0.3}, {"x": 0.5, "y": 0.3}], "size": 24, "page": 0},
+            {"points": [{"x": 0.35, "y": 0.3}], "size": 30, "page": 0, "isEraser": True},
+        ]
+        mask_erased = worker.render_brush_strokes_to_mask(strokes_with_eraser, 800, 600, page_index=0, scope="currentPage")
+        self.assertEqual(mask_erased[180, 280], 0)
+
+    def test_generate_auto_watermark_mask(self):
+        img = np.ones((100, 100, 3), dtype=np.uint8) * 255
+        img[30:50, 30:50] = [200, 200, 200]
+        options = worker.hard_watermark_options({"hardWatermarkPreset": "standard"})
+        mask = worker.generate_auto_watermark_mask(img, options)
+        self.assertEqual(mask.shape, (100, 100))
+        self.assertGreater(mask.sum(), 0)
+        self.assertEqual(mask[40, 40], 255)
+
+        # Colored red watermark test
+        img_red = np.ones((100, 100, 3), dtype=np.uint8) * 255
+        img_red[30:50, 30:50] = [210, 80, 80]
+        options_red = worker.hard_watermark_options({"hardWatermarkPreset": "standard", "hardWatermarkAiAutoTarget": "color"})
+        mask_red = worker.generate_auto_watermark_mask(img_red, options_red)
+        self.assertGreater(mask_red.sum(), 0)
+        self.assertEqual(mask_red[40, 40], 255)
+
+    def test_hard_watermark_lama_ai_and_levels_preview(self):
+        pdf_path = self.create_hard_watermark_pdf("hard_ai_sample.pdf", pages=1)
+        res = worker.render_pdf_preview_effect(
+            pdf_path, "", 0, "hardWatermark",
+            {
+                "hardWatermarkAiEnabled": True,
+                "hardWatermarkAiMode": "brush",
+                "hardWatermarkLevelsEnabled": True,
+                "hardWatermarkBrushStrokes": [
+                    {
+                        "points": [{"x": 0.2, "y": 0.3}, {"x": 0.6, "y": 0.3}],
+                        "size": 30,
+                        "page": 0,
+                    }
+                ],
+            }
+        )
+        self.assertTrue(res["ok"])
+        self.assertIn("LaMa", res["info"])
+        self.assertIn("色阶差", res["info"])
+        self.assertGreater(res["removedPixels"], 0)
+
+    def test_hard_watermark_manual_brush_preview(self):
+        pdf_path = self.create_hard_watermark_pdf("hard_brush_sample.pdf", pages=1)
+        res = worker.render_pdf_preview_effect(
+            pdf_path, "", 0, "hardWatermark",
+            {
+                "hardWatermarkAiEnabled": True,
+                "hardWatermarkAiMode": "brush",
+                "hardWatermarkLevelsEnabled": False,
+                "hardWatermarkBrushStrokes": [
+                    {
+                        "points": [{"x": 0.1, "y": 0.3}, {"x": 0.4, "y": 0.3}],
+                        "size": 30,
+                        "page": 0,
+                    }
+                ],
+            }
+        )
+        self.assertTrue(res["ok"])
+        self.assertIn("LaMa", res["info"])
+        self.assertGreater(res["removedPixels"], 0)
+
+    def test_hard_watermark_skip_pages_preview_and_output(self):
+        self.assertEqual(worker.parse_page_numbers_spec("1, 3-5，8"), {0, 2, 3, 4, 7})
+
+        pdf_path = Path(self.temp_dir.name) / "hard_skip_pages.pdf"
+        doc = fitz.open()
+        for idx in range(3):
+            page = doc.new_page(width=400, height=400)
+            page.insert_text((40, 80), f"Page {idx + 1} Original", fontsize=16, color=(0, 0, 0))
+            page.draw_rect(fitz.Rect(80, 150, 320, 240), fill=(0.82, 0.82, 0.82), color=None)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        options = {
+            "hardWatermarkSkipPagesByFile": {str(pdf_path): [1, 3]},
+        }
+
+        res_skip = worker.render_pdf_preview_effect(str(pdf_path), "", 0, "hardWatermark", options)
+        self.assertTrue(res_skip["ok"])
+        self.assertTrue(res_skip["skipped"])
+        self.assertEqual(res_skip["removedPixels"], 0)
+        self.assertIn("跳过", res_skip["info"])
+
+        res_active = worker.render_pdf_preview_effect(str(pdf_path), "", 1, "hardWatermark", options)
+        self.assertTrue(res_active["ok"])
+        self.assertFalse(res_active["skipped"])
+        self.assertGreater(res_active["removedPixels"], 0)
+
+        out_path = Path(self.temp_dir.name) / "hard_skip_pages_out.pdf"
+        worker.remove_hard_watermark(
+            str(pdf_path),
+            str(out_path),
+            "",
+            options,
+            source_file_path=str(pdf_path),
+        )
+        out_doc = fitz.open(str(out_path))
+        try:
+            self.assertEqual(out_doc.page_count, 3)
+            # Page 1 and Page 3 were skipped -> untouched original vector text preserved
+            self.assertIn("Page 1 Original", out_doc[0].get_text())
+            self.assertEqual(len(out_doc[0].get_images()), 0)
+            self.assertIn("Page 3 Original", out_doc[2].get_text())
+            self.assertEqual(len(out_doc[2].get_images()), 0)
+            # Page 2 was cleaned -> rasterized image with watermark removed
+            self.assertEqual(len(out_doc[1].get_images()), 1)
+            p2_pix = out_doc[1].get_pixmap(alpha=False, colorspace=fitz.csRGB)
+            p2_arr = np.frombuffer(p2_pix.samples, dtype=np.uint8).reshape((p2_pix.height, p2_pix.width, 3))
+            self.assertGreaterEqual(int(p2_arr[p2_pix.height // 2, p2_pix.width // 2].min()), 250)
+        finally:
+            out_doc.close()
+
+
+class TestPasswordRecovery(unittest.TestCase):
+    """找回 PDF 打开密码：复用 pypdf / cryptography，无新增第三方依赖。"""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.dir_path = self.temp_dir.name
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def create_encrypted_pdf(self, name="encrypted.pdf", password="1234", algorithm="RC4-128", owner_password=None):
+        from pypdf import PdfWriter
+
+        pdf_path = os.path.join(self.dir_path, name)
+        writer = PdfWriter()
+        writer.add_blank_page(width=200, height=200)
+        writer.encrypt(password, owner_password=owner_password, algorithm=algorithm)
+        writer.write(pdf_path)
+        return pdf_path
+
+    def create_plain_pdf(self, name="plain.pdf"):
+        pdf_path = os.path.join(self.dir_path, name)
+        doc = fitz.open()
+        doc.new_page(width=200, height=200)
+        doc.save(pdf_path)
+        doc.close()
+        return pdf_path
+
+    def test_describe_encryption(self):
+        rc4 = self.create_encrypted_pdf("rc4.pdf")
+        aes = self.create_encrypted_pdf("aes.pdf", algorithm="AES-256")
+        plain = self.create_plain_pdf()
+        self.assertTrue(worker.describe_pdf_encryption(rc4)["encrypted"])
+        self.assertEqual(worker.describe_pdf_encryption(aes)["R"], 6)
+        self.assertIn("AES-256", worker.describe_pdf_encryption(aes)["algorithm"])
+        self.assertFalse(worker.describe_pdf_encryption(plain)["encrypted"])
+
+    def test_builtin_dictionary_sizes(self):
+        self.assertEqual(worker.builtin_dictionary_size("common-weak"), 111)
+        self.assertEqual(worker.builtin_dictionary_size("digits6"), 1_000_000)
+        self.assertEqual(worker.builtin_dictionary_size("birthday"), 44_560)
+        self.assertEqual(worker.builtin_dictionary_size("none"), 0)
+        self.assertEqual(worker.builtin_dictionary_size("not-exist"), 0)
+        self.assertEqual(
+            sum(1 for _ in worker.BUILTIN_DICTIONARY_SPECS["common-weak"]["generate"]()), 111
+        )
+        self.assertEqual(
+            sum(1 for _ in worker.BUILTIN_DICTIONARY_SPECS["birthday"]["generate"]()), 44_560
+        )
+        digits = worker.BUILTIN_DICTIONARY_SPECS["digits6"]["generate"]()
+        self.assertEqual(next(digits), "000000")
+        self.assertEqual(list(itertools.islice(digits, 3)), ["000001", "000002", "000003"])
+
+    def test_builtin_dictionary_candidate_order(self):
+        dictionary = os.path.join(self.dir_path, "words.txt")
+        with open(dictionary, "w", encoding="utf-8") as handle:
+            handle.write("dictword\n")
+        options = {
+            "recoverManualCandidates": "manualword",
+            "recoverBuiltinDictionary": "common-weak",
+            "recoverDictionaryPath": dictionary,
+            "recoverBruteEnabled": False,
+        }
+        candidates = list(worker.recovery_candidates(options))
+        self.assertEqual(candidates[0], "manualword")
+        self.assertEqual(candidates[1], "000000")
+        self.assertEqual(candidates[-1], "dictword")
+        self.assertEqual(len(candidates), 113)
+
+    def test_builtin_dictionary_recovers_password(self):
+        path = self.create_encrypted_pdf(password="123456", algorithm="AES-256")
+        result = worker.recover_pdf_password(path, {
+            "recoverBuiltinDictionary": "common-weak",
+            "recoverWorkers": 1,
+        })
+        self.assertTrue(result["found"])
+        self.assertEqual(result["password"], "123456")
+
+    def test_estimate_includes_builtin_dictionary(self):
+        self.assertEqual(
+            worker.estimate_recovery_candidates({"recoverBuiltinDictionary": "digits6"}, 2_000_000),
+            1_000_000,
+        )
+        self.assertEqual(
+            worker.estimate_recovery_candidates(
+                {"recoverBuiltinDictionary": "common-weak", "recoverManualCandidates": "x\ny"},
+                2_000_000,
+            ),
+            113,
+        )
+
+    def test_unknown_builtin_dictionary_is_ignored(self):
+        options = {"recoverBuiltinDictionary": "not-exist", "recoverBruteEnabled": False}
+        self.assertEqual(list(worker.recovery_candidates(options)), [])
+        self.assertEqual(worker.estimate_recovery_candidates(options, 100), 1)
+
+    def test_run_dispatch_with_builtin_dictionary(self):
+        path = self.create_encrypted_pdf(password="123456")
+        result = worker.run({
+            "mode": "recover-password",
+            "file": path,
+            "options": {"recoverBuiltinDictionary": "common-weak", "recoverWorkers": 1},
+        })
+        self.assertTrue(result["found"])
+        self.assertEqual(result["password"], "123456")
+
+    def test_default_workers_leave_one_core(self):
+        cores = max(1, os.cpu_count() or 1)
+        expected = max(1, cores - 1)
+        self.assertEqual(worker.recommended_recovery_workers(), expected)
+        self.assertGreaterEqual(expected, 1)
+        self.assertLessEqual(expected, cores)
+        if cores > 1:
+            self.assertEqual(expected, cores - 1)
+
+    def test_recovery_uses_recommended_workers_when_omitted(self):
+        path = self.create_encrypted_pdf(password="ok")
+        seen = []
+        with mock.patch.object(worker.os, "cpu_count", return_value=1):
+            result = worker.recover_pdf_password(
+                path,
+                {"recoverManualCandidates": "ok"},
+                progress_callback=lambda payload: seen.append(payload),
+            )
+        self.assertTrue(result["found"])
+        self.assertTrue(seen)
+        self.assertEqual(seen[0]["recover"]["workers"], 1)
+
+    def test_recovery_caps_workers_at_cpu_count(self):
+        path = self.create_encrypted_pdf(password="ok")
+        seen = []
+        with mock.patch.object(worker.os, "cpu_count", return_value=1):
+            worker.recover_pdf_password(
+                path,
+                {"recoverManualCandidates": "ok", "recoverWorkers": 999},
+                progress_callback=lambda payload: seen.append(payload),
+            )
+        self.assertEqual(seen[0]["recover"]["workers"], 1)
+
+    def test_manual_candidates_rc4(self):
+        path = self.create_encrypted_pdf(password="abcd", owner_password="owner-secret")
+        result = worker.recover_pdf_password(path, {
+            "recoverManualCandidates": "guess\nabcd\nother",
+            "recoverWorkers": 1,
+        })
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["found"])
+        self.assertEqual(result["password"], "abcd")
+        self.assertEqual(result["passwordType"], "user")
+        self.assertEqual(result["tried"], 2)
+        self.assertEqual(result["reason"], "found")
+
+    def test_manual_candidates_aes256(self):
+        path = self.create_encrypted_pdf(password="Zx9!", algorithm="AES-256")
+        result = worker.recover_pdf_password(path, {
+            "recoverManualCandidates": "Zx9!",
+            "recoverWorkers": 1,
+        })
+        self.assertTrue(result["found"])
+        self.assertEqual(result["password"], "Zx9!")
+        self.assertEqual(result["encryption"]["R"], 6)
+
+    def test_dictionary_with_unicode_password(self):
+        dictionary = os.path.join(self.dir_path, "words.txt")
+        with open(dictionary, "w", encoding="utf-8") as handle:
+            handle.write("foo\n中文密码\nbar\n")
+        path = self.create_encrypted_pdf(password="中文密码", algorithm="AES-256")
+        result = worker.recover_pdf_password(path, {
+            "recoverDictionaryPath": dictionary,
+            "recoverWorkers": 1,
+        })
+        self.assertTrue(result["found"])
+        self.assertEqual(result["password"], "中文密码")
+
+    def test_candidate_order_and_dedup(self):
+        dictionary = os.path.join(self.dir_path, "words.txt")
+        with open(dictionary, "w", encoding="utf-8") as handle:
+            handle.write("b\na\nb\n")
+        candidates = list(worker.recovery_candidates({
+            "recoverManualCandidates": "a\nc\n",
+            "recoverDictionaryPath": dictionary,
+            "recoverBruteEnabled": True,
+            "recoverCharset": "custom",
+            "recoverCustomCharset": "12",
+            "recoverMinLength": 1,
+            "recoverMaxLength": 1,
+        }))
+        self.assertEqual(candidates, ["a", "c", "b", "1", "2"])
+
+    def test_brute_digits(self):
+        path = self.create_encrypted_pdf(password="42")
+        result = worker.recover_pdf_password(path, {
+            "recoverBruteEnabled": True,
+            "recoverCharset": "digits",
+            "recoverMinLength": 1,
+            "recoverMaxLength": 2,
+            "recoverWorkers": 1,
+        })
+        self.assertTrue(result["found"])
+        self.assertEqual(result["password"], "42")
+
+    def test_brute_prefix_suffix(self):
+        path = self.create_encrypted_pdf(password="ab42!")
+        result = worker.recover_pdf_password(path, {
+            "recoverBruteEnabled": True,
+            "recoverCharset": "digits",
+            "recoverMinLength": 2,
+            "recoverMaxLength": 2,
+            "recoverPrefix": "ab",
+            "recoverSuffix": "!",
+            "recoverWorkers": 1,
+        })
+        self.assertTrue(result["found"])
+        self.assertEqual(result["password"], "ab42!")
+
+    def test_brute_parallel(self):
+        path = self.create_encrypted_pdf(password="88")
+        result = worker.recover_pdf_password(path, {
+            "recoverBruteEnabled": True,
+            "recoverCharset": "digits",
+            "recoverMinLength": 2,
+            "recoverMaxLength": 2,
+            "recoverWorkers": 2,
+        })
+        self.assertTrue(result["found"])
+        self.assertEqual(result["password"], "88")
+
+    def test_not_found(self):
+        path = self.create_encrypted_pdf(password="secret")
+        result = worker.recover_pdf_password(path, {
+            "recoverManualCandidates": "nope\nwrong",
+            "recoverWorkers": 1,
+        })
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["found"])
+        self.assertEqual(result["password"], "")
+        self.assertEqual(result["reason"], "exhausted")
+        self.assertEqual(result["tried"], 2)
+
+    def test_unencrypted_pdf(self):
+        path = self.create_plain_pdf()
+        result = worker.recover_pdf_password(path, {"recoverWorkers": 1})
+        self.assertTrue(result["found"])
+        self.assertEqual(result["reason"], "not-encrypted")
+        self.assertEqual(result["password"], "")
+
+    def test_max_candidates_limit(self):
+        path = self.create_encrypted_pdf(password="99999999")
+        result = worker.recover_pdf_password(path, {
+            "recoverBruteEnabled": True,
+            "recoverCharset": "digits",
+            "recoverMinLength": 1,
+            "recoverMaxLength": 8,
+            "recoverMaxCandidates": 20,
+            "recoverWorkers": 1,
+        })
+        self.assertFalse(result["found"])
+        self.assertEqual(result["reason"], "limit")
+        self.assertLessEqual(result["tried"], 20)
+
+    def test_progress_callback(self):
+        path = self.create_encrypted_pdf(password="7")
+        events = []
+        result = worker.recover_pdf_password(path, {
+            "recoverBruteEnabled": True,
+            "recoverCharset": "digits",
+            "recoverMinLength": 1,
+            "recoverMaxLength": 1,
+            "recoverWorkers": 1,
+        }, lambda payload: events.append(payload))
+        self.assertTrue(result["found"])
+        self.assertGreaterEqual(len(events), 2)
+        self.assertEqual(events[0]["status"], "processing")
+        self.assertIn("recover", events[0])
+        self.assertEqual(events[0]["recover"]["total"], 10)
+        self.assertGreater(events[-1]["recover"]["tried"], 0)
+
+    def test_estimate_candidates(self):
+        estimated = worker.estimate_recovery_candidates({
+            "recoverManualCandidates": "a\nb",
+            "recoverBruteEnabled": True,
+            "recoverCharset": "digits",
+            "recoverMinLength": 1,
+            "recoverMaxLength": 2,
+        }, 2_000_000)
+        self.assertEqual(estimated, 112)
+
+    def test_run_dispatch(self):
+        path = self.create_encrypted_pdf(password="q1")
+        result = worker.run({
+            "mode": "recover-password",
+            "file": path,
+            "options": {"recoverManualCandidates": "q1", "recoverWorkers": 1},
+        })
+        self.assertEqual(result["password"], "q1")
+        info = worker.run({"mode": "encryption-info", "file": path})
+        self.assertTrue(info["ok"])
+        self.assertTrue(info["encryption"]["encrypted"])
 
 
 if __name__ == "__main__":

@@ -1,11 +1,13 @@
 import base64
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
 import sys
 import tempfile
+import time
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from dataclasses import dataclass
@@ -2804,6 +2806,287 @@ HARD_WATERMARK_DPI_PRESETS = {
 }
 
 
+def get_default_lama_model_path(custom_path: str = None) -> str | None:
+    candidates = []
+    if custom_path and isinstance(custom_path, str) and custom_path.strip():
+        candidates.append(custom_path.strip())
+
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.extend([
+            os.path.join(local_app_data, "PDF Guard Remover", "models", "lama_fp32.onnx"),
+            os.path.join(local_app_data, "PDF Guard Remover", "models", "big_lama.onnx"),
+            os.path.join(local_app_data, "PDF Guard Remover", "models", "lama.onnx"),
+        ])
+    app_data = os.environ.get("APPDATA")
+    if app_data:
+        candidates.extend([
+            os.path.join(app_data, "pdf-guard-remover", "models", "lama_fp32.onnx"),
+            os.path.join(app_data, "pdf-guard-remover", "models", "big_lama.onnx"),
+            os.path.join(app_data, "pdf-guard-remover", "models", "lama.onnx"),
+        ])
+
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates.extend([
+        os.path.join(base_dir, "models", "lama_fp32.onnx"),
+        os.path.join(base_dir, "models", "big_lama.onnx"),
+        os.path.join(base_dir, "models", "lama.onnx"),
+    ])
+
+    for c in candidates:
+        if os.path.isfile(c):
+            try:
+                if os.path.getsize(c) > 50 * 1024 * 1024:
+                    return c
+            except OSError:
+                pass
+    return None
+
+
+_LAMA_SESSION_CACHE = {}
+
+def get_lama_session(custom_path: str = None):
+    model_path = get_default_lama_model_path(custom_path)
+    if not model_path:
+        return None, None
+    if model_path in _LAMA_SESSION_CACHE:
+        return _LAMA_SESSION_CACHE[model_path], model_path
+
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        raise RuntimeError("未检测到 onnxruntime 深度学习运行环境，请先运行: pip install onnxruntime")
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = min(8, max(2, (os.cpu_count() or 4)))
+    opts.log_severity_level = 3
+    session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+    _LAMA_SESSION_CACHE[model_path] = session
+    return session, model_path
+
+
+def render_brush_strokes_to_mask(strokes: list, width: int, height: int, page_index: int = 0, scope: str = "allPages") -> np.ndarray:
+    mask = np.zeros((height, width), dtype=np.uint8)
+    if not strokes or not isinstance(strokes, list):
+        return mask
+
+    try:
+        import cv2
+    except ImportError:
+        return mask
+
+    for stroke in strokes:
+        if not isinstance(stroke, dict):
+            continue
+        stroke_page = stroke.get("page", 0)
+        if scope == "currentPage" and stroke_page != page_index:
+            continue
+        points = stroke.get("points") or []
+        if not points:
+            continue
+        base_size = float(stroke.get("size") or 24)
+        radius = max(2, int(base_size * (width / 800.0) / 2))
+        color = 0 if stroke.get("isEraser") else 255
+
+        pixel_pts = []
+        for pt in points:
+            px = int(float(pt.get("x", 0)) * width)
+            py = int(float(pt.get("y", 0)) * height)
+            px = max(0, min(width - 1, px))
+            py = max(0, min(height - 1, py))
+            pixel_pts.append((px, py))
+            cv2.circle(mask, (px, py), radius, color, -1)
+
+        for i in range(len(pixel_pts) - 1):
+            cv2.line(mask, pixel_pts[i], pixel_pts[i + 1], color, radius * 2)
+
+    return mask
+
+
+def generate_auto_watermark_mask(pixels_rgb: np.ndarray, cleanup_options: dict) -> np.ndarray:
+    h, w = pixels_rgb.shape[:2]
+    flat = pixels_rgb.reshape(-1, 3)
+
+    picked_colors = cleanup_options.get("picked_colors") or []
+    picked_tolerance = cleanup_options.get("picked_color_tolerance", 24)
+
+    # 1. Custom Picked Colors (pipette)
+    if picked_colors:
+        color_values = np.asarray(picked_colors, dtype=np.int16)
+        squared_limit = (picked_tolerance * 1.5) ** 2
+        packed = (
+            (flat[:, 0].astype(np.uint32) << 16)
+            | (flat[:, 1].astype(np.uint32) << 8)
+            | flat[:, 2].astype(np.uint32)
+        )
+        unique_packed, inverse = np.unique(packed, return_inverse=True)
+        unique_pixels = np.column_stack((
+            (unique_packed >> 16) & 255,
+            (unique_packed >> 8) & 255,
+            (unique_packed & 255),
+        )).astype(np.int16)
+        difference = unique_pixels[:, None, :] - color_values[None, :, :]
+        unique_matches = (
+            (np.abs(difference).max(axis=2) <= picked_tolerance)
+            & ((difference.astype(np.int32) ** 2).sum(axis=2) <= squared_limit)
+        ).any(axis=1)
+        matches = unique_matches[inverse]
+        mask = np.zeros((h, w), dtype=np.uint8)
+        mask.reshape(-1)[matches] = 255
+        try:
+            import cv2
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            mask = cv2.dilate(mask, kernel, iterations=1)
+        except Exception:
+            pass
+        return mask
+
+    # 2. Smart Multi-Spectrum Watermark Detection
+    detect_target = cleanup_options.get("ai_auto_target", "all")
+    sensitivity = cleanup_options.get("ai_auto_sensitivity", "standard")
+
+    r = pixels_rgb[:, :, 0].astype(int)
+    g = pixels_rgb[:, :, 1].astype(int)
+    b = pixels_rgb[:, :, 2].astype(int)
+    chroma = np.ptp(pixels_rgb, axis=2)
+    gray = (0.299 * r + 0.587 * g + 0.114 * b).astype(np.float32)
+
+    # Estimate paper background luminance
+    bg_thresh = max(228.0, float(np.percentile(gray, 85)))
+    detected_mask = np.zeros((h, w), dtype=bool)
+
+    # A: Colored Watermarks & Stamps (Red, Pink, Burgundy, Blue, Purple, Green, etc.)
+    if detect_target in ("all", "color"):
+        min_chroma = 16 if sensitivity == "sensitive" else (25 if sensitivity == "light" else 20)
+        red_margin = 10 if sensitivity == "sensitive" else (18 if sensitivity == "light" else 14)
+        blue_margin = 8 if sensitivity == "sensitive" else (15 if sensitivity == "light" else 11)
+
+        is_red = (r - g >= red_margin) & (r - b >= red_margin) & (gray < bg_thresh - 4) & (r >= 50)
+        is_blue = (b - r >= blue_margin) & (b - g >= blue_margin - 3) & (gray < bg_thresh - 4) & (b >= 50)
+        is_chromatic = (chroma >= min_chroma) & (gray < bg_thresh - 4) & (np.maximum(np.maximum(r, g), b) >= 55)
+
+        detected_mask |= (is_red | is_blue | is_chromatic)
+
+    # B: Light / Low-Contrast Neutral Watermarks (with black body text protection)
+    if detect_target in ("all", "gray"):
+        black_thresh = 120 if sensitivity == "sensitive" else (105 if sensitivity == "light" else 112)
+        black_text = (gray < black_thresh) & (chroma <= 16)
+        try:
+            import cv2
+            prot_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+            protected_text = cv2.dilate(black_text.astype(np.uint8), prot_k, iterations=1) > 0
+        except Exception:
+            protected_text = black_text
+
+        min_wm_l = 135.0 if sensitivity == "sensitive" else (160.0 if sensitivity == "light" else 145.0)
+        max_wm_l = bg_thresh - 7.0
+
+        light_gray_wm = (gray >= min_wm_l) & (gray <= max_wm_l) & (chroma <= 18) & (~protected_text)
+        detected_mask |= light_gray_wm
+
+    mask = (detected_mask * 255).astype(np.uint8)
+    if mask.any():
+        try:
+            import cv2
+            clean_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, clean_k)
+            dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            mask = cv2.dilate(mask, dilate_k, iterations=1)
+        except Exception:
+            pass
+
+    return mask
+
+
+def inpaint_image_with_lama(image_rgb: np.ndarray, mask: np.ndarray, session) -> np.ndarray:
+    if not mask.any():
+        return image_rgb
+
+    import cv2
+
+    img_h, img_w = image_rgb.shape[:2]
+    result = image_rgb.copy()
+
+    # Cluster nearby strokes/characters into cohesive watermark regions
+    close_kw = max(31, int(img_w * 0.03))
+    close_kh = max(25, int(img_h * 0.02))
+    close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (close_kw, close_kh))
+    clustered_mask = cv2.morphologyEx((mask > 0).astype(np.uint8), cv2.MORPH_CLOSE, close_kernel)
+
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(clustered_mask, connectivity=8)
+    boxes = []
+    for i in range(1, num_labels):
+        area = stats[i, cv2.CC_STAT_AREA]
+        if area < 8:
+            continue
+        x = stats[i, cv2.CC_STAT_LEFT]
+        y = stats[i, cv2.CC_STAT_TOP]
+        w = stats[i, cv2.CC_STAT_WIDTH]
+        h = stats[i, cv2.CC_STAT_HEIGHT]
+        boxes.append([x, y, x + w, y + h])
+
+    if not boxes:
+        return image_rgb
+
+    merged = boxes
+
+    inps = session.get_inputs()
+    img_name = [i.name for i in inps if i.shape[1] == 3][0]
+    mask_name = [i.name for i in inps if i.shape[1] == 1][0]
+    out_name = session.get_outputs()[0].name
+
+    def inpaint_roi(crop_img, crop_mask):
+        cw, ch = crop_img.shape[1], crop_img.shape[0]
+        in_img = cv2.resize(crop_img, (512, 512), interpolation=cv2.INTER_LINEAR)
+        in_mask = cv2.resize(crop_mask, (512, 512), interpolation=cv2.INTER_NEAREST)
+        in_mask = (in_mask > 128).astype(np.float32)[None, None, ...]
+        in_img = (in_img.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
+
+        out = session.run([out_name], {img_name: in_img, mask_name: in_mask})[0]
+        out_img = np.clip(out[0].transpose(1, 2, 0), 0, 255).astype(np.uint8)
+        restored = cv2.resize(out_img, (cw, ch), interpolation=cv2.INTER_LINEAR)
+
+        ksize = 5 if min(cw, ch) > 20 else 3
+        alpha = cv2.GaussianBlur(crop_mask.astype(np.float32), (ksize, ksize), 0) / 255.0
+        alpha = alpha[:, :, None]
+        return (crop_img * (1.0 - alpha) + restored * alpha).astype(np.uint8)
+
+    total_mask_pixels = (mask > 0).sum()
+    if len(merged) > 15 or total_mask_pixels > (img_h * img_w * 0.3):
+        tile_size = 512
+        stride = 384
+        for y in range(0, img_h, stride):
+            for x in range(0, img_w, stride):
+                x1 = min(x + tile_size, img_w)
+                y1 = min(y + tile_size, img_h)
+                x0 = max(0, x1 - tile_size)
+                y0 = max(0, y1 - tile_size)
+                tile_mask = mask[y0:y1, x0:x1]
+                if not tile_mask.any():
+                    continue
+                tile_img = result[y0:y1, x0:x1]
+                result[y0:y1, x0:x1] = inpaint_roi(tile_img, tile_mask)
+        return result
+
+    for x0, y0, x1, y1 in merged:
+        bw = x1 - x0
+        bh = y1 - y0
+        pad_x = max(32, int(bw * 0.35))
+        pad_y = max(32, int(bh * 0.35))
+        cx0 = max(0, x0 - pad_x)
+        cy0 = max(0, y0 - pad_y)
+        cx1 = min(img_w, x1 + pad_x)
+        cy1 = min(img_h, y1 + pad_y)
+
+        crop_img = result[cy0:cy1, cx0:cx1]
+        crop_mask = mask[cy0:cy1, cx0:cx1]
+        if not crop_mask.any():
+            continue
+        result[cy0:cy1, cx0:cx1] = inpaint_roi(crop_img, crop_mask)
+
+    return result
+
+
 def hard_watermark_options(options: dict):
     preset_name = options.get("hardWatermarkPreset") or "standard"
     preset = HARD_WATERMARK_PRESETS.get(preset_name, HARD_WATERMARK_PRESETS["standard"])
@@ -2816,6 +3099,8 @@ def hard_watermark_options(options: dict):
         except (KeyError, TypeError, ValueError):
             continue
 
+    ai_enabled = bool(options.get("hardWatermarkAiEnabled", False))
+
     return {
         "min_rgb": int(preset["min_rgb"]),
         "max_rgb": int(preset["max_rgb"]),
@@ -2826,52 +3111,167 @@ def hard_watermark_options(options: dict):
             options.get("hardWatermarkQuality") or "balanced",
             HARD_WATERMARK_DPI_PRESETS["balanced"],
         ),
+        "ai_enabled": ai_enabled,
+        "ai_mode": options.get("hardWatermarkAiMode", "brush"),
+        "ai_auto_target": options.get("hardWatermarkAiAutoTarget", "all"),
+        "ai_auto_sensitivity": options.get("hardWatermarkAiAutoSensitivity", "standard"),
+        "levels_enabled": bool(options.get("hardWatermarkLevelsEnabled", False if ai_enabled else True)),
+        "brush_strokes": options.get("hardWatermarkBrushStrokes") or [],
+        "brush_scope": options.get("hardWatermarkBrushScope", "allPages"),
+        "lama_model_path": options.get("lamaModelPath"),
     }
 
 
-def clean_hard_watermark_pixels(pixmap, cleanup_options: dict) -> tuple[object, int]:
-    min_rgb = cleanup_options["min_rgb"]
-    max_rgb = cleanup_options["max_rgb"]
-    neutral_tolerance = cleanup_options["neutral_tolerance"]
-    pixels = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(-1, 3).copy()
-    picked_colors = cleanup_options["picked_colors"]
-    picked_tolerance = cleanup_options["picked_color_tolerance"]
-    if picked_colors:
-        packed = (
-            (pixels[:, 0].astype(np.uint32) << 16)
-            | (pixels[:, 1].astype(np.uint32) << 8)
-            | pixels[:, 2].astype(np.uint32)
-        )
-        unique_packed, inverse = np.unique(packed, return_inverse=True)
-        unique_pixels = np.column_stack((
-            (unique_packed >> 16) & 255,
-            (unique_packed >> 8) & 255,
-            unique_packed & 255,
-        )).astype(np.int16)
-        color_values = np.asarray(picked_colors, dtype=np.int16)
-        squared_limit = (picked_tolerance * 1.5) ** 2
-        difference = unique_pixels[:, None, :] - color_values[None, :, :]
-        unique_matches = (
-            (np.abs(difference).max(axis=2) <= picked_tolerance)
-            & ((difference.astype(np.int32) ** 2).sum(axis=2) <= squared_limit)
-        ).any(axis=1)
-        matches = unique_matches[inverse]
-        pixels[matches] = 255
-        removed = int(matches.sum())
-    else:
-        brightest = pixels.max(axis=1)
-        darkest = pixels.min(axis=1)
-        chroma = brightest - darkest
-        neutral_mask = (
-            (darkest >= min_rgb)
-            & (brightest <= max_rgb)
-            & (chroma <= neutral_tolerance)
-        )
-        pixels[neutral_mask] = 255
-        removed = int(neutral_mask.sum())
+def parse_page_numbers_spec(spec) -> set[int]:
+    """Parses a 1-based page list or range string (e.g. '1, 3-5') into 0-based page indices."""
+    pages = set()
+    if not spec:
+        return pages
+    if isinstance(spec, (list, tuple, set)):
+        for item in spec:
+            try:
+                num = int(item)
+                if num >= 1:
+                    pages.add(num - 1)
+            except (TypeError, ValueError):
+                continue
+        return pages
+    if isinstance(spec, str):
+        tokens = re.split(r"[,，、;\s]+", spec.strip())
+        for token in tokens:
+            if not token:
+                continue
+            range_match = re.match(r"^(\d+)\s*[-~～]\s*(\d+)$", token)
+            if range_match:
+                start = int(range_match.group(1))
+                end = int(range_match.group(2))
+                if start > end:
+                    start, end = end, start
+                for num in range(max(1, start), min(end, 100000) + 1):
+                    pages.add(num - 1)
+            elif token.isdigit():
+                num = int(token)
+                if num >= 1:
+                    pages.add(num - 1)
+    return pages
 
-    cleaned = fitz.Pixmap(fitz.csRGB, pixmap.width, pixmap.height, pixels.tobytes(), False)
-    return cleaned, removed
+
+def resolve_hard_watermark_skip_pages(options: dict, source_file_path: str = None) -> set[int]:
+    """Resolves 0-based page indices to skip during hard watermark removal."""
+    if not options:
+        return set()
+    skip_pages = parse_page_numbers_spec(options.get("hardWatermarkSkipPages"))
+    by_file = options.get("hardWatermarkSkipPagesByFile")
+    if isinstance(by_file, dict) and source_file_path:
+        if source_file_path in by_file:
+            skip_pages |= parse_page_numbers_spec(by_file.get(source_file_path))
+        else:
+            norm_target = os.path.normcase(os.path.abspath(source_file_path))
+            for key, val in by_file.items():
+                if key and os.path.normcase(os.path.abspath(str(key))) == norm_target:
+                    skip_pages |= parse_page_numbers_spec(val)
+                    break
+    return skip_pages
+
+
+def match_picked_colors_mask(pixels_img: np.ndarray, picked_colors: list, picked_tolerance: int) -> np.ndarray:
+    """Returns a boolean (H, W) mask matching any of the sampled watermark colors."""
+    height, width = pixels_img.shape[:2]
+    flat_pixels = pixels_img.reshape(-1, 3)
+    packed = (
+        (flat_pixels[:, 0].astype(np.uint32) << 16)
+        | (flat_pixels[:, 1].astype(np.uint32) << 8)
+        | flat_pixels[:, 2].astype(np.uint32)
+    )
+    unique_packed, inverse = np.unique(packed, return_inverse=True)
+    unique_pixels = np.column_stack((
+        (unique_packed >> 16) & 255,
+        (unique_packed >> 8) & 255,
+        unique_packed & 255,
+    )).astype(np.int16)
+    color_values = np.asarray(picked_colors, dtype=np.int16)
+    squared_limit = (picked_tolerance * 1.5) ** 2
+    difference = unique_pixels[:, None, :] - color_values[None, :, :]
+    unique_matches = (
+        (np.abs(difference).max(axis=2) <= picked_tolerance)
+        & ((difference.astype(np.int32) ** 2).sum(axis=2) <= squared_limit)
+    ).any(axis=1)
+    return unique_matches[inverse].reshape((height, width))
+
+
+def match_neutral_watermark_mask(pixels_img: np.ndarray, min_rgb: int, max_rgb: int, neutral_tolerance: int) -> np.ndarray:
+    """Returns a boolean (H, W) mask matching light neutral gray watermark pixels."""
+    brightest = pixels_img.max(axis=2)
+    darkest = pixels_img.min(axis=2)
+    chroma = brightest - darkest
+    return (
+        (darkest >= min_rgb)
+        & (brightest <= max_rgb)
+        & (chroma <= neutral_tolerance)
+    )
+
+
+def clean_hard_watermark_pixels(
+    pixmap,
+    cleanup_options: dict,
+    page_index: int = 0,
+    stats_out: dict = None,
+) -> tuple[object, int]:
+    width = pixmap.width
+    height = pixmap.height
+    pixels_img = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape((height, width, 3)).copy()
+
+    ai_enabled = bool(cleanup_options.get("ai_enabled"))
+    levels_enabled = bool(cleanup_options.get("levels_enabled", False if ai_enabled else True))
+    ai_mode = cleanup_options.get("ai_mode", "brush")
+
+    total_removed = 0
+
+    if ai_enabled:
+        session, model_path = get_lama_session(cleanup_options.get("lama_model_path"))
+        if session is None:
+            raise RuntimeError("未检测到有效的 LaMa AI 模型文件，请先下载模型或在高级设置中指定本地 .onnx 模型")
+
+        target_mask = np.zeros((height, width), dtype=np.uint8)
+
+        if ai_mode in ("auto", "both"):
+            auto_mask = generate_auto_watermark_mask(pixels_img, cleanup_options)
+            if auto_mask.any():
+                target_mask = np.bitwise_or(target_mask, auto_mask)
+
+        if ai_mode in ("brush", "both"):
+            brush_mask = render_brush_strokes_to_mask(
+                cleanup_options.get("brush_strokes") or [],
+                width,
+                height,
+                page_index,
+                cleanup_options.get("brush_scope", "allPages"),
+            )
+            if brush_mask.any():
+                target_mask = np.bitwise_or(target_mask, brush_mask)
+
+        if target_mask.any():
+            pixels_img = inpaint_image_with_lama(pixels_img, target_mask, session)
+            total_removed += int((target_mask > 0).sum())
+
+    if levels_enabled:
+        min_rgb = cleanup_options["min_rgb"]
+        max_rgb = cleanup_options["max_rgb"]
+        neutral_tolerance = cleanup_options["neutral_tolerance"]
+        picked_colors = cleanup_options["picked_colors"]
+        picked_tolerance = cleanup_options["picked_color_tolerance"]
+
+        if picked_colors:
+            matches = match_picked_colors_mask(pixels_img, picked_colors, picked_tolerance)
+            pixels_img[matches] = 255
+            total_removed += int(matches.sum())
+        else:
+            neutral_mask = match_neutral_watermark_mask(pixels_img, min_rgb, max_rgb, neutral_tolerance)
+            pixels_img[neutral_mask] = 255
+            total_removed += int(neutral_mask.sum())
+
+    cleaned = fitz.Pixmap(fitz.csRGB, width, height, pixels_img.tobytes(), False)
+    return cleaned, total_removed
 
 
 PDF_PREVIEW_BASE_SCALE = 2.0
@@ -2914,6 +3314,514 @@ def check_pdf_password(input_path: str, password: str):
         }
     finally:
         document.close()
+
+
+# ---------------------------------------------------------------------------
+# 找回 PDF 打开密码
+#
+# 完全复用已打包的 pypdf / cryptography：pypdf 的 Encryption 校验器内部已实现
+# RC4 40/128、AES-128、AES-256（R2~R6）的口令校验，底层哈希与 AES 走标准库
+# hashlib 和 cryptography 的 OpenSSL 后端。这里只解析一次 PDF，之后每个候选
+# 口令仅跑一次密钥校验，不重复解析文档、不解密页面内容，也不引入新依赖。
+# ---------------------------------------------------------------------------
+
+RECOVERY_CHARSETS = {
+    "digits": "0123456789",
+    "lower": "abcdefghijklmnopqrstuvwxyz",
+    "upper": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "letters": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "alnum": "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+}
+
+# 内置常用字典全部按规则在运行时生成：不落地字典文件、不增加安装包体积，
+# 也不包含任何第三方泄露的明文密码库（仅为常识性的弱口令/日期模式）。
+# 前端 BUILTIN_DICTIONARY_OPTIONS 的 value 必须与这里的 key 保持一致。
+COMMON_WEAK_PASSWORDS = """
+000000
+00000000
+111111
+11111111
+111222
+112233
+121212
+123123
+123321
+123456
+1234567
+12345678
+123456789
+1234567890
+12341234
+1234qwer
+123qwe
+131452
+1314520
+147258
+159357
+1q2w3e
+1q2w3e4r
+1qaz2wsx
+201314
+222222
+258369
+333333
+444444
+5201314
+520520
+555555
+654321
+666666
+666888
+777777
+789456
+888888
+88888888
+999999
+987654
+987654321
+a123456
+a1234567
+a12345678
+abc123
+abc123456
+abc@123
+abcd1234
+admin
+admin123
+asdf1234
+asdfgh
+asdasd
+password
+password1
+password123
+passwd
+qazwsx
+qwe123
+qwer1234
+qwerty
+qwertyuiop
+root
+test123
+test1234
+welcome
+welcome1
+iloveyou
+letmein
+monkey
+dragon
+sunshine
+princess
+football
+baseball
+trustno1
+superman
+batman
+123abc
+Aa123456
+Aa123456789
+aA123456
+P@ssw0rd
+woaini
+woaini1314
+nihao123
+111111a
+000000a
+123456a
+123456aa
+888666
+666999
+100000
+200000
+300000
+900000
+010101
+101010
+100861
+112358
+123654
+456123
+456789
+567890
+789012
+987321
+963852
+852963
+741852
+159753
+"""
+
+
+def _builtin_common_weak():
+    seen = set()
+    for line in COMMON_WEAK_PASSWORDS.splitlines():
+        candidate = line.strip()
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            yield candidate
+
+
+def _builtin_digits6():
+    for value in range(1_000_000):
+        yield f"{value:06d}"
+
+
+def _builtin_birthdays():
+    for year in range(1950, 2011):
+        leap = (year % 4 == 0 and year % 100 != 0) or year % 400 == 0
+        month_days = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        for month, days in enumerate(month_days, 1):
+            for day in range(1, days + 1):
+                yield f"{year:04d}{month:02d}{day:02d}"
+                yield f"{year % 100:02d}{month:02d}{day:02d}"
+
+
+def _builtin_birthday_size() -> int:
+    total = 0
+    for year in range(1950, 2011):
+        leap = (year % 4 == 0 and year % 100 != 0) or year % 400 == 0
+        month_days = (31, 29 if leap else 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+        total += sum(month_days) * 2
+    return total
+
+
+BUILTIN_DICTIONARY_SPECS = {
+    "common-weak": {
+        "label": "常见弱口令",
+        "size": len({line.strip() for line in COMMON_WEAK_PASSWORDS.splitlines() if line.strip()}),
+        "generate": _builtin_common_weak,
+    },
+    "digits6": {"label": "6 位纯数字", "size": 1_000_000, "generate": _builtin_digits6},
+    "birthday": {"label": "常见生日日期", "size": _builtin_birthday_size(), "generate": _builtin_birthdays},
+}
+
+
+def builtin_dictionary_size(key: str) -> int:
+    """返回内置字典的候选条数，用于进度条预计总数。"""
+    spec = BUILTIN_DICTIONARY_SPECS.get(key or "")
+    return spec["size"] if spec else 0
+
+
+# 子进程内按文件路径缓存校验器，避免每批候选都重新打开 PDF。
+_RECOVERY_ENCRYPTION_CACHE: dict = {}
+
+
+def _recovery_int(value, default: int, low: int, high: int) -> int:
+    try:
+        return max(low, min(high, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def recommended_recovery_workers() -> int:
+    """密码校验默认并行数：逻辑核心数减 1，留 1 核给系统与界面，最少 1 核。"""
+    return max(1, (os.cpu_count() or 1) - 1)
+
+
+def recovery_encryption(file_path: str):
+    """构造（或复用）PDF 加密校验器；未加密文档返回 None。"""
+    cached = _RECOVERY_ENCRYPTION_CACHE.get(file_path)
+    if cached is not None:
+        return cached
+    reader = PdfReader(file_path)
+    if not reader.is_encrypted:
+        return None
+    encryption = getattr(reader, "_encryption", None)
+    if encryption is None:
+        from pypdf._encryption import Encryption
+
+        entry = reader.trailer["/Encrypt"].get_object()
+        first_id_entry = b""
+        try:
+            first_id_entry = reader.trailer["/ID"][0].original_bytes
+        except Exception:
+            pass
+        encryption = Encryption.read(entry, first_id_entry)
+    _RECOVERY_ENCRYPTION_CACHE[file_path] = encryption
+    return encryption
+
+
+def describe_pdf_encryption(file_path: str) -> dict:
+    encryption = recovery_encryption(file_path)
+    if encryption is None:
+        return {"encrypted": False, "V": 0, "R": 0, "algorithm": "未加密"}
+    version = int(getattr(encryption, "V", 0) or 0)
+    revision = int(getattr(encryption, "R", 0) or 0)
+    if revision >= 5:
+        algorithm = "AES-256 (R5/R6)"
+    elif version >= 4:
+        algorithm = "AES-128 / RC4-128 (R4)"
+    else:
+        algorithm = "RC4 40/128 位 (R2/R3)"
+    return {"encrypted": True, "V": version, "R": revision, "algorithm": algorithm}
+
+
+def _recovery_brute_config(options: dict) -> dict:
+    charset_key = str(options.get("recoverCharset") or "digits")
+    if charset_key == "custom":
+        charset = str(options.get("recoverCustomCharset") or "")
+    else:
+        charset = RECOVERY_CHARSETS.get(charset_key, RECOVERY_CHARSETS["digits"])
+    charset = "".join(dict.fromkeys(charset))
+    low = _recovery_int(options.get("recoverMinLength"), 1, 1, 12)
+    high = _recovery_int(options.get("recoverMaxLength"), low, 1, 12)
+    if high < low:
+        high = low
+    return {
+        "charset": charset,
+        "minLength": low,
+        "maxLength": high,
+        "prefix": str(options.get("recoverPrefix") or ""),
+        "suffix": str(options.get("recoverSuffix") or ""),
+    }
+
+
+def _recovery_verify_batch(task):
+    """子进程入口：校验一批候选口令，命中时返回 (口令, 类型)。"""
+    from pypdf._encryption import PasswordType
+
+    file_path, batch = task
+    encryption = recovery_encryption(file_path)
+    if encryption is None:
+        return None
+    for candidate in batch:
+        try:
+            result = encryption.verify(candidate)
+        except Exception:
+            continue
+        if result != PasswordType.NOT_DECRYPTED:
+            kind = "owner" if result == PasswordType.OWNER_PASSWORD else "user"
+            return (candidate, kind)
+    return None
+
+
+def recovery_candidates(options: dict):
+    """按「手动候选 → 内置字典 → 外部字典 → 穷举」顺序产出候选口令。"""
+    seen = set()
+    for line in str(options.get("recoverManualCandidates") or "").splitlines():
+        candidate = line.rstrip("\r\n")
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            yield candidate
+
+    builtin_key = str(options.get("recoverBuiltinDictionary") or "")
+    builtin_spec = BUILTIN_DICTIONARY_SPECS.get(builtin_key)
+    if builtin_spec:
+        # 内置字典自身无重复，跳过 seen 以免百万级候选占用大量内存。
+        for candidate in builtin_spec["generate"]():
+            if candidate:
+                yield candidate
+
+    dictionary_path = str(options.get("recoverDictionaryPath") or "")
+    if dictionary_path and os.path.isfile(dictionary_path):
+        with open(dictionary_path, "r", encoding="utf-8", errors="ignore") as handle:
+            for line in handle:
+                candidate = line.rstrip("\r\n")
+                if candidate and candidate not in seen:
+                    seen.add(candidate)
+                    yield candidate
+
+    if not options.get("recoverBruteEnabled"):
+        return
+    config = _recovery_brute_config(options)
+    charset = config["charset"]
+    if not charset:
+        return
+    for length in range(config["minLength"], config["maxLength"] + 1):
+        for combo in itertools.product(charset, repeat=length):
+            # 穷举结果本身不重复，不写入 seen 以免大字典占用内存。
+            yield config["prefix"] + "".join(combo) + config["suffix"]
+
+
+def _recovery_dictionary_lines(path: str) -> int:
+    if not path or not os.path.isfile(path):
+        return 0
+    try:
+        with open(path, "rb") as handle:
+            return sum(1 for line in handle if line.strip())
+    except Exception:
+        return 0
+
+
+def _recovery_batches(candidates, batch_size: int):
+    batch = []
+    for candidate in candidates:
+        batch.append(candidate)
+        if len(batch) >= batch_size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def estimate_recovery_candidates(options: dict, max_candidates: int) -> int:
+    manual_count = len([
+        line for line in str(options.get("recoverManualCandidates") or "").splitlines() if line
+    ])
+    dictionary_count = _recovery_dictionary_lines(str(options.get("recoverDictionaryPath") or ""))
+    builtin_count = builtin_dictionary_size(str(options.get("recoverBuiltinDictionary") or ""))
+    brute_count = 0
+    if options.get("recoverBruteEnabled"):
+        config = _recovery_brute_config(options)
+        size = len(config["charset"])
+        if size:
+            brute_count = sum(
+                size ** length
+                for length in range(config["minLength"], config["maxLength"] + 1)
+            )
+    return max(1, min(max_candidates, manual_count + builtin_count + dictionary_count + brute_count))
+
+
+def recover_pdf_password(file_path: str, options: dict, progress_callback=None) -> dict:
+    """在用户自备候选口令范围内找回 PDF 打开密码。"""
+    options = options or {}
+    started = time.perf_counter()
+    if not os.path.isfile(file_path):
+        raise RuntimeError("文件不存在")
+
+    encryption_info = describe_pdf_encryption(file_path)
+    if not encryption_info["encrypted"]:
+        return {
+            "ok": True,
+            "found": True,
+            "password": "",
+            "passwordType": "none",
+            "reason": "not-encrypted",
+            "tried": 0,
+            "elapsed": 0.0,
+            "speed": 0.0,
+            "encryption": encryption_info,
+        }
+
+    max_candidates = _recovery_int(options.get("recoverMaxCandidates"), 2_000_000, 1, 20_000_000)
+    time_limit = _recovery_int(options.get("recoverTimeLimitSeconds"), 900, 1, 86400)
+    cpu_count = max(1, os.cpu_count() or 1)
+    workers = _recovery_int(
+        options.get("recoverWorkers"), recommended_recovery_workers(), 1, cpu_count
+    )
+    batch_size = 200 if workers > 1 else 100
+    estimated = estimate_recovery_candidates(options, max_candidates)
+
+    tried = 0
+    found = None
+    reason = "exhausted"
+    batches = _recovery_batches(recovery_candidates(options), batch_size)
+
+    def emit(current: str = "") -> None:
+        if not progress_callback:
+            return
+        elapsed = time.perf_counter() - started
+        progress_callback({
+            "file": file_path,
+            "status": "processing",
+            "index": 0,
+            "total": 1,
+            "recover": {
+                "tried": tried,
+                "total": estimated,
+                "speed": round(tried / elapsed, 1) if elapsed > 0 else 0.0,
+                "elapsed": round(elapsed, 1),
+                "current": current,
+                "workers": workers,
+            },
+        })
+
+    def run_serial() -> None:
+        nonlocal tried, found, reason
+        from pypdf._encryption import PasswordType
+
+        encryption = recovery_encryption(file_path)
+        emit("")
+        for batch in batches:
+            for candidate in batch:
+                if tried >= max_candidates:
+                    reason = "limit"
+                    return
+                tried += 1
+                try:
+                    result = encryption.verify(candidate)
+                except Exception:
+                    continue
+                if result != PasswordType.NOT_DECRYPTED:
+                    found = (
+                        candidate,
+                        "owner" if result == PasswordType.OWNER_PASSWORD else "user",
+                    )
+                    return
+            emit(batch[-1] if batch else "")
+            if time.perf_counter() - started >= time_limit:
+                reason = "timeout"
+                return
+
+    def run_parallel() -> None:
+        nonlocal tried, found, reason
+        pool = ProcessPoolExecutor(max_workers=workers)
+        stop_early = False
+        try:
+            pending = {}
+            exhausted = False
+            while True:
+                while not exhausted and len(pending) < workers * 2:
+                    try:
+                        batch = next(batches)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    if tried + sum(pending.values()) + len(batch) > max_candidates:
+                        exhausted = True
+                        reason = "limit"
+                        break
+                    future = pool.submit(_recovery_verify_batch, (file_path, batch))
+                    pending[future] = len(batch)
+                if not pending:
+                    break
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                hit = None
+                for future in done:
+                    tried += pending.pop(future)
+                    try:
+                        candidate_hit = future.result()
+                    except Exception:
+                        candidate_hit = None
+                    if candidate_hit and not hit:
+                        hit = candidate_hit
+                if hit:
+                    found = hit
+                    stop_early = True
+                    break
+                emit("")
+                if time.perf_counter() - started >= time_limit:
+                    reason = "timeout"
+                    stop_early = True
+                    break
+        finally:
+            pool.shutdown(wait=not stop_early, cancel_futures=stop_early)
+
+    if workers > 1:
+        try:
+            run_parallel()
+        except Exception:
+            # 某些打包/受限环境下多进程不可用，退回单进程保证功能始终可用。
+            tried = 0
+            found = None
+            reason = "exhausted"
+            batches = _recovery_batches(recovery_candidates(options), batch_size)
+            run_serial()
+    else:
+        run_serial()
+
+    elapsed = round(time.perf_counter() - started, 2)
+    emit("")
+    return {
+        "ok": True,
+        "found": bool(found),
+        "password": found[0] if found else "",
+        "passwordType": found[1] if found else "",
+        "reason": "found" if found else reason,
+        "tried": tried,
+        "elapsed": elapsed,
+        "speed": round(tried / elapsed, 1) if elapsed > 0 else 0.0,
+        "encryption": encryption_info,
+    }
 
 
 def source_password_for_file(options: dict, file_path: str) -> str:
@@ -3565,7 +4473,7 @@ def render_and_clean_hard_watermark_page(input_path: str, password: str, page_in
             scale = cleanup_options["dpi"] / 72
             matrix = fitz.Matrix(scale, scale)
         pixmap = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
-        cleaned, page_removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options)
+        cleaned, page_removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options, page_index=page_index)
         png_bytes = cleaned.tobytes("png")
         return page_index, page_width, page_height, png_bytes, page_removed_pixels, is_native
     finally:
@@ -3612,7 +4520,14 @@ def remove_annotations_job(file_path: str, output_path: str, password: str, opti
     return Result(file_path, True, output_path, message).__dict__
 
 
-def remove_hard_watermark(input_path: str, output_path: str, password: str, options: dict, page_progress=None):
+def remove_hard_watermark(
+    input_path: str,
+    output_path: str,
+    password: str,
+    options: dict,
+    page_progress=None,
+    source_file_path: str = None,
+):
     source = fitz.open(input_path)
     if source.needs_pass:
         if not source.authenticate(password or ""):
@@ -3621,18 +4536,32 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
 
     cleanup_options = hard_watermark_options(options)
     total_pages = source.page_count
+    skip_pages = {
+        p for p in resolve_hard_watermark_skip_pages(options, source_file_path or input_path)
+        if 0 <= p < total_pages
+    }
+    if total_pages > 0 and len(skip_pages) >= total_pages:
+        source.close()
+        raise RuntimeError("所有页面均已设为跳过处理，未清理硬水印")
+
     source_metadata = dict(source.metadata) if source.metadata else None
     source.close()
 
     removed_pixels = 0
     native_resolution_pages = 0
+    processed_pages = total_pages - len(skip_pages)
     output = fitz.open()
 
-    if total_pages > 1 and DEFAULT_CONCURRENCY > 1:
-        max_workers = min(DEFAULT_CONCURRENCY, total_pages)
+    if processed_pages > 1 and DEFAULT_CONCURRENCY > 1 and not cleanup_options.get("ai_enabled"):
+        max_workers = min(DEFAULT_CONCURRENCY, processed_pages)
         futures = {}
+        done_count = len(skip_pages)
+        if page_progress and done_count > 0:
+            page_progress(done_count, total_pages)
         with ProcessPoolExecutor(max_workers=max_workers) as executor:
             for p_idx in range(total_pages):
+                if p_idx in skip_pages:
+                    continue
                 fut = executor.submit(
                     render_and_clean_hard_watermark_page,
                     input_path,
@@ -3643,7 +4572,6 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
                 futures[fut] = p_idx
 
             page_results = {}
-            done_count = 0
             for fut in futures:
                 p_idx, width, height, png_bytes, page_removed, is_native = fut.result()
                 page_results[p_idx] = (width, height, png_bytes, page_removed, is_native)
@@ -3651,13 +4579,23 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
                 if page_progress:
                     page_progress(done_count, total_pages)
 
-        for p_idx in range(total_pages):
-            width, height, png_bytes, page_removed, is_native = page_results[p_idx]
-            removed_pixels += page_removed
-            if is_native:
-                native_resolution_pages += 1
-            target_page = output.new_page(width=width, height=height)
-            target_page.insert_image(target_page.rect, stream=png_bytes)
+        source = fitz.open(input_path) if skip_pages else None
+        if source is not None and source.needs_pass and password:
+            source.authenticate(password)
+        try:
+            for p_idx in range(total_pages):
+                if p_idx in skip_pages:
+                    output.insert_pdf(source, from_page=p_idx, to_page=p_idx)
+                    continue
+                width, height, png_bytes, page_removed, is_native = page_results[p_idx]
+                removed_pixels += page_removed
+                if is_native:
+                    native_resolution_pages += 1
+                target_page = output.new_page(width=width, height=height)
+                target_page.insert_image(target_page.rect, stream=png_bytes)
+        finally:
+            if source is not None:
+                source.close()
     else:
         source = fitz.open(input_path)
         if source.needs_pass and password:
@@ -3665,13 +4603,19 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
         scale = cleanup_options["dpi"] / 72
         fallback_matrix = fitz.Matrix(scale, scale)
         for page_number, page in enumerate(source, start=1):
+            p_idx = page_number - 1
+            if p_idx in skip_pages:
+                output.insert_pdf(source, from_page=p_idx, to_page=p_idx)
+                if page_progress:
+                    page_progress(page_number, total_pages)
+                continue
             matrix = native_scan_page_matrix(page)
             if matrix is None:
                 matrix = fallback_matrix
             else:
                 native_resolution_pages += 1
             pixmap = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
-            cleaned, page_removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options)
+            cleaned, page_removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options, page_index=p_idx)
             removed_pixels += page_removed_pixels
             target_page = output.new_page(width=page.rect.width, height=page.rect.height)
             target_page.insert_image(target_page.rect, pixmap=cleaned)
@@ -3690,7 +4634,7 @@ def remove_hard_watermark(input_path: str, output_path: str, password: str, opti
 
     output.save(output_path, garbage=4, deflate=True)
     output.close()
-    return native_resolution_pages, total_pages - native_resolution_pages, cleanup_options["dpi"]
+    return native_resolution_pages, max(0, processed_pages - native_resolution_pages), cleanup_options["dpi"]
 
 
 def inspect_pdf_edit_lock(document: fitz.Document, input_path: str = None, password: str = None) -> dict:
@@ -3897,6 +4841,29 @@ def inspect_pdf_edit_lock(document: fitz.Document, input_path: str = None, passw
         }
 
 
+def format_hard_watermark_preview_info(
+    cleanup_options: dict,
+    removed_pixels: int,
+    hw_stats: dict,
+    is_pipeline: bool = False,
+) -> str:
+    prefix = "硬水印：" if is_pipeline else ""
+    ai_enabled = bool(cleanup_options.get("ai_enabled"))
+    levels_enabled = bool(cleanup_options.get("levels_enabled"))
+
+    if ai_enabled:
+        msg = f"{prefix}已使用 LaMa 深度学习 AI 修复 {removed_pixels:,} 个水印像素"
+        if levels_enabled:
+            msg += "（联合色阶差去除模式）"
+        return msg
+
+    if removed_pixels > 0:
+        return f"{prefix}已识别并清理 {removed_pixels:,} 个硬水印像素"
+    if is_pipeline:
+        return ""
+    return "未检测到符合设定阈值的浅色硬水印像素（若水印较深或为彩色，请框选区域分析色阶或开启 LaMa AI 修复）"
+
+
 def render_pdf_preview_effect_pipeline(input_path: str, password: str, page_number: int, active_modes: list[str], options: dict):
     document = fitz.open(input_path)
     try:
@@ -4029,16 +4996,34 @@ def render_pdf_preview_effect_pipeline(input_path: str, password: str, page_numb
 
         target_page = document[selected_page]
         cleanup_options = hard_watermark_options(options) if "hardWatermark" in active_modes else None
+        skipped_hard_watermark = False
         if "hardWatermark" in active_modes:
+            skip_pages = resolve_hard_watermark_skip_pages(options, input_path)
             scale = cleanup_options["dpi"] / 72
             fallback_matrix = fitz.Matrix(scale, scale)
             matrix = native_scan_page_matrix(target_page) or fallback_matrix
             pixmap = target_page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
-            cleaned, removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options)
-            pixmap = cleaned
             render_scale = matrix.a
-            if removed_pixels > 0:
-                info_parts.append(f"硬水印：已清理 {removed_pixels:,} 个硬水印像素")
+            if selected_page in skip_pages:
+                skipped_hard_watermark = True
+                info_parts.append(f"硬水印：第 {selected_page + 1} 页已设为跳过处理（保留原页）")
+            else:
+                hw_stats = {}
+                cleaned, removed_pixels = clean_hard_watermark_pixels(
+                    pixmap,
+                    cleanup_options,
+                    page_index=selected_page,
+                    stats_out=hw_stats,
+                )
+                pixmap = cleaned
+                hw_info = format_hard_watermark_preview_info(
+                    cleanup_options,
+                    removed_pixels,
+                    hw_stats,
+                    is_pipeline=True,
+                )
+                if hw_info:
+                    info_parts.append(hw_info)
         else:
             page_pixels = target_page.rect.width * target_page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
             render_scale = PDF_PREVIEW_DISPLAY_SCALE
@@ -4059,6 +5044,7 @@ def render_pdf_preview_effect_pipeline(input_path: str, password: str, page_numb
             "width": pixmap.width,
             "height": pixmap.height,
             "renderScale": render_scale,
+            "skipped": skipped_hard_watermark,
             "dataUrl": "data:image/jpeg;base64," + base64.b64encode(preview_image).decode("ascii"),
             "info": combined_info,
             "hasLock": lock_info.get("hasLock") if lock_info else False,
@@ -4126,13 +5112,32 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
         document, page, selected_page = open_pdf_preview_page(input_path, password, page_number)
         try:
             cleanup_options = hard_watermark_options(options)
+            skip_pages = resolve_hard_watermark_skip_pages(options, input_path)
             scale = cleanup_options["dpi"] / 72
             fallback_matrix = fitz.Matrix(scale, scale)
             matrix = native_scan_page_matrix(page) or fallback_matrix
             pixmap = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
-            cleaned, removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options)
+            if selected_page in skip_pages:
+                cleaned = pixmap
+                removed_pixels = 0
+                info = f"第 {selected_page + 1} 页已设为跳过去硬水印（将完整保留原页）"
+                skipped = True
+            else:
+                hw_stats = {}
+                cleaned, removed_pixels = clean_hard_watermark_pixels(
+                    pixmap,
+                    cleanup_options,
+                    page_index=selected_page,
+                    stats_out=hw_stats,
+                )
+                info = format_hard_watermark_preview_info(
+                    cleanup_options,
+                    removed_pixels,
+                    hw_stats,
+                    is_pipeline=False,
+                )
+                skipped = False
             preview_image = cleaned.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
-            info = f"已识别并清理 {removed_pixels:,} 个硬水印像素" if removed_pixels > 0 else "未检测到符合设定阈值的浅色硬水印像素（若水印较深或为彩色，请框选区域分析色阶）"
             return {
                 "ok": True,
                 "page": selected_page,
@@ -4141,6 +5146,7 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
                 "height": cleaned.height,
                 "renderScale": matrix.a,
                 "removedPixels": removed_pixels,
+                "skipped": skipped,
                 "info": info,
                 "dataUrl": "data:image/jpeg;base64," + base64.b64encode(preview_image).decode("ascii"),
             }
@@ -4457,20 +5463,28 @@ def run_pipeline_file_job(
             elif mode == "hardWatermark":
                 try:
                     native_pages, fallback_pages, fallback_dpi = remove_hard_watermark(
-                        current_file, step_output, current_password, options, page_progress
+                        current_file,
+                        step_output,
+                        current_password,
+                        options,
+                        page_progress,
+                        source_file_path=file_path,
                     )
                     current_file = step_output
                     modified_by_any = True
+                    skip_pages_count = len(resolve_hard_watermark_skip_pages(options, file_path))
                     if options.get("hardWatermarkColors"):
                         msg = f"已按 {len(options['hardWatermarkColors'])} 个分析色阶清理硬水印"
                     else:
                         msg = "已清理硬水印"
                     if native_pages:
                         msg += f"（{native_pages} 页保持原图分辨率）"
+                    if skip_pages_count:
+                        msg += f"，已跳过 {skip_pages_count} 页"
                     step_results.append(msg)
                 except RuntimeError as exc:
                     err_msg = str(exc)
-                    if "未发现符合阈值的浅色硬水印像素" in err_msg:
+                    if "未发现符合阈值的浅色硬水印像素" in err_msg or "所有页面均已设为跳过" in err_msg:
                         if not is_multi:
                             raise
                     else:
@@ -4879,12 +5893,22 @@ def run_unlock_batch(files, output_dir, options, progress_callback, input_callba
 
 def run(payload, progress_callback=None, input_callback=None):
     mode = payload.get("mode")
+    if mode == "recover-password":
+        # 找回口令不产生输出文件，也不需要输出目录，故在通用批处理校验之前处理。
+        return recover_pdf_password(
+            payload.get("file") or "",
+            payload.get("options") or {},
+            progress_callback,
+        )
     if mode == "check-password":
         options = payload.get("options") or {}
         return check_pdf_password(
             payload.get("file") or "",
             options.get("sourcePassword", ""),
         )
+    if mode == "encryption-info":
+        info = describe_pdf_encryption(payload.get("file") or "")
+        return {"ok": True, "encryption": info}
     if mode == "preview":
         return render_pdf_preview(
             payload.get("file") or "",
@@ -5030,6 +6054,7 @@ def run(payload, progress_callback=None, input_callback=None):
                     source_password,
                     options,
                     emit_page_progress,
+                    source_file_path=file_path,
                 )
                 if replace_original:
                     os.replace(output, file_path)
@@ -5037,6 +6062,7 @@ def run(payload, progress_callback=None, input_callback=None):
                 else:
                     final_output = output
 
+                skip_pages_count = len(resolve_hard_watermark_skip_pages(options, file_path))
                 if options.get("hardWatermarkColors"):
                     message = f"已按 {len(options['hardWatermarkColors'])} 个分析色阶清理硬水印"
                 else:
@@ -5045,6 +6071,8 @@ def run(payload, progress_callback=None, input_callback=None):
                     message += f"，{native_resolution_pages} 页保持原图分辨率"
                 if fallback_pages:
                     message += f"，{fallback_pages} 页按 {fallback_dpi} DPI 处理"
+                if skip_pages_count:
+                    message += f"，已跳过 {skip_pages_count} 页"
                 results.append(Result(file_path, True, final_output, message).__dict__)
             else:
                 raise RuntimeError("未知处理模式")

@@ -1,4 +1,6 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell, net, clipboard } = require("electron");
+const https = require("https");
+const http = require("http");
 const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
@@ -622,6 +624,22 @@ ipcMain.handle("dialog:select-folder", async () => {
   return result.canceled ? "" : result.filePaths[0];
 });
 
+ipcMain.handle("dialog:select-dictionary", async (event) => {
+  const owner = BrowserWindow.fromWebContents(event.sender);
+  const options = {
+    title: "选择密码字典文件（每行一个候选密码）",
+    properties: ["openFile"],
+    filters: [
+      { name: "文本字典", extensions: ["txt", "dic", "lst", "csv"] },
+      { name: "所有文件", extensions: ["*"] },
+    ],
+  };
+  const result = owner
+    ? await dialog.showOpenDialog(owner, options)
+    : await dialog.showOpenDialog(options);
+  return result.canceled ? "" : result.filePaths[0];
+});
+
 ipcMain.handle("shell:open-path", async (_event, targetPath) => {
   if (targetPath && fs.existsSync(targetPath)) await shell.openPath(targetPath);
 });
@@ -869,7 +887,8 @@ async function runPdfWorker(payload, scope = "pdf", onProgress, onPasswordRequir
     },
   });
 
-  if (scope === "pdf") {
+  if (scope === "pdf" || scope === "pdf-recover") {
+    // 密码找回与批处理都允许通过 cancelCurrentTask 终止，二者不会同时运行。
     currentBatchChild = child;
   }
 
@@ -965,6 +984,11 @@ ipcMain.handle("pdf:check-password", async (_event, payload) => runDaemonWorker(
   options: { sourcePassword: payload?.sourcePassword || "" },
 }, "pdf-check-password"));
 
+ipcMain.handle("pdf:encryption-info", async (_event, file) => runDaemonWorker({
+  mode: "encryption-info",
+  file,
+}, "pdf-encryption-info"));
+
 ipcMain.handle("pdf:preview-region", async (_event, payload) => runDaemonWorker({
   mode: "preview-region",
   file: payload?.file,
@@ -1006,19 +1030,62 @@ ipcMain.handle("pdf:extract-non-primary-images", async (_event, payload) => runD
   },
 }, "pdf-extract-non-primary-images"));
 
-ipcMain.handle("pdf:preview-effect", async (_event, payload) => runDaemonWorker({
-  mode: "preview-effect",
-  file: payload?.file,
-  page: payload?.page,
-  processMode: payload?.processMode,
-  options: {
-    ...(payload?.options || {}),
-    sourcePassword: payload?.sourcePassword || payload?.options?.sourcePassword || "",
+ipcMain.handle("pdf:preview-effect", async (_event, payload) => {
+  const modelInfo = resolveLamaModel(payload?.options?.lamaModelPath);
+  return runDaemonWorker({
+    mode: "preview-effect",
+    file: payload?.file,
+    page: payload?.page,
     processMode: payload?.processMode,
-  },
-}, "pdf-preview-effect"));
+    options: {
+      ...(payload?.options || {}),
+      lamaModelPath: modelInfo.exists ? modelInfo.path : (payload?.options?.lamaModelPath || ""),
+      sourcePassword: payload?.sourcePassword || payload?.options?.sourcePassword || "",
+      processMode: payload?.processMode,
+    },
+  }, "pdf-preview-effect");
+});
 
 ipcMain.handle("pdf:cancel-task", async () => cancelCurrentTask());
+
+// 找回打开密码：不产生导出文件，独立于试用额度；进度走专用事件，避免污染任务列表进度。
+// 未激活版本单次找回最长 300 秒，在此处强制收口，避免仅靠前端限制被绕过。
+const RECOVER_TIME_LIMIT_ACTIVATED = 86400;
+const RECOVER_TIME_LIMIT_TRIAL = 300;
+
+ipcMain.handle("pdf:recover-password", async (_event, payload) => {
+  const file = typeof payload?.file === "string" ? payload.file : "";
+  if (!file) return { ok: false, error: "请先选择需要找回密码的 PDF 文件" };
+  let activated = false;
+  try {
+    const state = await getActivationStateWithBlacklist();
+    activated = Boolean(state?.activated);
+  } catch {
+    activated = false;
+  }
+  const ceiling = activated ? RECOVER_TIME_LIMIT_ACTIVATED : RECOVER_TIME_LIMIT_TRIAL;
+  const requested = Number(payload?.options?.recoverTimeLimitSeconds);
+  const timeLimit = Number.isFinite(requested) && requested > 0 ? requested : ceiling;
+  const options = {
+    ...(payload?.options || {}),
+    recoverTimeLimitSeconds: Math.max(1, Math.min(ceiling, timeLimit)),
+  };
+  return runPdfWorker(
+    {
+      mode: "recover-password",
+      file,
+      options,
+      streamProgress: true,
+    },
+    "pdf-recover",
+    (progress) => {
+      if (!_event.sender.isDestroyed()) _event.sender.send("pdf:recover-progress", progress);
+    },
+    null,
+  );
+});
+
+ipcMain.handle("pdf:cancel-recover", async () => cancelCurrentTask());
 
 ipcMain.handle("pdf:process", async (_event, payload) => {
   await refreshMachineBlacklist();
@@ -1049,9 +1116,17 @@ ipcMain.handle("pdf:process", async (_event, payload) => {
     reservedTrialExports += reservation;
   }
 
+  const modelInfo = resolveLamaModel(payload?.options?.lamaModelPath);
   try {
     const result = await runPdfWorker(
-      { ...payload, streamProgress: true },
+      {
+        ...payload,
+        streamProgress: true,
+        options: {
+          ...(payload?.options || {}),
+          lamaModelPath: modelInfo.exists ? modelInfo.path : (payload?.options?.lamaModelPath || ""),
+        },
+      },
       "pdf",
       (progress) => {
         if (!_event.sender.isDestroyed()) _event.sender.send("pdf:progress", progress);
@@ -1084,3 +1159,274 @@ ipcMain.handle("update:download", async () => {
 ipcMain.handle("update:install", () => {
   return { ok: false, message: "已关闭在线安装更新，请使用更新下载" };
 });
+
+let activeLamaDownload = null;
+
+function getCandidateLamaModelPaths(customPath = "") {
+  const candidates = [];
+  if (customPath && typeof customPath === "string") {
+    candidates.push(customPath);
+  }
+  const userDataDir = app.getPath("userData");
+  candidates.push(
+    path.join(userDataDir, "models", "lama_fp32.onnx"),
+    path.join(userDataDir, "models", "big_lama.onnx"),
+    path.join(userDataDir, "models", "lama.onnx")
+  );
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+    candidates.push(
+      path.join(process.env.LOCALAPPDATA, "PDF Guard Remover", "models", "lama_fp32.onnx"),
+      path.join(process.env.LOCALAPPDATA, "PDF Guard Remover", "models", "big_lama.onnx"),
+      path.join(process.env.LOCALAPPDATA, "PDF Guard Remover", "models", "lama.onnx")
+    );
+  }
+  candidates.push(
+    path.join(__dirname, "../models", "lama_fp32.onnx"),
+    path.join(__dirname, "../models", "big_lama.onnx"),
+    path.join(__dirname, "../models", "lama.onnx")
+  );
+  if (app.isPackaged) {
+    candidates.push(
+      path.join(process.resourcesPath, "models", "lama_fp32.onnx"),
+      path.join(process.resourcesPath, "models", "big_lama.onnx")
+    );
+  }
+  return candidates;
+}
+
+function resolveLamaModel(customPath = "") {
+  const candidates = getCandidateLamaModelPaths(customPath);
+  for (const cPath of candidates) {
+    try {
+      if (fs.existsSync(cPath)) {
+        const stat = fs.statSync(cPath);
+        if (stat.isFile() && stat.size > 50 * 1024 * 1024) {
+          return {
+            exists: true,
+            path: cPath,
+            size: stat.size,
+            filename: path.basename(cPath),
+          };
+        }
+      }
+    } catch {}
+  }
+  const defaultDir = path.join(app.getPath("userData"), "models");
+  return {
+    exists: false,
+    path: path.join(defaultDir, "lama_fp32.onnx"),
+    size: 0,
+    filename: "lama_fp32.onnx",
+    defaultDir,
+  };
+}
+
+function downloadFileWithRedirects(targetUrl, destPath, onProgress, maxRedirects = 6) {
+  return new Promise((resolve, reject) => {
+    function get(currentUrl, depth) {
+      if (depth > maxRedirects) {
+        return reject(new Error("重定向次数过多"));
+      }
+      const client = currentUrl.startsWith("https") ? https : http;
+      const req = client.get(currentUrl, {
+        headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" },
+        timeout: 25000,
+      }, (res) => {
+        if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, currentUrl).href;
+          return get(nextUrl, depth + 1);
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          return reject(new Error(`下载响应失败: HTTP ${res.statusCode}`));
+        }
+
+        const totalBytes = parseInt(res.headers["content-length"] || "0", 10);
+        let downloadedBytes = 0;
+        let lastReport = 0;
+        const startTime = Date.now();
+
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        const tmpPath = `${destPath}.tmp_${Date.now()}`;
+        const fileStream = fs.createWriteStream(tmpPath);
+
+        activeLamaDownload = {
+          cancel: () => {
+            req.destroy();
+            fileStream.destroy();
+            try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+          },
+        };
+
+        res.on("data", (chunk) => {
+          downloadedBytes += chunk.length;
+          fileStream.write(chunk);
+          const now = Date.now();
+          if (now - lastReport >= 250 || downloadedBytes === totalBytes) {
+            lastReport = now;
+            const elapsed = Math.max(0.1, (now - startTime) / 1000);
+            const speedMBs = parseFloat(((downloadedBytes / (1024 * 1024)) / elapsed).toFixed(2));
+            const percent = totalBytes > 0 ? Math.round((downloadedBytes / totalBytes) * 100) : 0;
+            if (onProgress) {
+              onProgress({
+                status: "downloading",
+                percent,
+                downloadedBytes,
+                totalBytes,
+                speedMBs,
+              });
+            }
+          }
+        });
+
+        res.on("end", () => {
+          fileStream.end(async () => {
+            activeLamaDownload = null;
+            try {
+              if (fs.existsSync(destPath)) {
+                try { fs.unlinkSync(destPath); } catch {}
+              }
+              fs.renameSync(tmpPath, destPath);
+              if (onProgress) {
+                onProgress({
+                  status: "completed",
+                  percent: 100,
+                  downloadedBytes,
+                  totalBytes: downloadedBytes,
+                  path: destPath,
+                });
+              }
+              resolve({ ok: true, path: destPath });
+            } catch (err) {
+              reject(err);
+            }
+          });
+        });
+
+        res.on("error", (err) => {
+          fileStream.destroy();
+          try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+          activeLamaDownload = null;
+          reject(err);
+        });
+      });
+
+      req.on("error", (err) => {
+        activeLamaDownload = null;
+        reject(err);
+      });
+      req.on("timeout", () => {
+        req.destroy();
+        activeLamaDownload = null;
+        reject(new Error("网络连接超时"));
+      });
+    }
+    get(targetUrl, 0);
+  });
+}
+
+ipcMain.handle("lama:get-info", async (_event, customPath) => {
+  return resolveLamaModel(customPath);
+});
+
+ipcMain.handle("lama:select-model-file", async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: "选择本地 LaMa ONNX 模型文件",
+    filters: [
+      { name: "ONNX 模型文件 (*.onnx)", extensions: ["onnx"] },
+      { name: "所有文件 (*.*)", extensions: ["*"] },
+    ],
+    properties: ["openFile"],
+  });
+  if (result.canceled || !result.filePaths.length) return null;
+  return result.filePaths[0];
+});
+
+ipcMain.handle("lama:download-model", async () => {
+  if (activeLamaDownload) {
+    return { ok: false, error: "已有正在进行的模型下载任务" };
+  }
+  const targetDir = path.join(app.getPath("userData"), "models");
+  const targetPath = path.join(targetDir, "lama_fp32.onnx");
+  const mirrors = [
+    "https://hf-mirror.com/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
+    "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
+  ];
+
+  const onProgress = (payload) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("lama:download-progress", payload);
+    }
+  };
+
+  let lastError = null;
+  for (const url of mirrors) {
+    try {
+      appendLog("lama:model-download-start", { url, targetPath });
+      const res = await downloadFileWithRedirects(url, targetPath, onProgress);
+      appendLog("lama:model-download-success", { targetPath });
+      return res;
+    } catch (err) {
+      lastError = err;
+      appendLog("lama:model-download-mirror-failed", { url, error: err.message });
+    }
+  }
+
+  if (onProgress) {
+    onProgress({ status: "error", error: lastError?.message || "下载失败" });
+  }
+  return { ok: false, error: lastError?.message || "模型下载失败，请稍后重试或手动指定模型" };
+});
+
+ipcMain.handle("lama:delete-model", async (_event, targetPath) => {
+  try {
+    const deletedPaths = [];
+    const modelDirs = [
+      path.join(app.getPath("userData"), "models"),
+    ];
+    if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+      modelDirs.push(path.join(process.env.LOCALAPPDATA, "PDF Guard Remover", "models"));
+    }
+
+    // Delete all ONNX model files in internal model directories
+    for (const dir of modelDirs) {
+      try {
+        if (fs.existsSync(dir)) {
+          const files = fs.readdirSync(dir);
+          for (const f of files) {
+            if (f.toLowerCase().endsWith(".onnx") || f.toLowerCase().includes("lama")) {
+              const fullPath = path.join(dir, f);
+              try {
+                fs.unlinkSync(fullPath);
+                deletedPaths.push(fullPath);
+                appendLog("lama:model-deleted", { path: fullPath });
+              } catch (e) {
+                appendLog("lama:model-delete-error", { path: fullPath, error: e.message });
+              }
+            }
+          }
+        }
+      } catch {}
+    }
+
+    // Also remove specific targetPath if provided and exists
+    if (targetPath && typeof targetPath === "string") {
+      try {
+        if (fs.existsSync(targetPath)) {
+          const lower = path.resolve(targetPath).toLowerCase();
+          const isInternal = modelDirs.some((d) => lower.startsWith(path.resolve(d).toLowerCase()));
+          if (isInternal) {
+            fs.unlinkSync(targetPath);
+            if (!deletedPaths.includes(targetPath)) deletedPaths.push(targetPath);
+          }
+        }
+      } catch {}
+    }
+
+    return { ok: true, deletedPaths };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
