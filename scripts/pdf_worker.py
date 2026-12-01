@@ -1,15 +1,18 @@
 import base64
+import gc
 import hashlib
 import io
 import itertools
 import json
+import multiprocessing
 import os
 import re
+import struct
 import sys
 import tempfile
 import time
 from collections import Counter
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
 from dataclasses import dataclass
 from pathlib import Path
 import uuid
@@ -2798,12 +2801,27 @@ HARD_WATERMARK_PRESETS = {
         "max_rgb": 250,
         "neutral_tolerance": 36,
     },
+    "strong": {
+        "min_rgb": 152,
+        "max_rgb": 250,
+        "neutral_tolerance": 46,
+    },
 }
 
 HARD_WATERMARK_DPI_PRESETS = {
     "balanced": 216,
     "high": 300,
 }
+
+
+def is_64bit_python() -> bool:
+    return struct.calcsize("P") == 8
+
+
+def unload_lama_sessions() -> dict:
+    _LAMA_SESSION_CACHE.clear()
+    gc.collect()
+    return {"ok": True}
 
 
 def get_default_lama_model_path(custom_path: str = None) -> str | None:
@@ -2845,7 +2863,11 @@ def get_default_lama_model_path(custom_path: str = None) -> str | None:
 
 _LAMA_SESSION_CACHE = {}
 
+
 def get_lama_session(custom_path: str = None):
+    if not is_64bit_python():
+        raise RuntimeError("硬水印 AI 修复清除仅支持 64 位系统，当前为 32 位运行环境，请改用色阶差或框选色阶模式，或在 64 位电脑上使用")
+
     model_path = get_default_lama_model_path(custom_path)
     if not model_path:
         return None, None
@@ -2855,9 +2877,11 @@ def get_lama_session(custom_path: str = None):
     try:
         import onnxruntime as ort
     except ImportError:
-        raise RuntimeError("未检测到 onnxruntime 深度学习运行环境，请先运行: pip install onnxruntime")
+        raise RuntimeError("当前版本未内置 AI 深度学习运行组件（32 位系统不支持 AI 修复），请使用 64 位安装包或改用色阶差模式")
 
     opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.inter_op_num_threads = 1
     opts.intra_op_num_threads = min(8, max(2, (os.cpu_count() or 4)))
     opts.log_severity_level = 3
     session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
@@ -2865,7 +2889,69 @@ def get_lama_session(custom_path: str = None):
     return session, model_path
 
 
-def render_brush_strokes_to_mask(strokes: list, width: int, height: int, page_index: int = 0, scope: str = "allPages") -> np.ndarray:
+def same_file_path(first: str, second: str) -> bool:
+    if not first or not second:
+        return False
+    try:
+        return os.path.normcase(os.path.abspath(str(first))) == os.path.normcase(os.path.abspath(str(second)))
+    except Exception:
+        return str(first) == str(second)
+
+
+def stroke_applies_to_page(
+    stroke: dict,
+    page_index: int,
+    scope: str,
+    source_file_path: str = None,
+) -> bool:
+    if not isinstance(stroke, dict):
+        return False
+    stroke_file = stroke.get("file")
+    if source_file_path and stroke_file and not stroke.get("applyAllFiles"):
+        if not same_file_path(str(stroke_file), str(source_file_path)):
+            return False
+    stroke_page = stroke.get("page", 0)
+    if scope == "currentPage" and stroke_page != page_index:
+        return False
+    return True
+
+
+def has_active_brush_strokes_for_page(
+    cleanup_options: dict,
+    page_index: int,
+    source_file_path: str = None,
+) -> bool:
+    strokes = cleanup_options.get("brush_strokes") or []
+    scope = cleanup_options.get("brush_scope", "allPages")
+    for stroke in strokes:
+        if not stroke_applies_to_page(stroke, page_index, scope, source_file_path):
+            continue
+        if stroke.get("isEraser"):
+            continue
+        if stroke.get("shape") == "rect" and isinstance(stroke.get("rect"), dict):
+            rect = stroke["rect"]
+            try:
+                x0 = float(rect.get("x0", 0))
+                y0 = float(rect.get("y0", 0))
+                x1 = float(rect.get("x1", 0))
+                y1 = float(rect.get("y1", 0))
+                if x1 > x0 and y1 > y0:
+                    return True
+            except (TypeError, ValueError):
+                continue
+        elif stroke.get("points"):
+            return True
+    return False
+
+
+def render_brush_strokes_to_mask(
+    strokes: list,
+    width: int,
+    height: int,
+    page_index: int = 0,
+    scope: str = "allPages",
+    source_file_path: str = None,
+) -> np.ndarray:
     mask = np.zeros((height, width), dtype=np.uint8)
     if not strokes or not isinstance(strokes, list):
         return mask
@@ -2876,17 +2962,34 @@ def render_brush_strokes_to_mask(strokes: list, width: int, height: int, page_in
         return mask
 
     for stroke in strokes:
-        if not isinstance(stroke, dict):
+        if not stroke_applies_to_page(stroke, page_index, scope, source_file_path):
             continue
-        stroke_page = stroke.get("page", 0)
-        if scope == "currentPage" and stroke_page != page_index:
+
+        color = 0 if stroke.get("isEraser") else 255
+
+        if stroke.get("shape") == "rect" and isinstance(stroke.get("rect"), dict):
+            rect = stroke["rect"]
+            try:
+                x0 = max(0.0, min(1.0, float(rect.get("x0", 0))))
+                y0 = max(0.0, min(1.0, float(rect.get("y0", 0))))
+                x1 = max(0.0, min(1.0, float(rect.get("x1", 0))))
+                y1 = max(0.0, min(1.0, float(rect.get("y1", 0))))
+            except (TypeError, ValueError):
+                continue
+            if x1 <= x0 or y1 <= y0:
+                continue
+            rx0 = max(0, min(width - 1, int(round(x0 * width))))
+            ry0 = max(0, min(height - 1, int(round(y0 * height))))
+            rx1 = max(0, min(width - 1, int(round(x1 * width))))
+            ry1 = max(0, min(height - 1, int(round(y1 * height))))
+            cv2.rectangle(mask, (rx0, ry0), (rx1, ry1), color, -1)
             continue
+
         points = stroke.get("points") or []
         if not points:
             continue
         base_size = float(stroke.get("size") or 24)
         radius = max(2, int(base_size * (width / 800.0) / 2))
-        color = 0 if stroke.get("isEraser") else 255
 
         pixel_pts = []
         for pt in points:
@@ -2901,6 +3004,26 @@ def render_brush_strokes_to_mask(strokes: list, width: int, height: int, page_in
             cv2.line(mask, pixel_pts[i], pixel_pts[i + 1], color, radius * 2)
 
     return mask
+
+
+def apply_dark_text_protection(pixels_rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    if not mask.any():
+        return mask
+    r = pixels_rgb[:, :, 0].astype(np.int16)
+    g = pixels_rgb[:, :, 1].astype(np.int16)
+    b = pixels_rgb[:, :, 2].astype(np.int16)
+    gray = 0.299 * r + 0.587 * g + 0.114 * b
+    chroma = np.maximum(np.maximum(r, g), b) - np.minimum(np.minimum(r, g), b)
+    dark_text = (gray < 95.0) & (chroma <= 22)
+    if not dark_text.any():
+        return mask
+    try:
+        import cv2
+        prot_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        protected = cv2.dilate(dark_text.astype(np.uint8), prot_k, iterations=1) > 0
+    except Exception:
+        protected = dark_text
+    return np.where(protected, np.uint8(0), mask)
 
 
 def generate_auto_watermark_mask(pixels_rgb: np.ndarray, cleanup_options: dict) -> np.ndarray:
@@ -3006,83 +3129,170 @@ def inpaint_image_with_lama(image_rgb: np.ndarray, mask: np.ndarray, session) ->
 
     img_h, img_w = image_rgb.shape[:2]
     result = image_rgb.copy()
+    raw_mask_bin = (mask > 0).astype(np.uint8) * 255
+
+    # Slightly expand the inference mask so anti-aliased watermark edges are fully replaced
+    dilate_px = 5 if min(img_w, img_h) >= 1200 else 3
+    dilate_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px, dilate_px))
+    dilated_full_mask = cv2.dilate(raw_mask_bin, dilate_k, iterations=1)
 
     # Cluster nearby strokes/characters into cohesive watermark regions
     close_kw = max(31, int(img_w * 0.03))
     close_kh = max(25, int(img_h * 0.02))
     close_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (close_kw, close_kh))
-    clustered_mask = cv2.morphologyEx((mask > 0).astype(np.uint8), cv2.MORPH_CLOSE, close_kernel)
+    clustered_mask = cv2.morphologyEx((raw_mask_bin > 0).astype(np.uint8), cv2.MORPH_CLOSE, close_kernel)
 
-    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(clustered_mask, connectivity=8)
+    num_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(clustered_mask, connectivity=8)
     boxes = []
     for i in range(1, num_labels):
         area = stats[i, cv2.CC_STAT_AREA]
         if area < 8:
             continue
-        x = stats[i, cv2.CC_STAT_LEFT]
-        y = stats[i, cv2.CC_STAT_TOP]
-        w = stats[i, cv2.CC_STAT_WIDTH]
-        h = stats[i, cv2.CC_STAT_HEIGHT]
+        x = int(stats[i, cv2.CC_STAT_LEFT])
+        y = int(stats[i, cv2.CC_STAT_TOP])
+        w = int(stats[i, cv2.CC_STAT_WIDTH])
+        h = int(stats[i, cv2.CC_STAT_HEIGHT])
         boxes.append([x, y, x + w, y + h])
 
     if not boxes:
         return image_rgb
 
-    merged = boxes
-
     inps = session.get_inputs()
-    img_name = [i.name for i in inps if i.shape[1] == 3][0]
-    mask_name = [i.name for i in inps if i.shape[1] == 1][0]
+    img_inp = [i for i in inps if len(i.shape) >= 2 and i.shape[1] == 3][0]
+    mask_inp = [i for i in inps if len(i.shape) >= 2 and i.shape[1] == 1][0]
+    img_name = img_inp.name
+    mask_name = mask_inp.name
     out_name = session.get_outputs()[0].name
 
-    def inpaint_roi(crop_img, crop_mask):
-        cw, ch = crop_img.shape[1], crop_img.shape[0]
-        in_img = cv2.resize(crop_img, (512, 512), interpolation=cv2.INTER_LINEAR)
-        in_mask = cv2.resize(crop_mask, (512, 512), interpolation=cv2.INTER_NEAREST)
-        in_mask = (in_mask > 128).astype(np.float32)[None, None, ...]
-        in_img = (in_img.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
+    model_size = 512
+    if len(img_inp.shape) >= 4 and isinstance(img_inp.shape[2], int) and img_inp.shape[2] > 0:
+        model_size = int(img_inp.shape[2])
+
+    def run_lama_patch(patch_rgb: np.ndarray, patch_mask: np.ndarray) -> np.ndarray:
+        ph, pw = patch_rgb.shape[:2]
+        if pw == model_size and ph == model_size:
+            in_rgb = patch_rgb
+            in_m = patch_mask
+        else:
+            resize_interp = cv2.INTER_AREA if max(pw, ph) > model_size else cv2.INTER_CUBIC
+            in_rgb = cv2.resize(patch_rgb, (model_size, model_size), interpolation=resize_interp)
+            in_m = cv2.resize(patch_mask, (model_size, model_size), interpolation=cv2.INTER_NEAREST)
+
+        in_mask = (in_m > 128).astype(np.float32)[None, None, ...]
+        in_img = (in_rgb.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
 
         out = session.run([out_name], {img_name: in_img, mask_name: in_mask})[0]
-        out_img = np.clip(out[0].transpose(1, 2, 0), 0, 255).astype(np.uint8)
-        restored = cv2.resize(out_img, (cw, ch), interpolation=cv2.INTER_LINEAR)
+        out_arr = out[0].transpose(1, 2, 0).astype(np.float32)
+        if float(out_arr.max()) <= 1.5 and float(out_arr.min()) >= -0.5:
+            out_arr = out_arr * 255.0
+        out_img = np.clip(out_arr, 0, 255).astype(np.uint8)
+        if pw == model_size and ph == model_size:
+            return out_img
+        restore_interp = cv2.INTER_CUBIC if max(pw, ph) > model_size else cv2.INTER_AREA
+        return cv2.resize(out_img, (pw, ph), interpolation=restore_interp)
 
-        ksize = 5 if min(cw, ch) > 20 else 3
-        alpha = cv2.GaussianBlur(crop_mask.astype(np.float32), (ksize, ksize), 0) / 255.0
-        alpha = alpha[:, :, None]
-        return (crop_img * (1.0 - alpha) + restored * alpha).astype(np.uint8)
+    def pad_to_border(arr: np.ndarray, top: int, bottom: int, left: int, right: int, constant: bool = False) -> np.ndarray:
+        if top == 0 and bottom == 0 and left == 0 and right == 0:
+            return arr
+        if constant:
+            return cv2.copyMakeBorder(arr, top, bottom, left, right, cv2.BORDER_CONSTANT, value=0)
+        h_in, w_in = arr.shape[:2]
+        can_reflect = max(left, right) < w_in and max(top, bottom) < h_in
+        border_mode = cv2.BORDER_REFLECT_101 if can_reflect else cv2.BORDER_REPLICATE
+        return cv2.copyMakeBorder(arr, top, bottom, left, right, border_mode)
 
-    total_mask_pixels = (mask > 0).sum()
-    if len(merged) > 15 or total_mask_pixels > (img_h * img_w * 0.3):
-        tile_size = 512
-        stride = 384
-        for y in range(0, img_h, stride):
-            for x in range(0, img_w, stride):
-                x1 = min(x + tile_size, img_w)
-                y1 = min(y + tile_size, img_h)
-                x0 = max(0, x1 - tile_size)
-                y0 = max(0, y1 - tile_size)
-                tile_mask = mask[y0:y1, x0:x1]
+    total_mask_pixels = int((raw_mask_bin > 0).sum())
+    has_oversized_box = any(max(x1 - x0, y1 - y0) > 768 for x0, y0, x1, y1 in boxes)
+    if len(boxes) > 15 or total_mask_pixels > (img_h * img_w * 0.3) or has_oversized_box:
+        tile_size = model_size
+        stride = max(64, int(tile_size * 0.7))
+
+        y_starts = list(range(0, max(1, img_h - tile_size + 1), stride))
+        if not y_starts or y_starts[-1] + tile_size < img_h:
+            y_starts.append(max(0, img_h - tile_size))
+        x_starts = list(range(0, max(1, img_w - tile_size + 1), stride))
+        if not x_starts or x_starts[-1] + tile_size < img_w:
+            x_starts.append(max(0, img_w - tile_size))
+
+        acc_img = np.zeros((img_h, img_w, 3), dtype=np.float32)
+        acc_weight = np.zeros((img_h, img_w, 1), dtype=np.float32)
+
+        def make_weight_window(wh: int, ww: int) -> np.ndarray:
+            wy = (0.5 - 0.45 * np.cos(2.0 * np.pi * (np.arange(wh, dtype=np.float32) + 0.5) / max(1, wh)))
+            wx = (0.5 - 0.45 * np.cos(2.0 * np.pi * (np.arange(ww, dtype=np.float32) + 0.5) / max(1, ww)))
+            return (wy[:, None] * wx[None, :])[:, :, None]
+
+        full_win = make_weight_window(tile_size, tile_size)
+
+        for y0 in y_starts:
+            y1 = min(y0 + tile_size, img_h)
+            for x0 in x_starts:
+                x1 = min(x0 + tile_size, img_w)
+                tile_mask = dilated_full_mask[y0:y1, x0:x1]
                 if not tile_mask.any():
                     continue
+                th, tw = y1 - y0, x1 - x0
                 tile_img = result[y0:y1, x0:x1]
-                result[y0:y1, x0:x1] = inpaint_roi(tile_img, tile_mask)
-        return result
+                if tw == tile_size and th == tile_size:
+                    restored_tile = run_lama_patch(tile_img, tile_mask)
+                    win = full_win
+                else:
+                    pad_r = tile_size - tw
+                    pad_b = tile_size - th
+                    p_img = pad_to_border(tile_img, 0, pad_b, 0, pad_r, constant=False)
+                    p_mask = pad_to_border(tile_mask, 0, pad_b, 0, pad_r, constant=True)
+                    restored_tile = run_lama_patch(p_img, p_mask)[:th, :tw]
+                    win = make_weight_window(th, tw)
+                acc_img[y0:y1, x0:x1] += restored_tile.astype(np.float32) * win
+                acc_weight[y0:y1, x0:x1] += win
 
-    for x0, y0, x1, y1 in merged:
+        reconstructed = result.astype(np.float32)
+        covered = acc_weight[:, :, 0] > 1e-6
+        reconstructed[covered] = acc_img[covered] / acc_weight[covered]
+        ksize = 5 if min(img_w, img_h) > 20 else 3
+        outer_blur = cv2.GaussianBlur(dilated_full_mask.astype(np.float32), (ksize, ksize), 0) / 255.0
+        alpha = np.maximum((raw_mask_bin > 0).astype(np.float32), outer_blur)[:, :, None]
+        return np.clip(result.astype(np.float32) * (1.0 - alpha) + reconstructed * alpha, 0, 255).astype(np.uint8)
+
+    for x0, y0, x1, y1 in boxes:
         bw = x1 - x0
         bh = y1 - y0
-        pad_x = max(32, int(bw * 0.35))
-        pad_y = max(32, int(bh * 0.35))
-        cx0 = max(0, x0 - pad_x)
-        cy0 = max(0, y0 - pad_y)
-        cx1 = min(img_w, x1 + pad_x)
-        cy1 = min(img_h, y1 + pad_y)
+        pad = max(48, int(max(bw, bh) * 0.35))
+        side = max(bw + 2 * pad, bh + 2 * pad)
+        cx = (x0 + x1) // 2
+        cy = (y0 + y1) // 2
+        sx0 = cx - side // 2
+        sy0 = cy - side // 2
+        sx1 = sx0 + side
+        sy1 = sy0 + side
 
-        crop_img = result[cy0:cy1, cx0:cx1]
-        crop_mask = mask[cy0:cy1, cx0:cx1]
-        if not crop_mask.any():
+        vx0 = max(0, sx0)
+        vy0 = max(0, sy0)
+        vx1 = min(img_w, sx1)
+        vy1 = min(img_h, sy1)
+        if vx1 <= vx0 or vy1 <= vy0:
             continue
-        result[cy0:cy1, cx0:cx1] = inpaint_roi(crop_img, crop_mask)
+
+        valid_raw_mask = raw_mask_bin[vy0:vy1, vx0:vx1]
+        valid_infer_mask = dilated_full_mask[vy0:vy1, vx0:vx1]
+        if not valid_infer_mask.any():
+            continue
+
+        pad_left = vx0 - sx0
+        pad_top = vy0 - sy0
+        pad_right = sx1 - vx1
+        pad_bottom = sy1 - vy1
+
+        patch_img = pad_to_border(result[vy0:vy1, vx0:vx1], pad_top, pad_bottom, pad_left, pad_right, constant=False)
+        patch_mask = pad_to_border(valid_infer_mask, pad_top, pad_bottom, pad_left, pad_right, constant=True)
+        restored_patch = run_lama_patch(patch_img, patch_mask)
+        restored_valid = restored_patch[pad_top:pad_top + (vy1 - vy0), pad_left:pad_left + (vx1 - vx0)]
+
+        ksize = 5 if min(vx1 - vx0, vy1 - vy0) > 20 else 3
+        outer_blur = cv2.GaussianBlur(valid_infer_mask.astype(np.float32), (ksize, ksize), 0) / 255.0
+        alpha = np.maximum((valid_raw_mask > 0).astype(np.float32), outer_blur)[:, :, None]
+        blended = result[vy0:vy1, vx0:vx1].astype(np.float32) * (1.0 - alpha) + restored_valid.astype(np.float32) * alpha
+        result[vy0:vy1, vx0:vx1] = np.clip(blended, 0, 255).astype(np.uint8)
 
     return result
 
@@ -3100,6 +3310,12 @@ def hard_watermark_options(options: dict):
             continue
 
     ai_enabled = bool(options.get("hardWatermarkAiEnabled", False))
+    bg_fill = str(options.get("hardWatermarkBgFill") or "adaptive").lower()
+    if bg_fill not in ("adaptive", "white"):
+        bg_fill = "adaptive"
+    output_format = str(options.get("hardWatermarkOutputFormat") or "auto").lower()
+    if output_format not in ("auto", "jpeg", "png"):
+        output_format = "auto"
 
     return {
         "min_rgb": int(preset["min_rgb"]),
@@ -3119,6 +3335,9 @@ def hard_watermark_options(options: dict):
         "brush_strokes": options.get("hardWatermarkBrushStrokes") or [],
         "brush_scope": options.get("hardWatermarkBrushScope", "allPages"),
         "lama_model_path": options.get("lamaModelPath"),
+        "bg_fill": bg_fill,
+        "output_format": output_format,
+        "protect_dark_text": bool(options.get("hardWatermarkProtectDarkText", False)),
     }
 
 
@@ -3174,8 +3393,36 @@ def resolve_hard_watermark_skip_pages(options: dict, source_file_path: str = Non
     return skip_pages
 
 
-def match_picked_colors_mask(pixels_img: np.ndarray, picked_colors: list, picked_tolerance: int) -> np.ndarray:
-    """Returns a boolean (H, W) mask matching any of the sampled watermark colors."""
+def estimate_paper_background_color(pixels_img: np.ndarray) -> np.ndarray:
+    h, w = pixels_img.shape[:2]
+    step = max(1, min(h, w) // 256)
+    sample = pixels_img[::step, ::step].reshape(-1, 3)
+    bright = sample.max(axis=1).astype(np.int16)
+    dark = sample.min(axis=1).astype(np.int16)
+    chroma = bright - dark
+    low_chroma = sample[chroma <= 55]
+    if len(low_chroma) < 32:
+        return np.array([255, 255, 255], dtype=np.uint8)
+    luma = 0.299 * low_chroma[:, 0] + 0.587 * low_chroma[:, 1] + 0.114 * low_chroma[:, 2]
+    low_q, high_q = np.percentile(luma, [88, 98])
+    bg_candidates = low_chroma[(luma >= low_q) & (luma <= high_q)]
+    if len(bg_candidates) < 8:
+        bg_candidates = low_chroma[luma >= low_q]
+    if len(bg_candidates) == 0:
+        return np.array([255, 255, 255], dtype=np.uint8)
+    median_rgb = np.median(bg_candidates, axis=0).round().astype(np.uint8)
+    if int(median_rgb.min()) >= 248 or int(median_rgb.max()) < 200:
+        return np.array([255, 255, 255], dtype=np.uint8)
+    return median_rgb
+
+
+def match_picked_colors_mask(
+    pixels_img: np.ndarray,
+    picked_colors: list,
+    picked_tolerance: int,
+    bg_color: np.ndarray = None,
+) -> np.ndarray:
+    """Returns a boolean (H, W) mask matching any of the sampled watermark colors and anti-aliased fringes."""
     height, width = pixels_img.shape[:2]
     flat_pixels = pixels_img.reshape(-1, 3)
     packed = (
@@ -3196,7 +3443,49 @@ def match_picked_colors_mask(pixels_img: np.ndarray, picked_colors: list, picked
         (np.abs(difference).max(axis=2) <= picked_tolerance)
         & ((difference.astype(np.int32) ** 2).sum(axis=2) <= squared_limit)
     ).any(axis=1)
-    return unique_matches[inverse].reshape((height, width))
+    core_mask = unique_matches[inverse].reshape((height, width))
+
+    if not core_mask.any():
+        return core_mask
+
+    try:
+        import cv2
+        halo_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        dilated = cv2.dilate(core_mask.astype(np.uint8), halo_kernel, iterations=1) > 0
+        halo_ring = dilated & (~core_mask)
+        if halo_ring.any():
+            ring_pixels = pixels_img[halo_ring]
+            ring_gray = 0.299 * ring_pixels[:, 0] + 0.587 * ring_pixels[:, 1] + 0.114 * ring_pixels[:, 2]
+            non_bg_non_dark = (ring_gray > 105.0) & (ring_pixels.min(axis=1) < 252)
+
+            relaxed_tol = min(90, int(picked_tolerance * 1.45))
+            relaxed_sq = (relaxed_tol * 1.5) ** 2
+            ring_diff = ring_pixels[:, None, :].astype(np.int16) - color_values[None, :, :]
+            relaxed_match = (
+                (np.abs(ring_diff).max(axis=2) <= relaxed_tol)
+                & ((ring_diff.astype(np.int32) ** 2).sum(axis=2) <= relaxed_sq)
+            ).any(axis=1)
+
+            bg_vec = (bg_color if bg_color is not None else np.array([255, 255, 255], dtype=np.uint8)).astype(np.float32)
+            c_float = color_values.astype(np.float32)
+            v = bg_vec[None, :] - c_float
+            v_norm2 = np.sum(v * v, axis=1)
+            p_minus_c = ring_pixels[:, None, :].astype(np.float32) - c_float[None, :, :]
+            t = np.sum(p_minus_c * v[None, :, :], axis=2) / np.maximum(v_norm2[None, :], 1.0)
+            proj = c_float[None, :, :] + np.clip(t, 0.0, 1.0)[:, :, None] * v[None, :, :]
+            dist = np.linalg.norm(ring_pixels[:, None, :].astype(np.float32) - proj, axis=2)
+            seg_limit = max(16.0, picked_tolerance * 0.8)
+            seg_match = ((t >= 0.05) & (t <= 0.95) & (dist <= seg_limit) & (v_norm2[None, :] > 400.0)).any(axis=1)
+
+            halo_hits = non_bg_non_dark & (relaxed_match | seg_match)
+            if halo_hits.any():
+                core_mask = core_mask.copy()
+                ring_y, ring_x = np.where(halo_ring)
+                core_mask[ring_y[halo_hits], ring_x[halo_hits]] = True
+    except Exception:
+        pass
+
+    return core_mask
 
 
 def match_neutral_watermark_mask(pixels_img: np.ndarray, min_rgb: int, max_rgb: int, neutral_tolerance: int) -> np.ndarray:
@@ -3216,6 +3505,7 @@ def clean_hard_watermark_pixels(
     cleanup_options: dict,
     page_index: int = 0,
     stats_out: dict = None,
+    source_file_path: str = None,
 ) -> tuple[object, int]:
     width = pixmap.width
     height = pixmap.height
@@ -3224,13 +3514,15 @@ def clean_hard_watermark_pixels(
     ai_enabled = bool(cleanup_options.get("ai_enabled"))
     levels_enabled = bool(cleanup_options.get("levels_enabled", False if ai_enabled else True))
     ai_mode = cleanup_options.get("ai_mode", "brush")
+    protect_dark_text = bool(cleanup_options.get("protect_dark_text", False))
+    bg_fill = cleanup_options.get("bg_fill", "adaptive")
 
     total_removed = 0
 
     if ai_enabled:
-        session, model_path = get_lama_session(cleanup_options.get("lama_model_path"))
+        session, _model_path = get_lama_session(cleanup_options.get("lama_model_path"))
         if session is None:
-            raise RuntimeError("未检测到有效的 LaMa AI 模型文件，请先下载模型或在高级设置中指定本地 .onnx 模型")
+            raise RuntimeError("未检测到有效的 LaMa AI 模型文件，请先下载模型或在高级设置中指定本地模型文件")
 
         target_mask = np.zeros((height, width), dtype=np.uint8)
 
@@ -3246,13 +3538,20 @@ def clean_hard_watermark_pixels(
                 height,
                 page_index,
                 cleanup_options.get("brush_scope", "allPages"),
+                source_file_path=source_file_path,
             )
             if brush_mask.any():
                 target_mask = np.bitwise_or(target_mask, brush_mask)
 
+        if protect_dark_text and target_mask.any():
+            target_mask = apply_dark_text_protection(pixels_img, target_mask)
+
         if target_mask.any():
             pixels_img = inpaint_image_with_lama(pixels_img, target_mask, session)
-            total_removed += int((target_mask > 0).sum())
+            ai_removed = int((target_mask > 0).sum())
+            total_removed += ai_removed
+            if stats_out is not None:
+                stats_out["aiRemovedPixels"] = ai_removed
 
     if levels_enabled:
         min_rgb = cleanup_options["min_rgb"]
@@ -3261,14 +3560,26 @@ def clean_hard_watermark_pixels(
         picked_colors = cleanup_options["picked_colors"]
         picked_tolerance = cleanup_options["picked_color_tolerance"]
 
+        bg_color = (
+            estimate_paper_background_color(pixels_img)
+            if bg_fill == "adaptive"
+            else np.array([255, 255, 255], dtype=np.uint8)
+        )
+
         if picked_colors:
-            matches = match_picked_colors_mask(pixels_img, picked_colors, picked_tolerance)
-            pixels_img[matches] = 255
-            total_removed += int(matches.sum())
+            matches = match_picked_colors_mask(pixels_img, picked_colors, picked_tolerance, bg_color=bg_color)
         else:
-            neutral_mask = match_neutral_watermark_mask(pixels_img, min_rgb, max_rgb, neutral_tolerance)
-            pixels_img[neutral_mask] = 255
-            total_removed += int(neutral_mask.sum())
+            matches = match_neutral_watermark_mask(pixels_img, min_rgb, max_rgb, neutral_tolerance)
+
+        if protect_dark_text and matches.any():
+            matches = apply_dark_text_protection(pixels_img, (matches.astype(np.uint8) * 255)) > 0
+
+        if matches.any():
+            pixels_img[matches] = bg_color
+            levels_removed = int(matches.sum())
+            total_removed += levels_removed
+            if stats_out is not None:
+                stats_out["levelsRemovedPixels"] = levels_removed
 
     cleaned = fitz.Pixmap(fitz.csRGB, width, height, pixels_img.tobytes(), False)
     return cleaned, total_removed
@@ -3982,23 +4293,47 @@ def analyze_watermark_colors(input_path: str, password: str, page_number: int, o
         )
         pixels = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(-1, 3)
         pixels = pixels[pixels.min(axis=1) < HARD_WATERMARK_WHITE_BACKGROUND_MIN]
+        if bool(options.get("excludeDarkText", False)) and pixels.shape[0] > 0:
+            dark_mask = (pixels.max(axis=1) < 105) & (np.ptp(pixels, axis=1) <= 24)
+            filtered = pixels[~dark_mask]
+            if filtered.shape[0] > 0:
+                pixels = filtered
         analyzed_pixels = int(pixels.shape[0])
         if analyzed_pixels == 0:
             raise RuntimeError("框选区域内未发现非白色水印像素")
 
-        unique_colors, color_counts = np.unique(pixels, axis=0, return_counts=True)
-        remaining = {
-            tuple(int(channel) for channel in color): int(count)
-            for color, count in zip(unique_colors, color_counts)
-        }
+        packed = (
+            (pixels[:, 0].astype(np.uint32) << 16)
+            | (pixels[:, 1].astype(np.uint32) << 8)
+            | pixels[:, 2].astype(np.uint32)
+        )
+        unique_packed, color_counts = np.unique(packed, return_counts=True)
+        unique_arr = np.column_stack((
+            (unique_packed >> 16) & 255,
+            (unique_packed >> 8) & 255,
+            unique_packed & 255,
+        )).astype(np.int16)
+        counts_arr = color_counts.astype(np.int64)
+        alive = np.ones(len(unique_arr), dtype=bool)
+        squared_limit = (tolerance * 1.5) ** 2
+
         palette = []
         covered_pixels = 0
-        while remaining and len(palette) < HARD_WATERMARK_MAX_ANALYZED_COLORS:
-            sample = max(remaining, key=remaining.get)
-            palette.append(sample)
-            covered = [color for color in remaining if analyzed_color_matches(color, sample, tolerance)]
-            for color in covered:
-                covered_pixels += remaining.pop(color)
+        while alive.any() and len(palette) < HARD_WATERMARK_MAX_ANALYZED_COLORS:
+            alive_indices = np.flatnonzero(alive)
+            best_pos = int(alive_indices[int(np.argmax(counts_arr[alive_indices]))])
+            sample = unique_arr[best_pos]
+            palette.append((int(sample[0]), int(sample[1]), int(sample[2])))
+
+            alive_colors = unique_arr[alive_indices]
+            diff = alive_colors - sample[None, :]
+            matches = (
+                (np.abs(diff).max(axis=1) <= tolerance)
+                & ((diff.astype(np.int32) ** 2).sum(axis=1) <= squared_limit)
+            )
+            matched_indices = alive_indices[matches]
+            covered_pixels += int(counts_arr[matched_indices].sum())
+            alive[matched_indices] = False
 
         colors = [
             {
@@ -4006,6 +4341,7 @@ def analyze_watermark_colors(input_path: str, password: str, page_number: int, o
                 "g": green,
                 "b": blue,
                 "hex": f"#{red:02x}{green:02x}{blue:02x}",
+                "isDark": bool(max(red, green, blue) < 95 and (max(red, green, blue) - min(red, green, blue)) <= 24),
             }
             for red, green, blue in palette
         ]
@@ -4017,7 +4353,7 @@ def analyze_watermark_colors(input_path: str, password: str, page_number: int, o
             "analyzedPixels": analyzed_pixels,
             "coveredPixels": covered_pixels,
             "coverage": covered_pixels / analyzed_pixels,
-            "truncated": bool(remaining),
+            "truncated": bool(alive.any()),
             "nativeResolution": native_matrix is not None,
             "analysisDpi": ((render_matrix.a + render_matrix.d) / 2) * 72,
             "analysisWidth": pixmap.width,
@@ -4460,7 +4796,61 @@ def native_scan_page_matrix(page):
     return fitz.Matrix(scale_x, scale_y)
 
 
-def render_and_clean_hard_watermark_page(input_path: str, password: str, page_index: int, cleanup_options: dict):
+def encode_cleaned_page_image(cleaned_pixmap, page, output_format: str = "auto") -> bytes:
+    fmt = (output_format or "auto").lower()
+    if fmt == "png":
+        return cleaned_pixmap.tobytes("png")
+    if fmt == "jpeg":
+        return cleaned_pixmap.tobytes("jpeg", jpg_quality=90)
+
+    try:
+        arr = np.frombuffer(cleaned_pixmap.samples, dtype=np.uint8).reshape(
+            (cleaned_pixmap.height, cleaned_pixmap.width, 3)
+        )
+        step = max(1, min(cleaned_pixmap.height, cleaned_pixmap.width) // 160)
+        sub = arr[::step, ::step].reshape(-1, 3)
+        non_white = sub[sub.min(axis=1) < 248]
+        if len(non_white) == 0:
+            return cleaned_pixmap.tobytes("png")
+        packed = (
+            (non_white[:, 0].astype(np.uint32) << 16)
+            | (non_white[:, 1].astype(np.uint32) << 8)
+            | non_white[:, 2].astype(np.uint32)
+        )
+        unique_count = int(len(np.unique(packed)))
+        mean_chroma = float(np.ptp(non_white, axis=1).mean())
+        is_full_scan = native_scan_page_matrix(page) is not None
+        if unique_count > 256 or mean_chroma > 12.0 or (is_full_scan and unique_count > 64):
+            return cleaned_pixmap.tobytes("jpeg", jpg_quality=90)
+    except Exception:
+        pass
+    return cleaned_pixmap.tobytes("png")
+
+
+def encode_preview_jpeg(pixmap, max_dim: int = 2200, quality: int = PDF_PREVIEW_DISPLAY_JPEG_QUALITY) -> tuple[bytes, int, int]:
+    w, h = pixmap.width, pixmap.height
+    if max(w, h) > max_dim:
+        try:
+            import cv2
+            scale = max_dim / float(max(w, h))
+            out_w = max(1, int(round(w * scale)))
+            out_h = max(1, int(round(h * scale)))
+            arr = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape((h, w, 3))
+            resized = cv2.resize(arr, (out_w, out_h), interpolation=cv2.INTER_AREA)
+            resized_pix = fitz.Pixmap(fitz.csRGB, out_w, out_h, resized.tobytes(), False)
+            return resized_pix.tobytes("jpeg", jpg_quality=quality), out_w, out_h
+        except Exception:
+            pass
+    return pixmap.tobytes("jpeg", jpg_quality=quality), w, h
+
+
+def render_and_clean_hard_watermark_page(
+    input_path: str,
+    password: str,
+    page_index: int,
+    cleanup_options: dict,
+    source_file_path: str = None,
+):
     source = fitz.open(input_path)
     try:
         if source.needs_pass and password:
@@ -4473,9 +4863,14 @@ def render_and_clean_hard_watermark_page(input_path: str, password: str, page_in
             scale = cleanup_options["dpi"] / 72
             matrix = fitz.Matrix(scale, scale)
         pixmap = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
-        cleaned, page_removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options, page_index=page_index)
-        png_bytes = cleaned.tobytes("png")
-        return page_index, page_width, page_height, png_bytes, page_removed_pixels, is_native
+        cleaned, page_removed_pixels = clean_hard_watermark_pixels(
+            pixmap,
+            cleanup_options,
+            page_index=page_index,
+            source_file_path=source_file_path,
+        )
+        img_bytes = encode_cleaned_page_image(cleaned, page, cleanup_options.get("output_format", "auto"))
+        return page_index, page_width, page_height, img_bytes, page_removed_pixels, is_native
     finally:
         source.close()
 
@@ -4535,64 +4930,106 @@ def remove_hard_watermark(
             raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
 
     cleanup_options = hard_watermark_options(options)
+    effective_source_path = source_file_path or input_path
     total_pages = source.page_count
     skip_pages = {
-        p for p in resolve_hard_watermark_skip_pages(options, source_file_path or input_path)
+        p for p in resolve_hard_watermark_skip_pages(options, effective_source_path)
         if 0 <= p < total_pages
     }
     if total_pages > 0 and len(skip_pages) >= total_pages:
         source.close()
         raise RuntimeError("所有页面均已设为跳过处理，未清理硬水印")
 
+    pure_ai_mode = bool(cleanup_options.get("ai_enabled")) and not bool(cleanup_options.get("levels_enabled"))
+    untouched_ai_pages = set()
+    if pure_ai_mode:
+        untouched_ai_pages = {
+            p_idx for p_idx in range(total_pages)
+            if p_idx not in skip_pages
+            and not has_active_brush_strokes_for_page(cleanup_options, p_idx, effective_source_path)
+        }
+        if total_pages > 0 and len(skip_pages | untouched_ai_pages) >= total_pages:
+            source.close()
+            raise RuntimeError("当前处于仅 AI 修复模式，请先在「手动涂抹画板」中涂抹水印区域后再开始处理")
+
+    passthrough_pages = skip_pages | untouched_ai_pages
+    active_page_indices = [p_idx for p_idx in range(total_pages) if p_idx not in passthrough_pages]
+
     source_metadata = dict(source.metadata) if source.metadata else None
+    try:
+        source_toc = source.get_toc(simple=False)
+    except Exception:
+        source_toc = []
     source.close()
 
     removed_pixels = 0
     native_resolution_pages = 0
-    processed_pages = total_pages - len(skip_pages)
+    processed_pages = len(active_page_indices)
     output = fitz.open()
+    in_daemon_worker = multiprocessing.current_process().daemon
 
-    if processed_pages > 1 and DEFAULT_CONCURRENCY > 1 and not cleanup_options.get("ai_enabled"):
+    if processed_pages > 1 and DEFAULT_CONCURRENCY > 1 and not cleanup_options.get("ai_enabled") and not in_daemon_worker:
         max_workers = min(DEFAULT_CONCURRENCY, processed_pages)
-        futures = {}
-        done_count = len(skip_pages)
+        max_in_flight = max_workers * 2
+        done_count = len(passthrough_pages)
         if page_progress and done_count > 0:
             page_progress(done_count, total_pages)
-        with ProcessPoolExecutor(max_workers=max_workers) as executor:
-            for p_idx in range(total_pages):
-                if p_idx in skip_pages:
-                    continue
-                fut = executor.submit(
-                    render_and_clean_hard_watermark_page,
-                    input_path,
-                    password,
-                    p_idx,
-                    cleanup_options,
-                )
-                futures[fut] = p_idx
 
-            page_results = {}
-            for fut in futures:
-                p_idx, width, height, png_bytes, page_removed, is_native = fut.result()
-                page_results[p_idx] = (width, height, png_bytes, page_removed, is_native)
-                done_count += 1
-                if page_progress:
-                    page_progress(done_count, total_pages)
-
-        source = fitz.open(input_path) if skip_pages else None
+        source = fitz.open(input_path) if passthrough_pages else None
         if source is not None and source.needs_pass and password:
             source.authenticate(password)
         try:
-            for p_idx in range(total_pages):
-                if p_idx in skip_pages:
-                    output.insert_pdf(source, from_page=p_idx, to_page=p_idx)
-                    continue
-                width, height, png_bytes, page_removed, is_native = page_results[p_idx]
-                removed_pixels += page_removed
-                if is_native:
-                    native_resolution_pages += 1
-                target_page = output.new_page(width=width, height=height)
-                target_page.insert_image(target_page.rect, stream=png_bytes)
+            ready_pages = {}
+            next_write_idx = 0
+            next_submit_pos = 0
+            pending_futures = {}
+
+            def flush_ready_pages():
+                nonlocal next_write_idx, removed_pixels, native_resolution_pages
+                while next_write_idx < total_pages:
+                    if next_write_idx in passthrough_pages:
+                        output.insert_pdf(source, from_page=next_write_idx, to_page=next_write_idx)
+                        next_write_idx += 1
+                    elif next_write_idx in ready_pages:
+                        width, height, img_bytes, page_removed, is_native = ready_pages.pop(next_write_idx)
+                        removed_pixels += page_removed
+                        if is_native:
+                            native_resolution_pages += 1
+                        target_page = output.new_page(width=width, height=height)
+                        target_page.insert_image(target_page.rect, stream=img_bytes)
+                        next_write_idx += 1
+                    else:
+                        break
+
+            with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                while next_submit_pos < processed_pages or pending_futures:
+                    while next_submit_pos < processed_pages and len(pending_futures) < max_in_flight:
+                        p_idx = active_page_indices[next_submit_pos]
+                        fut = executor.submit(
+                            render_and_clean_hard_watermark_page,
+                            input_path,
+                            password,
+                            p_idx,
+                            cleanup_options,
+                            effective_source_path,
+                        )
+                        pending_futures[fut] = p_idx
+                        next_submit_pos += 1
+
+                    flush_ready_pages()
+                    if not pending_futures:
+                        break
+                    completed, _ = wait(pending_futures, return_when=FIRST_COMPLETED)
+                    for fut in completed:
+                        pending_futures.pop(fut)
+                        p_idx, width, height, img_bytes, page_removed, is_native = fut.result()
+                        ready_pages[p_idx] = (width, height, img_bytes, page_removed, is_native)
+                        done_count += 1
+                        if page_progress:
+                            page_progress(done_count, total_pages)
+                    flush_ready_pages()
+
+                flush_ready_pages()
         finally:
             if source is not None:
                 source.close()
@@ -4602,34 +5039,49 @@ def remove_hard_watermark(
             source.authenticate(password)
         scale = cleanup_options["dpi"] / 72
         fallback_matrix = fitz.Matrix(scale, scale)
-        for page_number, page in enumerate(source, start=1):
-            p_idx = page_number - 1
-            if p_idx in skip_pages:
-                output.insert_pdf(source, from_page=p_idx, to_page=p_idx)
+        try:
+            for page_number, page in enumerate(source, start=1):
+                p_idx = page_number - 1
+                if p_idx in passthrough_pages:
+                    output.insert_pdf(source, from_page=p_idx, to_page=p_idx)
+                    if page_progress:
+                        page_progress(page_number, total_pages)
+                    continue
+                matrix = native_scan_page_matrix(page)
+                if matrix is None:
+                    matrix = fallback_matrix
+                else:
+                    native_resolution_pages += 1
+                pixmap = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
+                cleaned, page_removed_pixels = clean_hard_watermark_pixels(
+                    pixmap,
+                    cleanup_options,
+                    page_index=p_idx,
+                    source_file_path=effective_source_path,
+                )
+                removed_pixels += page_removed_pixels
+                img_bytes = encode_cleaned_page_image(cleaned, page, cleanup_options.get("output_format", "auto"))
+                target_page = output.new_page(width=page.rect.width, height=page.rect.height)
+                target_page.insert_image(target_page.rect, stream=img_bytes)
+                pixmap = None
+                cleaned = None
                 if page_progress:
                     page_progress(page_number, total_pages)
-                continue
-            matrix = native_scan_page_matrix(page)
-            if matrix is None:
-                matrix = fallback_matrix
-            else:
-                native_resolution_pages += 1
-            pixmap = page.get_pixmap(matrix=matrix, alpha=False, colorspace=fitz.csRGB)
-            cleaned, page_removed_pixels = clean_hard_watermark_pixels(pixmap, cleanup_options, page_index=p_idx)
-            removed_pixels += page_removed_pixels
-            target_page = output.new_page(width=page.rect.width, height=page.rect.height)
-            target_page.insert_image(target_page.rect, pixmap=cleaned)
-            pixmap = None
-            cleaned = None
-            if page_progress:
-                page_progress(page_number, total_pages)
-        source.close()
+        finally:
+            source.close()
 
     if source_metadata:
         output.set_metadata(source_metadata)
+    if source_toc:
+        try:
+            output.set_toc(source_toc)
+        except Exception:
+            pass
 
     if removed_pixels == 0:
         output.close()
+        if pure_ai_mode:
+            raise RuntimeError("当前处于仅 AI 修复模式，未检测到有效涂抹区域，请先在「手动涂抹画板」中涂抹水印后再处理")
         raise RuntimeError("未发现符合阈值的浅色硬水印像素")
 
     output.save(output_path, garbage=4, deflate=True)
@@ -4852,16 +5304,18 @@ def format_hard_watermark_preview_info(
     levels_enabled = bool(cleanup_options.get("levels_enabled"))
 
     if ai_enabled:
-        msg = f"{prefix}已使用 LaMa 深度学习 AI 修复 {removed_pixels:,} 个水印像素"
-        if levels_enabled:
-            msg += "（联合色阶差去除模式）"
-        return msg
+        if removed_pixels > 0:
+            msg = f"{prefix}已使用 LaMa 深度学习 AI 修复 {removed_pixels:,} 个水印像素"
+            if levels_enabled:
+                msg += "（联合色阶差去除模式）"
+            return msg
+        return f"{prefix}当前页尚未涂抹水印区域（请在手动涂抹画板中涂抹后再生成修复预览）"
 
     if removed_pixels > 0:
         return f"{prefix}已识别并清理 {removed_pixels:,} 个硬水印像素"
     if is_pipeline:
         return ""
-    return "未检测到符合设定阈值的浅色硬水印像素（若水印较深或为彩色，请框选区域分析色阶或开启 LaMa AI 修复）"
+    return "未检测到符合设定阈值的浅色硬水印像素（若水印较深或为彩色，请框选区域分析色阶或开启硬水印AI修复清除）"
 
 
 def render_pdf_preview_effect_pipeline(input_path: str, password: str, page_number: int, active_modes: list[str], options: dict):
@@ -5014,6 +5468,7 @@ def render_pdf_preview_effect_pipeline(input_path: str, password: str, page_numb
                     cleanup_options,
                     page_index=selected_page,
                     stats_out=hw_stats,
+                    source_file_path=input_path,
                 )
                 pixmap = cleaned
                 hw_info = format_hard_watermark_preview_info(
@@ -5035,14 +5490,14 @@ def render_pdf_preview_effect_pipeline(input_path: str, password: str, page_numb
                 colorspace=fitz.csRGB,
             )
 
-        preview_image = pixmap.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
+        preview_image, out_w, out_h = encode_preview_jpeg(pixmap)
         combined_info = "；".join(info_parts) if info_parts else "已生成组合处理预览效果"
         return {
             "ok": True,
             "page": selected_page,
             "pageCount": document.page_count,
-            "width": pixmap.width,
-            "height": pixmap.height,
+            "width": out_w,
+            "height": out_h,
             "renderScale": render_scale,
             "skipped": skipped_hard_watermark,
             "dataUrl": "data:image/jpeg;base64," + base64.b64encode(preview_image).decode("ascii"),
@@ -5129,6 +5584,7 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
                     cleanup_options,
                     page_index=selected_page,
                     stats_out=hw_stats,
+                    source_file_path=input_path,
                 )
                 info = format_hard_watermark_preview_info(
                     cleanup_options,
@@ -5137,13 +5593,13 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
                     is_pipeline=False,
                 )
                 skipped = False
-            preview_image = cleaned.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
+            preview_image, out_w, out_h = encode_preview_jpeg(cleaned)
             return {
                 "ok": True,
                 "page": selected_page,
                 "pageCount": document.page_count,
-                "width": cleaned.width,
-                "height": cleaned.height,
+                "width": out_w,
+                "height": out_h,
                 "renderScale": matrix.a,
                 "removedPixels": removed_pixels,
                 "skipped": skipped,
@@ -5473,10 +5929,14 @@ def run_pipeline_file_job(
                     current_file = step_output
                     modified_by_any = True
                     skip_pages_count = len(resolve_hard_watermark_skip_pages(options, file_path))
-                    if options.get("hardWatermarkColors"):
+                    if options.get("hardWatermarkAiEnabled"):
+                        msg = "已使用 AI 修复清理硬水印"
+                        if options.get("hardWatermarkLevelsEnabled"):
+                            msg += "（联合色阶差）"
+                    elif options.get("hardWatermarkColors"):
                         msg = f"已按 {len(options['hardWatermarkColors'])} 个分析色阶清理硬水印"
                     else:
-                        msg = "已清理硬水印"
+                        msg = "已按色阶差清理硬水印"
                     if native_pages:
                         msg += f"（{native_pages} 页保持原图分辨率）"
                     if skip_pages_count:
@@ -5484,7 +5944,7 @@ def run_pipeline_file_job(
                     step_results.append(msg)
                 except RuntimeError as exc:
                     err_msg = str(exc)
-                    if "未发现符合阈值的浅色硬水印像素" in err_msg or "所有页面均已设为跳过" in err_msg:
+                    if "未发现符合阈值的浅色硬水印像素" in err_msg or "所有页面均已设为跳过" in err_msg or "未检测到有效涂抹区域" in err_msg:
                         if not is_multi:
                             raise
                     else:
@@ -5624,7 +6084,10 @@ def run_pipeline_batch(modes, files, output_dir, options, progress_callback, inp
         emit_result(index, item)
         return {"ok": True, "items": results}
 
-    concurrency = min(DEFAULT_CONCURRENCY, len(jobs) or 1)
+    if "hardWatermark" in modes and options.get("hardWatermarkAiEnabled"):
+        concurrency = 1
+    else:
+        concurrency = min(DEFAULT_CONCURRENCY, len(jobs) or 1)
     next_job = 0
     active = {}
     try:
@@ -5893,6 +6356,8 @@ def run_unlock_batch(files, output_dir, options, progress_callback, input_callba
 
 def run(payload, progress_callback=None, input_callback=None):
     mode = payload.get("mode")
+    if mode == "unload-lama":
+        return unload_lama_sessions()
     if mode == "recover-password":
         # 找回口令不产生输出文件，也不需要输出目录，故在通用批处理校验之前处理。
         return recover_pdf_password(
@@ -6063,10 +6528,14 @@ def run(payload, progress_callback=None, input_callback=None):
                     final_output = output
 
                 skip_pages_count = len(resolve_hard_watermark_skip_pages(options, file_path))
-                if options.get("hardWatermarkColors"):
+                if options.get("hardWatermarkAiEnabled"):
+                    message = "已使用 AI 修复清理硬水印"
+                    if options.get("hardWatermarkLevelsEnabled"):
+                        message += "（联合色阶差）"
+                elif options.get("hardWatermarkColors"):
                     message = f"已按 {len(options['hardWatermarkColors'])} 个分析色阶清理硬水印"
                 else:
-                    message = "已实验性清理硬水印"
+                    message = "已按色阶差清理硬水印"
                 if native_resolution_pages:
                     message += f"，{native_resolution_pages} 页保持原图分辨率"
                 if fallback_pages:

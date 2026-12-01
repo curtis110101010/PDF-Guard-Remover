@@ -1302,6 +1302,253 @@ Q
         finally:
             out_doc.close()
 
+    def test_hard_watermark_brush_file_isolation_and_rect_shape(self):
+        strokes = [
+            {
+                "file": "/tmp/file_a.pdf",
+                "page": 0,
+                "shape": "rect",
+                "rect": {"x0": 0.1, "y0": 0.2, "x1": 0.3, "y1": 0.4},
+            },
+            {
+                "file": "/tmp/file_b.pdf",
+                "page": 0,
+                "points": [{"x": 0.7, "y": 0.7}],
+                "size": 24,
+            },
+            {
+                "file": "/tmp/file_a.pdf",
+                "page": 0,
+                "applyAllFiles": True,
+                "shape": "rect",
+                "rect": {"x0": 0.5, "y0": 0.1, "x1": 0.6, "y1": 0.2},
+            },
+        ]
+        mask_a = worker.render_brush_strokes_to_mask(
+            strokes, 800, 600, page_index=0, scope="allPages", source_file_path="/tmp/file_a.pdf"
+        )
+        self.assertEqual(mask_a[180, 160], 255)   # file_a rect
+        self.assertEqual(mask_a[420, 560], 0)     # file_b stroke excluded
+        self.assertEqual(mask_a[90, 440], 255)    # applyAllFiles rect included
+
+        mask_b = worker.render_brush_strokes_to_mask(
+            strokes, 800, 600, page_index=0, scope="allPages", source_file_path="/tmp/file_b.pdf"
+        )
+        self.assertEqual(mask_b[180, 160], 0)     # file_a rect excluded
+        self.assertEqual(mask_b[420, 560], 255)   # file_b stroke included
+        self.assertEqual(mask_b[90, 440], 255)    # applyAllFiles rect included
+
+    def test_hard_watermark_ai_current_page_preserves_untouched_pages_and_toc(self):
+        pdf_path = os.path.join(self.dir_path, "ai_toc_preserve.pdf")
+        out_path = os.path.join(self.dir_path, "ai_toc_preserve_out.pdf")
+        doc = fitz.open()
+        for idx in range(3):
+            page = doc.new_page(width=400, height=400)
+            page.insert_text((40, 80), f"Vector Page {idx + 1}", fontsize=18, color=(0, 0, 0))
+            page.draw_rect(fitz.Rect(100, 150, 300, 220), fill=(0.8, 0.8, 0.8), color=None)
+        doc.set_toc([[1, "Section One", 1], [1, "Section Two", 2], [1, "Section Three", 3]])
+        doc.save(pdf_path)
+        doc.close()
+
+        class DummyIO:
+            def __init__(self, name, shape):
+                self.name = name
+                self.shape = shape
+
+        class DummySession:
+            def get_inputs(self):
+                return [DummyIO("image", [1, 3, 512, 512]), DummyIO("mask", [1, 1, 512, 512])]
+
+            def get_outputs(self):
+                return [DummyIO("output", [1, 3, 512, 512])]
+
+            def run(self, _out_names, feed):
+                return [np.ones_like(feed["image"], dtype=np.float32) * 255.0]
+
+        options = {
+            "hardWatermarkAiEnabled": True,
+            "hardWatermarkLevelsEnabled": False,
+            "hardWatermarkBrushScope": "currentPage",
+            "hardWatermarkBrushStrokes": [
+                {
+                    "file": pdf_path,
+                    "page": 1,
+                    "shape": "rect",
+                    "rect": {"x0": 0.25, "y0": 0.35, "x1": 0.75, "y1": 0.55},
+                }
+            ],
+        }
+        with mock.patch.object(worker, "get_lama_session", return_value=(DummySession(), "dummy.onnx")):
+            worker.remove_hard_watermark(pdf_path, out_path, "", options, source_file_path=pdf_path)
+
+        out_doc = fitz.open(out_path)
+        try:
+            self.assertEqual(out_doc.page_count, 3)
+            self.assertIn("Vector Page 1", out_doc[0].get_text())
+            self.assertEqual(len(out_doc[0].get_images()), 0)
+            self.assertEqual(len(out_doc[1].get_images()), 1)
+            self.assertIn("Vector Page 3", out_doc[2].get_text())
+            self.assertEqual(len(out_doc[2].get_images()), 0)
+            toc = out_doc.get_toc()
+            self.assertEqual([item[:3] for item in toc], [[1, "Section One", 1], [1, "Section Two", 2], [1, "Section Three", 3]])
+        finally:
+            out_doc.close()
+
+    def test_hard_watermark_pipeline_multi_file_no_nested_pool_crash(self):
+        pdf1 = self.create_hard_watermark_pdf("pipe_hw_1.pdf", pages=2)
+        pdf2 = self.create_hard_watermark_pdf("pipe_hw_2.pdf", pages=2)
+        out_dir = os.path.join(self.dir_path, "pipe_hw_out")
+        res = worker.run({
+            "mode": "pipeline",
+            "modes": ["unlock", "hardWatermark"],
+            "files": [pdf1, pdf2],
+            "outputDir": out_dir,
+            "options": {
+                "hardWatermarkPreset": "standard",
+                "hardWatermarkQuality": "balanced",
+            },
+        })
+        self.assertTrue(res.get("ok"))
+        items = res.get("items") or []
+        self.assertEqual(len(items), 2)
+        for item in items:
+            self.assertTrue(item.get("ok"), msg=item.get("message"))
+            self.assertTrue(os.path.isfile(item.get("output", "")))
+
+    def test_hard_watermark_adaptive_background_and_output_compression(self):
+        pdf_path = os.path.join(self.dir_path, "cream_paper.pdf")
+        out_adaptive = os.path.join(self.dir_path, "cream_adaptive.pdf")
+        out_white = os.path.join(self.dir_path, "cream_white.pdf")
+
+        doc = fitz.open()
+        page = doc.new_page(width=400, height=400)
+        page.draw_rect(fitz.Rect(0, 0, 400, 400), fill=(240 / 255.0, 232 / 255.0, 210 / 255.0), color=None)
+        page.draw_rect(fitz.Rect(120, 140, 280, 260), fill=(195 / 255.0, 195 / 255.0, 195 / 255.0), color=None)
+        doc.save(pdf_path)
+        doc.close()
+
+        worker.remove_hard_watermark(
+            pdf_path,
+            out_adaptive,
+            "",
+            {"hardWatermarkPreset": "standard", "hardWatermarkBgFill": "adaptive"},
+        )
+        doc_a = fitz.open(out_adaptive)
+        try:
+            pix_a = doc_a[0].get_pixmap(alpha=False, colorspace=fitz.csRGB)
+            arr_a = np.frombuffer(pix_a.samples, dtype=np.uint8).reshape((pix_a.height, pix_a.width, 3))
+            center_a = arr_a[pix_a.height // 2, pix_a.width // 2]
+            self.assertGreater(int(center_a[0]), int(center_a[2]) + 15)
+            self.assertLess(int(center_a[2]), 225)
+        finally:
+            doc_a.close()
+
+        worker.remove_hard_watermark(
+            pdf_path,
+            out_white,
+            "",
+            {"hardWatermarkPreset": "standard", "hardWatermarkBgFill": "white"},
+        )
+        doc_w = fitz.open(out_white)
+        try:
+            pix_w = doc_w[0].get_pixmap(alpha=False, colorspace=fitz.csRGB)
+            arr_w = np.frombuffer(pix_w.samples, dtype=np.uint8).reshape((pix_w.height, pix_w.width, 3))
+            center_w = arr_w[pix_w.height // 2, pix_w.width // 2]
+            self.assertGreaterEqual(int(center_w.min()), 250)
+        finally:
+            doc_w.close()
+
+        rng = np.random.default_rng(42)
+        noisy_rgb = rng.integers(30, 230, size=(300, 300, 3), dtype=np.uint8)
+        noisy_pix = fitz.Pixmap(fitz.csRGB, 300, 300, noisy_rgb.tobytes(), False)
+        dummy_doc = fitz.open()
+        dummy_page = dummy_doc.new_page(width=300, height=300)
+        try:
+            jpg_bytes = worker.encode_cleaned_page_image(noisy_pix, dummy_page, "jpeg")
+            png_bytes = worker.encode_cleaned_page_image(noisy_pix, dummy_page, "png")
+            auto_bytes = worker.encode_cleaned_page_image(noisy_pix, dummy_page, "auto")
+            self.assertTrue(jpg_bytes.startswith(b"\xff\xd8"))
+            self.assertTrue(png_bytes.startswith(b"\x89PNG"))
+            self.assertTrue(auto_bytes.startswith(b"\xff\xd8"))
+            self.assertLess(len(jpg_bytes), len(png_bytes))
+        finally:
+            dummy_doc.close()
+
+    def test_hard_watermark_color_analysis_exclude_dark_and_vectorized(self):
+        pdf_path = os.path.join(self.dir_path, "color_exclude_dark.pdf")
+        doc = fitz.open()
+        page = doc.new_page(width=400, height=400)
+        page.insert_text((40, 120), "BLACK TEXT BODY", fontsize=28, color=(0, 0, 0))
+        page.draw_rect(fitz.Rect(40, 200, 260, 280), fill=(210 / 255.0, 90 / 255.0, 90 / 255.0), color=None)
+        doc.save(pdf_path)
+        doc.close()
+
+        res_excluded = worker.analyze_watermark_colors(
+            pdf_path, "", 0, {"clip": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}, "tolerance": 24, "excludeDarkText": True}
+        )
+        self.assertTrue(res_excluded["ok"])
+        self.assertFalse(any(c.get("isDark") for c in res_excluded["colors"]))
+        self.assertTrue(any(c["r"] > 170 and c["g"] < 130 for c in res_excluded["colors"]))
+
+        res_included = worker.analyze_watermark_colors(
+            pdf_path, "", 0, {"clip": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}, "tolerance": 24, "excludeDarkText": False}
+        )
+        self.assertTrue(res_included["ok"])
+        self.assertTrue(any(c.get("isDark") for c in res_included["colors"]))
+
+    def test_lama_inpaint_non_square_roi_normalized_output_and_dark_text_protection(self):
+        class DummyIO:
+            def __init__(self, name, shape):
+                self.name = name
+                self.shape = shape
+
+        class NormalizedOutputSession:
+            def __init__(self):
+                self.observed_shapes = []
+
+            def get_inputs(self):
+                return [DummyIO("image", [1, 3, 512, 512]), DummyIO("mask", [1, 1, 512, 512])]
+
+            def get_outputs(self):
+                return [DummyIO("output", [1, 3, 512, 512])]
+
+            def run(self, _out_names, feed):
+                self.observed_shapes.append(feed["image"].shape)
+                # Return normalized [0, 1] white image to verify automatic 0..1 -> 0..255 scaling
+                return [np.ones_like(feed["image"], dtype=np.float32)]
+
+        img = np.ones((400, 900, 3), dtype=np.uint8) * 245
+        img[180:220, 100:800] = [180, 120, 120]
+        mask = np.zeros((400, 900), dtype=np.uint8)
+        mask[180:220, 100:800] = 255
+
+        session = NormalizedOutputSession()
+        out = worker.inpaint_image_with_lama(img, mask, session)
+        self.assertEqual(out.shape, (400, 900, 3))
+        self.assertTrue(len(session.observed_shapes) >= 1)
+        for shp in session.observed_shapes:
+            self.assertEqual(shp, (1, 3, 512, 512))
+        self.assertGreaterEqual(int(out[200, 450].min()), 240)
+
+        # Verify dark text protection clears dark pixels from mask while keeping watermark pixels
+        prot_img = np.ones((120, 120, 3), dtype=np.uint8) * 240
+        prot_img[30:50, 30:50] = [20, 20, 20]
+        prot_mask = np.ones((120, 120), dtype=np.uint8) * 255
+        protected = worker.apply_dark_text_protection(prot_img, prot_mask)
+        self.assertEqual(int(protected[40, 40]), 0)
+        self.assertEqual(int(protected[10, 10]), 255)
+
+    def test_unload_lama_session_cache_and_32bit_guard(self):
+        worker._LAMA_SESSION_CACHE["dummy_key"] = object()
+        res = worker.run({"mode": "unload-lama"})
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(len(worker._LAMA_SESSION_CACHE), 0)
+
+        with mock.patch.object(worker, "is_64bit_python", return_value=False):
+            with self.assertRaises(RuntimeError) as ctx:
+                worker.get_lama_session()
+            self.assertIn("64 位", str(ctx.exception))
+
 
 class TestPasswordRecovery(unittest.TestCase):
     """找回 PDF 打开密码：复用 pypdf / cryptography，无新增第三方依赖。"""

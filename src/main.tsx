@@ -170,7 +170,9 @@ const pdfTool =
     openExternal: async () => ({ ok: false }),
     openLog: async () => "",
     getLogPath: async () => "",
-    getAppInfo: async () => ({ name: "PDF Guard Remover", version: "" }),
+    getAppInfo: async () => ({ name: "PDF Guard Remover", version: "", is64Bit: true, aiSupported: true }),
+    getConfig: async () => ({ ok: true, config: {} }),
+    saveConfig: async () => ({ ok: true }),
     notifyStartupReady: () => undefined,
     getActivationState: async () => ({
       activated: false,
@@ -221,10 +223,11 @@ const pdfTool =
     installUpdate: async () => undefined,
     onUpdateStatus: () => () => undefined,
     onFilesDropped: () => () => undefined,
-    getLamaModelInfo: async () => ({ exists: false, path: "", size: 0, filename: "lama_fp32.onnx" }),
+    getLamaModelInfo: async () => ({ exists: false, path: "", size: 0, filename: "lama_fp32.onnx", supported: true }),
     selectLamaModelFile: async () => null,
     downloadLamaModel: async () => ({ ok: false, error: "请在 Electron 应用中使用模型下载功能" }),
-    deleteLamaModel: async () => ({ ok: true }),
+    cancelLamaDownload: async () => ({ ok: true }),
+    deleteLamaModel: async () => ({ ok: true, deletedPaths: [] }),
     onLamaDownloadProgress: () => () => undefined,
   } satisfies Window["pdfTool"]);
 
@@ -387,9 +390,15 @@ function App() {
   const [selectedTargetItemIds, setSelectedTargetItemIds] = useState<Record<string, string[]>>({});
   const [hardWatermarkPreset, setHardWatermarkPreset] = useState<HardWatermarkPreset>("standard");
   const [hardWatermarkQuality, setHardWatermarkQuality] = useState<HardWatermarkQuality>("balanced");
+  const [hardWatermarkOutputFormat, setHardWatermarkOutputFormat] = useState<HardWatermarkOutputFormat>("auto");
+  const [hardWatermarkBgFill, setHardWatermarkBgFill] = useState<HardWatermarkBgFill>("adaptive");
   const [hardWatermarkAiEnabled, setHardWatermarkAiEnabled] = useState(false);
   const [hardWatermarkAiMode] = useState<HardWatermarkAiMode>("brush");
   const [hardWatermarkLevelsEnabled, setHardWatermarkLevelsEnabled] = useState(false);
+  const [hardWatermarkProtectDarkText, setHardWatermarkProtectDarkText] = useState(false);
+  const [excludeDarkColorsOnAnalyze, setExcludeDarkColorsOnAnalyze] = useState(true);
+  const [customLamaModelPath, setCustomLamaModelPath] = useState("");
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [hardWatermarkSkipPagesByFile, setHardWatermarkSkipPagesByFile] = useState<Record<string, number[]>>({});
   const [hardWatermarkSkipInput, setHardWatermarkSkipInput] = useState("");
   const [hardWatermarkBrushStrokes, setHardWatermarkBrushStrokes] = useState<BrushStroke[]>([]);
@@ -400,16 +409,19 @@ function App() {
   const [lamaUninstalling, setLamaUninstalling] = useState(false);
   const [brushCanvasOpened, setBrushCanvasOpened] = useState(false);
   const [brushSize, setBrushSize] = useState(28);
-  const [brushTool, setBrushTool] = useState<"brush" | "eraser">("brush");
+  const [brushTool, setBrushTool] = useState<"brush" | "rect" | "eraser">("brush");
   const [brushPage, setBrushPage] = useState(0);
   const [brushPageInput, setBrushPageInput] = useState("1");
   const [brushFile, setBrushFile] = useState("");
   const [brushPreviewLoading, setBrushPreviewLoading] = useState(false);
   const [brushPreviewResult, setBrushPreviewResult] = useState<PdfPreviewEffectResponse | null>(null);
   const [brushViewTab, setBrushViewTab] = useState<"canvas" | "preview">("canvas");
+  const [brushCompareOriginal, setBrushCompareOriginal] = useState(false);
   const [brushCursorPos, setBrushCursorPos] = useState<{ x: number; y: number; visible: boolean }>({ x: 0, y: 0, visible: false });
   const [brushZoom, setBrushZoom] = useState(100);
   const [brushFitZoom, setBrushFitZoom] = useState(100);
+  const [brushHdTile, setBrushHdTile] = useState<PdfPreviewRegionResponse | null>(null);
+  const [brushRectDraft, setBrushRectDraft] = useState<NormalizedPageRect | null>(null);
   const [isSpacePressed, setIsSpacePressed] = useState(false);
 
   const isPaintingRef = useRef(false);
@@ -417,9 +429,15 @@ function App() {
   const isPanningRef = useRef(false);
   const panStartRef = useRef<{ x: number; y: number; scrollLeft: number; scrollTop: number }>({ x: 0, y: 0, scrollLeft: 0, scrollTop: 0 });
   const currentStrokeRef = useRef<BrushStroke | null>(null);
+  const brushShiftStartRef = useRef<{ x: number; y: number } | null>(null);
+  const brushRectStartRef = useRef<{ x: number; y: number } | null>(null);
+  const brushRectDraftRef = useRef<NormalizedPageRect | null>(null);
   const brushBaseCanvasRef = useRef<HTMLCanvasElement>(null);
   const brushOverlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const brushContainerRef = useRef<HTMLDivElement>(null);
+  const brushPageRef = useRef<HTMLDivElement>(null);
+  const brushHdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const brushHdRequestRef = useRef(0);
   const brushWheelCleanupRef = useRef<() => void>(() => undefined);
   const [pickedWatermarkColors, setPickedWatermarkColors] = useState<PickedWatermarkColor[]>([]);
   const [pickedColorTolerance, setPickedColorTolerance] = useState(24);
@@ -483,7 +501,12 @@ function App() {
   const [taskProgress, setTaskProgress] = useState<Record<string, PdfProcessProgress>>({});
   const [error, setError] = useState("");
   const [changelogOpened, setChangelogOpened] = useState(false);
-  const [appInfo, setAppInfo] = useState<{ name: string; version: string }>({ name: "PDF Guard Remover", version: "" });
+  const [appInfo, setAppInfo] = useState<{ name: string; version: string; arch?: string; is64Bit?: boolean; aiSupported?: boolean }>({
+    name: "PDF Guard Remover",
+    version: "",
+    is64Bit: true,
+    aiSupported: true,
+  });
   const [updateInfo, setUpdateInfo] = useState<UpdateMetadataResponse | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateCheckResult, setUpdateCheckResult] = useState<{ message: string; color: "teal" | "red" } | null>(null);
@@ -546,18 +569,17 @@ function App() {
   }, []);
 
   useEffect(() => {
-    pdfTool.getLamaModelInfo?.().then((info) => {
-      if (info) setLamaModelInfo(info);
-    }).catch(() => undefined);
-
     const cleanup = pdfTool.onLamaDownloadProgress?.((p) => {
       setLamaDownloadProgress(p);
       if (p.status === "completed") {
         setLamaDownloading(false);
-        pdfTool.getLamaModelInfo?.().then((info) => {
+        pdfTool.getLamaModelInfo?.(customLamaModelPath || undefined).then((info) => {
           if (info) setLamaModelInfo(info);
         }).catch(() => undefined);
         showImportFeedback("LaMa AI 深度学习模型下载完成，已就绪！", "success");
+      } else if (p.status === "canceled") {
+        setLamaDownloading(false);
+        showImportFeedback("已取消 LaMa AI 模型下载", "info");
       } else if (p.status === "error") {
         setLamaDownloading(false);
         showImportFeedback(`模型下载失败：${p.error || "未知网络错误"}`, "warning");
@@ -567,7 +589,7 @@ function App() {
     return () => {
       cleanup?.();
     };
-  }, [showImportFeedback]);
+  }, [customLamaModelPath, showImportFeedback]);
 
   const handleUninstallLamaModel = useCallback(async () => {
     setLamaUninstalling(true);
@@ -578,9 +600,15 @@ function App() {
       }
       const res = await pdfTool.deleteLamaModel(lamaModelInfo?.path);
       if (res?.ok) {
-        const info = await pdfTool.getLamaModelInfo?.();
-        setLamaModelInfo(info && info.exists ? info : null);
-        showImportFeedback("LaMa 模型已成功卸载，已释放磁盘空间", "success");
+        setCustomLamaModelPath("");
+        const info = await pdfTool.getLamaModelInfo?.("");
+        setLamaModelInfo(info || null);
+        showImportFeedback(
+          res.detachedCustomPath && (!res.deletedPaths || res.deletedPaths.length === 0)
+            ? "已取消关联本地自定义模型（外部原文件保留）"
+            : "LaMa 模型已成功卸载，已释放磁盘空间",
+          "success",
+        );
       } else {
         showImportFeedback(`卸载失败：${res?.error || "请检查文件访问权限"}`, "warning");
       }
@@ -608,7 +636,27 @@ function App() {
   const isBlacklisted = Boolean(activationState?.blacklisted);
   const trialRemaining = activationState ? activationState.trialRemaining : 1;
   const licenseAllowsRun = !isBlacklisted && (isActivated || (trialRemaining > 0 && files.length <= trialRemaining));
-  const canRun = files.length > 0 && selectedModes.length > 0 && (replaceOriginal || outputDir.length > 0) && licenseAllowsRun;
+  const isAiSupported = appInfo.aiSupported !== false && lamaModelInfo?.supported !== false;
+  const hasAnyActiveBrushStroke = useMemo(
+    () =>
+      hardWatermarkBrushStrokes.some((s) => {
+        if (s.isEraser) return false;
+        if (s.file && !s.applyAllFiles && !files.includes(s.file)) return false;
+        if (s.shape === "rect" && s.rect) return s.rect.x1 > s.rect.x0 && s.rect.y1 > s.rect.y0;
+        return s.points.length > 0;
+      }),
+    [hardWatermarkBrushStrokes, files],
+  );
+  const aiGuardError = (selectedModes.includes("hardWatermark") && hardWatermarkAiEnabled)
+    ? !isAiSupported
+      ? (lamaModelInfo?.unsupportedReason || "硬水印 AI 修复清除仅支持 64 位系统，请关闭 AI 修复并改用色阶差模式")
+      : !lamaModelInfo?.exists
+        ? "已开启硬水印 AI 修复清除，请先下载或加载本地 LaMa 模型"
+        : !hardWatermarkLevelsEnabled && !hasAnyActiveBrushStroke
+          ? "已开启仅 AI 修复模式，请先打开手动涂抹画板涂抹水印区域，或开启「与色阶差去除模式并用」"
+          : ""
+    : "";
+  const canRun = files.length > 0 && selectedModes.length > 0 && (replaceOriginal || outputDir.length > 0) && licenseAllowsRun && !aiGuardError;
   const currentPageColorSelections = colorAnalysisSelections.filter(
     (selection) => selection.file === previewFile && selection.page === previewPage,
   );
@@ -620,11 +668,13 @@ function App() {
     ? "请先选择至少一个 PDF 文件或导入文件夹"
     : !replaceOriginal && !outputDir
       ? "还差一步：请选择输出目录"
-      : !licenseAllowsRun
-        ? trialRemaining > 0
-          ? `未激活版本支持试用导出 ${trialRemaining} 个文件，当前任务包含 ${files.length} 个文件，请减少文件数量或先激活软件`
-          : "未激活版本的试用导出额度已用完（支持试用导出 1 次），导出保存文件需先激活软件"
-        : "";
+      : aiGuardError
+        ? aiGuardError
+        : !licenseAllowsRun
+          ? trialRemaining > 0
+            ? `未激活版本支持试用导出 ${trialRemaining} 个文件，当前任务包含 ${files.length} 个文件，请减少文件数量或先激活软件`
+            : "未激活版本的试用导出额度已用完（支持试用导出 1 次），导出保存文件需先激活软件"
+          : "";
 
   useEffect(() => pdfTool.onFilesDropped((paths) => { void addFiles(paths, false); }), []);
   useEffect(() => pdfTool.onProcessPasswordRequired((request) => {
@@ -640,9 +690,109 @@ function App() {
     }
   }), []);
   useEffect(() => {
-    pdfTool.getAppInfo().then(setAppInfo).catch(() => undefined);
+    let cancelled = false;
+    const initAppAndConfig = async () => {
+      const [infoRes, cfgRes] = await Promise.all([
+        pdfTool.getAppInfo().catch(() => null),
+        pdfTool.getConfig?.().catch(() => null),
+      ]);
+      if (cancelled) return;
+      if (infoRes) {
+        setAppInfo(infoRes);
+        if (infoRes.aiSupported === false) {
+          setHardWatermarkAiEnabled(false);
+        }
+      }
+      const cfg = cfgRes?.ok && cfgRes.config ? cfgRes.config : {};
+      if (typeof cfg.outputDir === "string" && cfg.outputDir) setOutputDir(cfg.outputDir);
+      if (cfg.hardWatermarkPreset && ["light", "standard", "strong"].includes(cfg.hardWatermarkPreset)) {
+        setHardWatermarkPreset(cfg.hardWatermarkPreset);
+      }
+      if (cfg.hardWatermarkQuality && ["balanced", "high"].includes(cfg.hardWatermarkQuality)) {
+        setHardWatermarkQuality(cfg.hardWatermarkQuality);
+      }
+      if (cfg.hardWatermarkOutputFormat && ["auto", "jpeg", "png"].includes(cfg.hardWatermarkOutputFormat)) {
+        setHardWatermarkOutputFormat(cfg.hardWatermarkOutputFormat);
+      }
+      if (cfg.hardWatermarkBgFill && ["adaptive", "white"].includes(cfg.hardWatermarkBgFill)) {
+        setHardWatermarkBgFill(cfg.hardWatermarkBgFill);
+      }
+      if (typeof cfg.hardWatermarkLevelsEnabled === "boolean") {
+        setHardWatermarkLevelsEnabled(cfg.hardWatermarkLevelsEnabled);
+      }
+      if (typeof cfg.hardWatermarkProtectDarkText === "boolean") {
+        setHardWatermarkProtectDarkText(cfg.hardWatermarkProtectDarkText);
+      }
+      if (typeof cfg.pickedColorTolerance === "number") {
+        setPickedColorTolerance(Math.max(2, Math.min(60, cfg.pickedColorTolerance)));
+      }
+      if (typeof cfg.brushSize === "number") {
+        setBrushSize(Math.max(6, Math.min(80, cfg.brushSize)));
+      }
+      if (cfg.hardWatermarkBrushScope && ["currentPage", "allPages"].includes(cfg.hardWatermarkBrushScope)) {
+        setHardWatermarkBrushScope(cfg.hardWatermarkBrushScope);
+      }
+      if (typeof cfg.excludeDarkColorsOnAnalyze === "boolean") {
+        setExcludeDarkColorsOnAnalyze(cfg.excludeDarkColorsOnAnalyze);
+      }
+      if (typeof cfg.customLamaModelPath === "string") {
+        setCustomLamaModelPath(cfg.customLamaModelPath);
+      }
+      if (typeof cfg.hardWatermarkAiEnabled === "boolean") {
+        setHardWatermarkAiEnabled(infoRes?.aiSupported === false ? false : cfg.hardWatermarkAiEnabled);
+      }
+      const modelInfo = await pdfTool.getLamaModelInfo?.(cfg.customLamaModelPath || undefined).catch(() => null);
+      if (!cancelled && modelInfo) {
+        setLamaModelInfo(modelInfo);
+        if (modelInfo.supported === false) {
+          setHardWatermarkAiEnabled(false);
+        }
+      }
+      if (!cancelled) setConfigLoaded(true);
+    };
+    void initAppAndConfig();
     pdfTool.getActivationState().then(setActivationState).catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  useEffect(() => {
+    if (!configLoaded) return;
+    const timer = window.setTimeout(() => {
+      void pdfTool.saveConfig?.({
+        outputDir,
+        hardWatermarkPreset,
+        hardWatermarkQuality,
+        hardWatermarkOutputFormat,
+        hardWatermarkBgFill,
+        hardWatermarkAiEnabled,
+        hardWatermarkLevelsEnabled,
+        hardWatermarkProtectDarkText,
+        pickedColorTolerance,
+        brushSize,
+        hardWatermarkBrushScope,
+        excludeDarkColorsOnAnalyze,
+        customLamaModelPath,
+      });
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [
+    configLoaded,
+    outputDir,
+    hardWatermarkPreset,
+    hardWatermarkQuality,
+    hardWatermarkOutputFormat,
+    hardWatermarkBgFill,
+    hardWatermarkAiEnabled,
+    hardWatermarkLevelsEnabled,
+    hardWatermarkProtectDarkText,
+    pickedColorTolerance,
+    brushSize,
+    hardWatermarkBrushScope,
+    excludeDarkColorsOnAnalyze,
+    customLamaModelPath,
+  ]);
   useEffect(() => pdfTool.onActivationStateChanged(setActivationState), []);
   useEffect(() => {
     if (!startupVisible && activationState !== null) {
@@ -902,6 +1052,10 @@ function App() {
     sourcePasswordsRef.current = {};
     setSourcePasswords({});
     setHardWatermarkSkipPagesByFile({});
+    setHardWatermarkBrushStrokes([]);
+    setColorAnalysisSelections([]);
+    setPickedWatermarkColors([]);
+    setColorAnalysisStats(null);
     setProcessPasswordRequest(null);
     setPasswordPromptOpened(false);
     setResults([]);
@@ -928,6 +1082,15 @@ function App() {
       delete next[file];
       return next;
     });
+    setHardWatermarkBrushStrokes((current) => current.filter((s) => s.file !== file || s.applyAllFiles));
+    setColorAnalysisSelections((current) => {
+      const next = current.filter((sel) => sel.file !== file);
+      if (next.length !== current.length) {
+        setPickedWatermarkColors(mergeWatermarkColors(next.map((item) => item.colors)));
+        if (!next.length) setColorAnalysisStats(null);
+      }
+      return next;
+    });
     if (processPasswordRequest?.file === file) {
       setProcessPasswordRequest(null);
       setPasswordPromptOpened(false);
@@ -940,7 +1103,9 @@ function App() {
   const loadPreview = async (file: string, page: number) => {
     if (!file || previewLoading) return;
     previewHdRequestRef.current += 1;
+    brushHdRequestRef.current += 1;
     setPreviewHdTile(null);
+    setBrushHdTile(null);
     setPreviewLoading(true);
     setPreviewError("");
     const response = await pdfTool.previewPdf(file, sourcePasswordForFile(file), page).catch(
@@ -958,6 +1123,12 @@ function App() {
     setPreviewLoading(false);
   };
 
+  const strokeMatchesFile = useCallback(
+    (stroke: BrushStroke, targetFile: string) =>
+      Boolean(stroke.applyAllFiles || !stroke.file || !targetFile || stroke.file === targetFile),
+    [],
+  );
+
   const openBrushCanvas = () => {
     const file = brushFile && files.includes(brushFile) ? brushFile : (previewFile && files.includes(previewFile) ? previewFile : files[0]);
     if (!file) return;
@@ -965,7 +1136,9 @@ function App() {
     setBrushPage(previewPage || 0);
     setBrushPageInput(String((previewPage || 0) + 1));
     setBrushViewTab("canvas");
+    setBrushCompareOriginal(false);
     setBrushPreviewResult(null);
+    setBrushHdTile(null);
     setBrushCanvasOpened(true);
     void loadPreview(file, previewPage || 0);
   };
@@ -975,16 +1148,20 @@ function App() {
     setBrushFile(file);
     setBrushPage(0);
     setBrushPageInput("1");
+    setBrushCompareOriginal(false);
     setBrushPreviewResult(null);
     setBrushViewTab("canvas");
+    setBrushHdTile(null);
     void loadPreview(file, 0);
   };
 
   const changeBrushPage = (page: number) => {
     setBrushPage(page);
     setBrushPageInput(String(page + 1));
+    setBrushCompareOriginal(false);
     setBrushPreviewResult(null);
     setBrushViewTab("canvas");
+    setBrushHdTile(null);
     void loadPreview(brushFile || files[0], page);
   };
 
@@ -998,12 +1175,34 @@ function App() {
     }
   };
 
-  const undoBrushStroke = () => {
-    setHardWatermarkBrushStrokes((prev) => prev.slice(0, -1));
+  const undoBrushStroke = useCallback(() => {
+    const activeFile = brushFile && files.includes(brushFile) ? brushFile : (files[0] || "");
+    setHardWatermarkBrushStrokes((prev) => {
+      for (let i = prev.length - 1; i >= 0; i -= 1) {
+        if (strokeMatchesFile(prev[i], activeFile)) {
+          return [...prev.slice(0, i), ...prev.slice(i + 1)];
+        }
+      }
+      return prev.slice(0, -1);
+    });
+  }, [brushFile, files, strokeMatchesFile]);
+
+  const clearCurrentFileBrushStrokes = () => {
+    const activeFile = brushFile && files.includes(brushFile) ? brushFile : (files[0] || "");
+    if (!activeFile || files.length <= 1) {
+      setHardWatermarkBrushStrokes([]);
+      return;
+    }
+    setHardWatermarkBrushStrokes((prev) => prev.filter((s) => !strokeMatchesFile(s, activeFile)));
   };
 
-  const clearBrushStrokes = () => {
-    setHardWatermarkBrushStrokes([]);
+  const applyBrushStrokesToAllFiles = () => {
+    if (files.length <= 1) return;
+    const activeFile = brushFile && files.includes(brushFile) ? brushFile : (files[0] || "");
+    setHardWatermarkBrushStrokes((prev) =>
+      prev.map((s) => (strokeMatchesFile(s, activeFile) ? { ...s, applyAllFiles: true } : s)),
+    );
+    showImportFeedback(`已将当前涂抹区域应用到全部 ${files.length} 个文件`, "success");
   };
 
   const redrawBrushCanvas = useCallback(() => {
@@ -1014,14 +1213,16 @@ function App() {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const w = canvas.width;
     const h = canvas.height;
+    const activeFile = brushFile && files.includes(brushFile) ? brushFile : (files[0] || "");
 
     for (const stroke of hardWatermarkBrushStrokes) {
+      if (!strokeMatchesFile(stroke, activeFile)) {
+        continue;
+      }
       if (hardWatermarkBrushScope === "currentPage" && stroke.page !== brushPage) {
         continue;
       }
-      const pts = stroke.points;
-      if (!pts || !pts.length) continue;
-      const strokeRadius = Math.max(2, (stroke.size * (w / 800) / 2));
+
       ctx.save();
       if (stroke.isEraser) {
         ctx.globalCompositeOperation = "destination-out";
@@ -1029,9 +1230,28 @@ function App() {
         ctx.fillStyle = "rgba(0, 0, 0, 1)";
       } else {
         ctx.globalCompositeOperation = "source-over";
-        ctx.strokeStyle = "rgba(255, 60, 60, 0.45)";
-        ctx.fillStyle = "rgba(255, 60, 60, 0.45)";
+        ctx.strokeStyle = "#ff3c3c";
+        ctx.fillStyle = "#ff3c3c";
       }
+
+      if (stroke.shape === "rect" && stroke.rect) {
+        const rx = stroke.rect.x0 * w;
+        const ry = stroke.rect.y0 * h;
+        const rw = (stroke.rect.x1 - stroke.rect.x0) * w;
+        const rh = (stroke.rect.y1 - stroke.rect.y0) * h;
+        if (rw > 0 && rh > 0) {
+          ctx.fillRect(rx, ry, rw, rh);
+        }
+        ctx.restore();
+        continue;
+      }
+
+      const pts = stroke.points;
+      if (!pts || !pts.length) {
+        ctx.restore();
+        continue;
+      }
+      const strokeRadius = Math.max(2, (stroke.size * (w / 800) / 2));
       ctx.lineWidth = strokeRadius * 2;
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
@@ -1055,7 +1275,10 @@ function App() {
       }
       ctx.restore();
     }
-  }, [hardWatermarkBrushStrokes, hardWatermarkBrushScope, brushPage]);
+  }, [hardWatermarkBrushStrokes, hardWatermarkBrushScope, brushPage, brushFile, files, strokeMatchesFile]);
+
+  const redrawBrushCanvasRef = useRef(redrawBrushCanvas);
+  redrawBrushCanvasRef.current = redrawBrushCanvas;
 
   const bindBrushContainer = useCallback((container: HTMLDivElement | null) => {
     brushWheelCleanupRef.current();
@@ -1089,13 +1312,36 @@ function App() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.code === "Space" && brushCanvasOpened && !isSpacePressedRef.current) {
-        const activeTag = (document.activeElement?.tagName || "").toLowerCase();
-        if (activeTag !== "input" && activeTag !== "textarea") {
-          e.preventDefault();
-          isSpacePressedRef.current = true;
-          setIsSpacePressed(true);
-        }
+      if (!brushCanvasOpened) return;
+      const activeTag = (document.activeElement?.tagName || "").toLowerCase();
+      if (activeTag === "input" || activeTag === "textarea") return;
+
+      if (e.code === "Space" && !isSpacePressedRef.current) {
+        e.preventDefault();
+        isSpacePressedRef.current = true;
+        setIsSpacePressed(true);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        undoBrushStroke();
+        return;
+      }
+      if (e.key === "[") {
+        e.preventDefault();
+        setBrushSize((s) => Math.max(6, s - 4));
+        return;
+      }
+      if (e.key === "]") {
+        e.preventDefault();
+        setBrushSize((s) => Math.min(80, s + 4));
+        return;
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === "b") setBrushTool("brush");
+        else if (lower === "r") setBrushTool("rect");
+        else if (lower === "e") setBrushTool("eraser");
       }
     };
     const handleKeyUp = (e: KeyboardEvent) => {
@@ -1111,61 +1357,123 @@ function App() {
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("keyup", handleKeyUp);
     };
-  }, [brushCanvasOpened]);
+  }, [brushCanvasOpened, undoBrushStroke]);
 
-  const drawBrushBaseImage = (event: React.SyntheticEvent<HTMLImageElement>) => {
-    const baseCanvas = brushBaseCanvasRef.current;
-    const overlayCanvas = brushOverlayCanvasRef.current;
-    if (!baseCanvas || !overlayCanvas || !preview?.width || !preview.height) return;
-    const pw = preview.width;
-    const ph = preview.height;
-    baseCanvas.width = pw;
-    baseCanvas.height = ph;
-    overlayCanvas.width = pw;
-    overlayCanvas.height = ph;
-    const ctx = baseCanvas.getContext("2d");
-    ctx?.drawImage(event.currentTarget, 0, 0);
-    redrawBrushCanvas();
+  useEffect(() => {
+    if (!brushCanvasOpened || !preview?.dataUrl || !preview.width || !preview.height) return;
+    let cancelled = false;
+    const img = new Image();
+    img.onload = () => {
+      if (cancelled) return;
+      const baseCanvas = brushBaseCanvasRef.current;
+      const overlayCanvas = brushOverlayCanvasRef.current;
+      if (!baseCanvas || !overlayCanvas) return;
+      const pw = preview.width!;
+      const ph = preview.height!;
+      baseCanvas.width = pw;
+      baseCanvas.height = ph;
+      overlayCanvas.width = pw;
+      overlayCanvas.height = ph;
+      const ctx = baseCanvas.getContext("2d");
+      ctx?.drawImage(img, 0, 0);
+      redrawBrushCanvasRef.current();
 
-    requestAnimationFrame(() => {
-      const container = brushContainerRef.current;
-      if (!container) return;
-      const availableWidth = Math.max(1, container.clientWidth - 32);
-      const availableHeight = Math.max(1, container.clientHeight - 32);
-      const fitZoom = clampColorPickerZoom(Math.min(100, (availableWidth / pw) * 100, (availableHeight / ph) * 100));
-      setBrushFitZoom(fitZoom);
-      setBrushZoom(fitZoom);
-      container.scrollTo({ left: 0, top: 0 });
-    });
+      requestAnimationFrame(() => {
+        if (cancelled) return;
+        const container = brushContainerRef.current;
+        if (!container) return;
+        const availableWidth = Math.max(1, container.clientWidth - 32);
+        const availableHeight = Math.max(1, container.clientHeight - 32);
+        const fitZoom = clampColorPickerZoom(Math.min(100, (availableWidth / pw) * 100, (availableHeight / ph) * 100));
+        setBrushFitZoom(fitZoom);
+        setBrushZoom(fitZoom);
+        container.scrollTo({ left: 0, top: 0 });
+      });
+    };
+    img.src = preview.dataUrl;
+    return () => {
+      cancelled = true;
+    };
+  }, [brushCanvasOpened, preview?.dataUrl, preview?.width, preview?.height]);
+
+  useEffect(() => {
+    if (brushCanvasOpened && brushViewTab === "canvas") {
+      redrawBrushCanvas();
+    }
+  }, [brushCanvasOpened, brushViewTab, redrawBrushCanvas]);
+
+  const renderBrushHdViewport = async () => {
+    const container = brushContainerRef.current;
+    const pageSurface = brushPageRef.current;
+    if (
+      !brushCanvasOpened
+      || brushViewTab !== "canvas"
+      || brushZoom < 150
+      || !preview?.dataUrl
+      || !preview.width
+      || !preview.height
+      || !(brushFile || files[0])
+      || !container
+      || !pageSurface
+    ) {
+      brushHdRequestRef.current += 1;
+      setBrushHdTile(null);
+      return;
+    }
+
+    const targetFile = brushFile && files.includes(brushFile) ? brushFile : files[0];
+    const containerBounds = container.getBoundingClientRect();
+    const pageBounds = pageSurface.getBoundingClientRect();
+    const margin = 160;
+    const left = Math.max(0, containerBounds.left - pageBounds.left - margin);
+    const top = Math.max(0, containerBounds.top - pageBounds.top - margin);
+    const right = Math.min(pageBounds.width, containerBounds.right - pageBounds.left + margin);
+    const bottom = Math.min(pageBounds.height, containerBounds.bottom - pageBounds.top + margin);
+    if (right <= left || bottom <= top || pageBounds.width <= 0 || pageBounds.height <= 0) return;
+
+    const clip: NormalizedPageRect = {
+      x0: left / pageBounds.width,
+      y0: top / pageBounds.height,
+      x1: right / pageBounds.width,
+      y1: bottom / pageBounds.height,
+    };
+    const renderScale = (preview.renderScale || 2) * brushZoom / 100 * Math.max(1, window.devicePixelRatio || 1);
+    const requestId = brushHdRequestRef.current + 1;
+    brushHdRequestRef.current = requestId;
+    const response = await pdfTool.previewPdfRegion(
+      targetFile,
+      sourcePasswordForFile(targetFile),
+      brushPage,
+      renderScale,
+      clip,
+    ).catch((): PdfPreviewRegionResponse => ({ ok: false, error: "高清预览渲染失败" }));
+    if (requestId !== brushHdRequestRef.current) return;
+    setBrushHdTile(response.ok ? response : null);
+  };
+
+  const scheduleBrushHdPreview = (delay = 180) => {
+    brushHdRequestRef.current += 1;
+    if (brushHdTimerRef.current) clearTimeout(brushHdTimerRef.current);
+    brushHdTimerRef.current = setTimeout(() => void renderBrushHdViewport(), delay);
   };
 
   useEffect(() => {
-    if (brushCanvasOpened && preview?.dataUrl) {
-      const img = new Image();
-      img.onload = () => {
-        const baseCanvas = brushBaseCanvasRef.current;
-        const overlayCanvas = brushOverlayCanvasRef.current;
-        if (!baseCanvas || !overlayCanvas || !preview.width || !preview.height) return;
-        baseCanvas.width = preview.width;
-        baseCanvas.height = preview.height;
-        overlayCanvas.width = preview.width;
-        overlayCanvas.height = preview.height;
-        const ctx = baseCanvas.getContext("2d");
-        ctx?.drawImage(img, 0, 0);
-        redrawBrushCanvas();
-
-        const container = brushContainerRef.current;
-        if (container) {
-          const availableWidth = Math.max(1, container.clientWidth - 32);
-          const availableHeight = Math.max(1, container.clientHeight - 32);
-          const fitZoom = clampColorPickerZoom(Math.min(100, (availableWidth / preview.width) * 100, (availableHeight / preview.height) * 100));
-          setBrushFitZoom(fitZoom);
-          setBrushZoom(fitZoom);
-        }
-      };
-      img.src = preview.dataUrl;
+    if (!brushCanvasOpened || brushViewTab !== "canvas") {
+      brushHdRequestRef.current += 1;
+      setBrushHdTile(null);
+      return;
     }
-  }, [brushCanvasOpened, preview?.dataUrl, redrawBrushCanvas, preview?.width, preview?.height]);
+    scheduleBrushHdPreview();
+    return () => {
+      brushHdRequestRef.current += 1;
+      if (brushHdTimerRef.current) clearTimeout(brushHdTimerRef.current);
+    };
+  }, [brushCanvasOpened, brushViewTab, brushZoom, brushFile, brushPage, preview?.dataUrl]);
+
+  useEffect(() => () => {
+    brushHdRequestRef.current += 1;
+    if (brushHdTimerRef.current) clearTimeout(brushHdTimerRef.current);
+  }, []);
 
   const handleBrushPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button === 1 || isSpacePressedRef.current) {
@@ -1191,15 +1499,27 @@ function App() {
     const rect = canvas.getBoundingClientRect();
     const relX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
     const relY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
-    const nx = relX / rect.width;
-    const ny = relY / rect.height;
+    const nx = relX / Math.max(1, rect.width);
+    const ny = relY / Math.max(1, rect.height);
+    const targetFile = brushFile && files.includes(brushFile) ? brushFile : (files[0] || "");
 
+    if (brushTool === "rect") {
+      brushRectStartRef.current = { x: nx, y: ny };
+      const draft: NormalizedPageRect = { x0: nx, y0: ny, x1: nx, y1: ny };
+      brushRectDraftRef.current = draft;
+      setBrushRectDraft(draft);
+      return;
+    }
+
+    brushShiftStartRef.current = { x: nx, y: ny };
     const strokeId = Math.random().toString(36).slice(2);
     const newStroke: BrushStroke = {
       id: strokeId,
       points: [{ x: nx, y: ny }],
       size: brushSize,
       page: brushPage,
+      file: targetFile,
+      shape: "freehand",
       isEraser: brushTool === "eraser",
     };
     currentStrokeRef.current = newStroke;
@@ -1215,7 +1535,7 @@ function App() {
         ctx.fillStyle = "rgba(0, 0, 0, 1)";
       } else {
         ctx.globalCompositeOperation = "source-over";
-        ctx.fillStyle = "rgba(255, 60, 60, 0.45)";
+        ctx.fillStyle = "#ff3c3c";
       }
       ctx.beginPath();
       ctx.arc(nx * w, ny * h, radius, 0, Math.PI * 2);
@@ -1241,15 +1561,68 @@ function App() {
     const relY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
     setBrushCursorPos({ x: relX, y: relY, visible: true });
 
-    if (!isPaintingRef.current || !currentStrokeRef.current) return;
+    if (!isPaintingRef.current) return;
 
-    const nx = relX / rect.width;
-    const ny = relY / rect.height;
+    const nx = relX / Math.max(1, rect.width);
+    const ny = relY / Math.max(1, rect.height);
+
+    if (brushTool === "rect" && brushRectStartRef.current) {
+      const start = brushRectStartRef.current;
+      const nextDraft: NormalizedPageRect = {
+        x0: Math.min(start.x, nx),
+        y0: Math.min(start.y, ny),
+        x1: Math.max(start.x, nx),
+        y1: Math.max(start.y, ny),
+      };
+      brushRectDraftRef.current = nextDraft;
+      setBrushRectDraft(nextDraft);
+      return;
+    }
+
+    if (!currentStrokeRef.current) return;
     const pts = currentStrokeRef.current.points;
+    const ctx = canvas.getContext("2d");
+
+    if (e.shiftKey && brushShiftStartRef.current) {
+      const startPt = brushShiftStartRef.current;
+      currentStrokeRef.current.points = [startPt, { x: nx, y: ny }];
+      redrawBrushCanvas();
+      if (ctx) {
+        const w = canvas.width;
+        const h = canvas.height;
+        const radius = Math.max(2, (brushSize * (w / 800) / 2));
+        ctx.save();
+        if (brushTool === "eraser") {
+          ctx.globalCompositeOperation = "destination-out";
+          ctx.strokeStyle = "rgba(0, 0, 0, 1)";
+          ctx.fillStyle = "rgba(0, 0, 0, 1)";
+        } else {
+          ctx.globalCompositeOperation = "source-over";
+          ctx.strokeStyle = "#ff3c3c";
+          ctx.fillStyle = "#ff3c3c";
+        }
+        ctx.lineWidth = radius * 2;
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.beginPath();
+        ctx.moveTo(startPt.x * w, startPt.y * h);
+        ctx.lineTo(nx * w, ny * h);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(nx * w, ny * h, radius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+      return;
+    }
+
     const lastPt = pts[pts.length - 1];
+    const dx = (nx - lastPt.x) * rect.width;
+    const dy = (ny - lastPt.y) * rect.height;
+    if (dx * dx + dy * dy < 6.25) return;
+
     pts.push({ x: nx, y: ny });
 
-    const ctx = canvas.getContext("2d");
     if (ctx) {
       const w = canvas.width;
       const h = canvas.height;
@@ -1261,8 +1634,8 @@ function App() {
         ctx.fillStyle = "rgba(0, 0, 0, 1)";
       } else {
         ctx.globalCompositeOperation = "source-over";
-        ctx.strokeStyle = "rgba(255, 60, 60, 0.45)";
-        ctx.fillStyle = "rgba(255, 60, 60, 0.45)";
+        ctx.strokeStyle = "#ff3c3c";
+        ctx.fillStyle = "#ff3c3c";
       }
       ctx.lineWidth = radius * 2;
       ctx.lineCap = "round";
@@ -1285,12 +1658,34 @@ function App() {
       isPanningRef.current = false;
       return;
     }
+    if (brushTool === "rect" && isPaintingRef.current) {
+      const rect = brushRectDraftRef.current;
+      brushRectStartRef.current = null;
+      brushRectDraftRef.current = null;
+      setBrushRectDraft(null);
+      isPaintingRef.current = false;
+      if (rect && rect.x1 - rect.x0 >= 0.003 && rect.y1 - rect.y0 >= 0.003) {
+        const targetFile = brushFile && files.includes(brushFile) ? brushFile : (files[0] || "");
+        const newRectStroke: BrushStroke = {
+          id: Math.random().toString(36).slice(2),
+          points: [],
+          shape: "rect",
+          rect,
+          size: brushSize,
+          page: brushPage,
+          file: targetFile,
+          isEraser: false,
+        };
+        setHardWatermarkBrushStrokes((prev) => [...prev, newRectStroke]);
+      }
+      return;
+    }
     if (isPaintingRef.current && currentStrokeRef.current) {
       const stroke = currentStrokeRef.current;
+      brushShiftStartRef.current = null;
       setHardWatermarkBrushStrokes((prev) => [...prev, stroke]);
       isPaintingRef.current = false;
       currentStrokeRef.current = null;
-      redrawBrushCanvas();
     }
   };
 
@@ -1299,6 +1694,7 @@ function App() {
     const file = brushFile || files[0];
     if (!file) return;
     setBrushPreviewLoading(true);
+    setBrushCompareOriginal(false);
     try {
       const res = await pdfTool.previewPdfEffect(
         file,
@@ -1310,6 +1706,9 @@ function App() {
           hardWatermarkAiEnabled: true,
           hardWatermarkAiMode,
           hardWatermarkLevelsEnabled,
+          hardWatermarkProtectDarkText,
+          hardWatermarkBgFill,
+          hardWatermarkOutputFormat,
           hardWatermarkBrushStrokes,
           hardWatermarkBrushScope,
           lamaModelPath: lamaModelInfo?.path || undefined,
@@ -1517,6 +1916,8 @@ function App() {
       removeArtifacts?: boolean;
       softWatermarkCustomTargets?: boolean;
       hardWatermarkSkipPagesByFile?: Record<string, number[]>;
+      hardWatermarkPreset?: HardWatermarkPreset;
+      hardWatermarkBgFill?: HardWatermarkBgFill;
     },
   ) => {
     if (!file) return;
@@ -1591,8 +1992,11 @@ function App() {
           ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers") || selectedTargetItemIds["removeOcgLayers"].includes("artifact_blocks"))
           : true
       ),
-      hardWatermarkPreset,
+      hardWatermarkPreset: optionsOverride?.hardWatermarkPreset ?? hardWatermarkPreset,
       hardWatermarkQuality,
+      hardWatermarkOutputFormat,
+      hardWatermarkBgFill: optionsOverride?.hardWatermarkBgFill ?? hardWatermarkBgFill,
+      hardWatermarkProtectDarkText,
       hardWatermarkColors: pickedWatermarkColors,
       hardWatermarkColorTolerance: pickedColorTolerance,
       hardWatermarkAiEnabled,
@@ -2133,6 +2537,7 @@ function App() {
     tolerance = pickedColorTolerance,
     file = previewFile,
     page = previewPage,
+    excludeDark = excludeDarkColorsOnAnalyze,
   ) => {
     if (!file) return;
     setColorAnalysisLoading(true);
@@ -2144,6 +2549,7 @@ function App() {
       rect,
       tolerance,
       hardWatermarkQuality,
+      excludeDark,
     ).catch((): WatermarkColorAnalysisResponse => ({ ok: false, error: "水印色阶分析失败" }));
     if (response.ok && response.colors?.length) {
       const selection: ColorAnalysisSelection = {
@@ -2174,7 +2580,11 @@ function App() {
     setColorAnalysisLoading(false);
   };
 
-  const reanalyzeColorSelections = async (tolerance: number, selections = colorAnalysisSelections) => {
+  const reanalyzeColorSelections = async (
+    tolerance: number,
+    selections = colorAnalysisSelections,
+    excludeDark = excludeDarkColorsOnAnalyze,
+  ) => {
     if (!selections.length) return;
     setColorAnalysisLoading(true);
     setColorAnalysisError("");
@@ -2188,6 +2598,7 @@ function App() {
         selection.rect,
         tolerance,
         hardWatermarkQuality,
+        excludeDark,
       ).catch((): WatermarkColorAnalysisResponse => ({ ok: false, error: "水印色阶分析失败" }));
       if (response.ok && response.colors?.length) {
         updatedSelections.push({ ...selection, rect: response.clip || selection.rect, colors: response.colors });
@@ -2326,6 +2737,9 @@ function App() {
       : true,
     hardWatermarkPreset,
     hardWatermarkQuality,
+    hardWatermarkOutputFormat,
+    hardWatermarkBgFill,
+    hardWatermarkProtectDarkText,
     hardWatermarkColors: pickedWatermarkColors,
     hardWatermarkColorTolerance: pickedColorTolerance,
     hardWatermarkAiEnabled,
@@ -2900,10 +3314,25 @@ function App() {
           <Text size="xs" c="dimmed">
             可在不同页面连续框选多个纯白底水印区域。扫描型 PDF 优先按当前页原图分辨率分析；无法识别单张原始扫描图时，按所选 216/300 DPI 清晰度分析。
           </Text>
-          <Group justify="space-between" gap="xs">
-            <Text size="xs" c="dimmed">
-              已保存 {colorAnalysisSelections.length} 个框选区域，当前页 {currentPageColorSelections.length} 个
-            </Text>
+          <Group justify="space-between" gap="xs" wrap="wrap">
+            <Group gap="md" align="center">
+              <Text size="xs" c="dimmed">
+                已保存 {colorAnalysisSelections.length} 个框选区域，当前页 {currentPageColorSelections.length} 个
+              </Text>
+              <Checkbox
+                size="xs"
+                label="自动排除深黑正文色阶"
+                checked={excludeDarkColorsOnAnalyze}
+                disabled={colorAnalysisLoading}
+                onChange={(event) => {
+                  const nextChecked = event.currentTarget.checked;
+                  setExcludeDarkColorsOnAnalyze(nextChecked);
+                  if (colorAnalysisSelections.length) {
+                    void reanalyzeColorSelections(pickedColorTolerance, colorAnalysisSelections, nextChecked);
+                  }
+                }}
+              />
+            </Group>
             <Button
               size="compact-xs"
               variant="subtle"
@@ -2929,10 +3358,13 @@ function App() {
             <Group gap="xs" className="watermark-color-palette">
               <Text size="sm" fw={600}>已累计 {pickedWatermarkColors.length}/{MAX_PICKED_WATERMARK_COLORS} 个代表色阶</Text>
               {pickedWatermarkColors.map((color, index) => (
-                <Tooltip key={`${color.hex}-${index}`} label={`${color.hex} · RGB(${color.r}, ${color.g}, ${color.b})`}>
+                <Tooltip
+                  key={`${color.hex}-${index}`}
+                  label={`${color.hex} · RGB(${color.r}, ${color.g}, ${color.b})${color.isDark ? " · 偏深黑，建议检查是否为正文色阶" : ""}`}
+                >
                   <button
                     type="button"
-                    className="picked-color"
+                    className={`picked-color ${color.isDark ? "dark-warning" : ""}`}
                     style={{ backgroundColor: color.hex }}
                     aria-label={`删除色阶 ${color.hex}`}
                     onClick={() => setPickedWatermarkColors((current) => current.filter((_, itemIndex) => itemIndex !== index))}
@@ -3153,8 +3585,8 @@ function App() {
               value={effectPreviewTab}
               onChange={(val) => setEffectPreviewTab(val as "effect" | "original")}
               data={[
-                { label: "✨ 处理后效果", value: "effect" },
-                { label: "📄 原始文档", value: "original" },
+                { label: "处理后效果", value: "effect" },
+                { label: "原始文档", value: "original" },
               ]}
             />
 
@@ -3642,71 +4074,115 @@ function App() {
             const currentSkipPages = effectPreviewFile ? (hardWatermarkSkipPagesByFile[effectPreviewFile] || []) : [];
             const currentOneBased = effectPreviewPage + 1;
             const isCurrentSkipped = currentSkipPages.includes(currentOneBased);
+            const levelsDisabledInPreview = pickedWatermarkColors.length > 0 || (hardWatermarkAiEnabled && !hardWatermarkLevelsEnabled);
             return (
               <Paper withBorder p="xs" radius="md" style={{ background: "rgba(253, 126, 20, 0.06)", borderColor: "rgba(253, 126, 20, 0.25)" }}>
-                <Group justify="space-between" align="center" wrap="wrap" gap="xs">
-                  <Group gap={8} align="center" wrap="wrap">
-                    <Text size="xs" fw={700} c="orange.3">跳过去硬水印页码：</Text>
-                    <Button
-                      size="compact-xs"
-                      variant={isCurrentSkipped ? "filled" : "light"}
-                      color={isCurrentSkipped ? "orange" : "gray"}
-                      onClick={toggleCurrentEffectPreviewSkipPage}
-                      disabled={effectPreviewLoading || !effectPreviewFile}
-                    >
-                      {isCurrentSkipped ? `已跳过第 ${currentOneBased} 页（点击恢复）` : `跳过当前页（第 ${currentOneBased} 页）`}
-                    </Button>
-                    <Group gap={6} align="center" wrap="nowrap">
-                      <Text size="xs" c="dimmed">页码范围:</Text>
-                      <TextInput
+                <Stack gap={6}>
+                  <Group justify="space-between" align="center" wrap="wrap" gap="xs">
+                    <Group gap={8} align="center" wrap="wrap">
+                      <Text size="xs" fw={700} c="orange.3">跳过去硬水印页码：</Text>
+                      <Button
+                        size="compact-xs"
+                        variant={isCurrentSkipped ? "filled" : "light"}
+                        color={isCurrentSkipped ? "orange" : "gray"}
+                        onClick={toggleCurrentEffectPreviewSkipPage}
+                        disabled={effectPreviewLoading || !effectPreviewFile}
+                      >
+                        {isCurrentSkipped ? `已跳过第 ${currentOneBased} 页（点击恢复）` : `跳过当前页（第 ${currentOneBased} 页）`}
+                      </Button>
+                      <Group gap={6} align="center" wrap="nowrap">
+                        <Text size="xs" c="dimmed">页码范围:</Text>
+                        <TextInput
+                          size="xs"
+                          w={150}
+                          placeholder="如 1, 3-5"
+                          aria-label="跳过去硬水印的页码"
+                          title="输入要跳过的 1 起始页码或范围（如 1, 3-5），回车确认"
+                          value={hardWatermarkSkipInput}
+                          onChange={(e) => setHardWatermarkSkipInput(e.currentTarget.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              commitHardWatermarkSkipInput();
+                            }
+                          }}
+                          onBlur={commitHardWatermarkSkipInput}
+                          disabled={effectPreviewLoading || !effectPreviewFile}
+                        />
+                      </Group>
+                      {currentSkipPages.length > 0 && (
+                        <Badge size="xs" color="orange" variant="light">
+                          已跳过 {currentSkipPages.length} 页
+                        </Badge>
+                      )}
+                    </Group>
+                    <Group gap={6} align="center">
+                      {files.length > 1 && (
+                        <Button
+                          size="compact-xs"
+                          variant="light"
+                          color="orange"
+                          onClick={applyCurrentSkipPagesToAllFiles}
+                          disabled={effectPreviewLoading || !effectPreviewFile}
+                        >
+                          应用到全部文件
+                        </Button>
+                      )}
+                      {currentSkipPages.length > 0 && (
+                        <Button
+                          size="compact-xs"
+                          variant="subtle"
+                          color="red"
+                          onClick={() => effectPreviewFile && updateSkipPagesForFile(effectPreviewFile, [], true)}
+                          disabled={effectPreviewLoading}
+                        >
+                          清空跳过
+                        </Button>
+                      )}
+                    </Group>
+                  </Group>
+                  <Group gap="md" align="center" wrap="wrap">
+                    <Group gap={6} align="center">
+                      <Text size="xs" fw={600}>色阶强度：</Text>
+                      <SegmentedControl
                         size="xs"
-                        w={150}
-                        placeholder="如 1, 3-5"
-                        aria-label="跳过去硬水印的页码"
-                        title="输入要跳过的 1 起始页码或范围（如 1, 3-5），回车确认"
-                        value={hardWatermarkSkipInput}
-                        onChange={(e) => setHardWatermarkSkipInput(e.currentTarget.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            commitHardWatermarkSkipInput();
+                        value={hardWatermarkPreset}
+                        disabled={effectPreviewLoading || levelsDisabledInPreview}
+                        onChange={(val) => {
+                          const nextPreset = val as HardWatermarkPreset;
+                          setHardWatermarkPreset(nextPreset);
+                          if (effectPreviewFile) {
+                            void loadEffectPreview(effectPreviewFile, effectPreviewPage, { hardWatermarkPreset: nextPreset });
                           }
                         }}
-                        onBlur={commitHardWatermarkSkipInput}
-                        disabled={effectPreviewLoading || !effectPreviewFile}
+                        data={[
+                          { label: "保守", value: "light" },
+                          { label: "标准", value: "standard" },
+                          { label: "强力", value: "strong" },
+                        ]}
                       />
                     </Group>
-                    {currentSkipPages.length > 0 && (
-                      <Badge size="xs" color="orange" variant="light">
-                        已跳过 {currentSkipPages.length} 页
-                      </Badge>
-                    )}
+                    <Group gap={6} align="center">
+                      <Text size="xs" fw={600}>底色填充：</Text>
+                      <SegmentedControl
+                        size="xs"
+                        value={hardWatermarkBgFill}
+                        disabled={effectPreviewLoading || (hardWatermarkAiEnabled && !hardWatermarkLevelsEnabled)}
+                        onChange={(val) => {
+                          const nextFill = val as HardWatermarkBgFill;
+                          setHardWatermarkBgFill(nextFill);
+                          if (effectPreviewFile) {
+                            void loadEffectPreview(effectPreviewFile, effectPreviewPage, { hardWatermarkBgFill: nextFill });
+                          }
+                        }}
+                        data={[
+                          { label: "自适应纸底", value: "adaptive" },
+                          { label: "纯白填充", value: "white" },
+                        ]}
+                      />
+                    </Group>
                   </Group>
-                  <Group gap={6} align="center">
-                    {files.length > 1 && (
-                      <Button
-                        size="compact-xs"
-                        variant="light"
-                        color="orange"
-                        onClick={applyCurrentSkipPagesToAllFiles}
-                        disabled={effectPreviewLoading || !effectPreviewFile}
-                      >
-                        应用到全部文件
-                      </Button>
-                    )}
-                    {currentSkipPages.length > 0 && (
-                      <Button
-                        size="compact-xs"
-                        variant="subtle"
-                        color="red"
-                        onClick={() => effectPreviewFile && updateSkipPagesForFile(effectPreviewFile, [], true)}
-                        disabled={effectPreviewLoading}
-                      >
-                        清空跳过
-                      </Button>
-                    )}
-                  </Group>
-                </Group>
+                </Stack>
               </Paper>
             );
           })()}
@@ -3747,11 +4223,11 @@ function App() {
           <Group justify="space-between" align="center" pt="xs">
             <Stack gap={3}>
               <Text size="xs" c="yellow" fw={500}>
-                ⚠️ 提示：预览分辨率不是实际输出分辨率（实际输出文件为无损高清矢量/原图分辨率）。
+                提示：预览分辨率不是实际输出分辨率（实际输出文件为无损高清矢量/原图分辨率）。
               </Text>
               {selectedModes.includes("watermark") && (
                 <Text size="xs" c="teal.3" fw={500}>
-                  💡 手动勾选使用说明：切换至【手动勾选目标】后可针对各类别单独开关；点击类别旁的【点击筛选】或【点击修改】可在弹窗中逐项勾选要去除的切片/图层/图片，未勾选的项目将完整保留，有效防止误删印章、徽标与正文。
+                  手动勾选使用说明：切换至【手动勾选目标】后可针对各类别单独开关；点击类别旁的【点击筛选】或【点击修改】可在弹窗中逐项勾选要去除的切片/图层/图片，未勾选的项目将完整保留，有效防止误删印章、徽标与正文。
                 </Text>
               )}
               <Text size="xs" c="dimmed">
@@ -3969,7 +4445,7 @@ function App() {
 
               <Group justify="space-between" align="center" pt="xs" style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)" }}>
                 <Text size="xs" c="dimmed">
-                  💡 提示：勾选要去除的项，点击【确定并应用】将即刻在预览中生效。
+                  提示：勾选要去除的项，点击【确定并应用】将即刻在预览中生效。
                 </Text>
                 <Group gap="xs">
                   <Button variant="default" size="xs" onClick={() => setActiveTargetModalKey(null)}>
@@ -4143,7 +4619,7 @@ function App() {
 
           <Group justify="space-between" align="center" pt="xs" style={{ borderTop: "1px solid rgba(255, 255, 255, 0.08)" }}>
             <Text size="xs" c="dimmed">
-              💡 提示：公章、签名与徽标请勿勾选，仅勾选水印图片。
+              提示：公章、签名与徽标请勿勾选，仅勾选水印图片。
             </Text>
             <Group gap="xs">
               <Button variant="default" size="xs" onClick={() => setNonPrimaryImagesModalOpened(false)}>
@@ -4245,9 +4721,10 @@ function App() {
               <SegmentedControl
                 size="xs"
                 value={brushTool}
-                onChange={(val) => setBrushTool(val as "brush" | "eraser")}
+                onChange={(val) => setBrushTool(val as "brush" | "rect" | "eraser")}
                 data={[
-                  { label: "画笔 (涂抹)", value: "brush" },
+                  { label: "画笔涂抹", value: "brush" },
+                  { label: "矩形框选", value: "rect" },
                   { label: "橡皮擦", value: "eraser" },
                 ]}
               />
@@ -4279,12 +4756,23 @@ function App() {
               />
 
               <Group gap={4}>
+                {files.length > 1 && (
+                  <Button
+                    size="xs"
+                    variant="light"
+                    color="violet"
+                    onClick={applyBrushStrokesToAllFiles}
+                    disabled={!hardWatermarkBrushStrokes.some((s) => strokeMatchesFile(s, brushFile || files[0] || ""))}
+                  >
+                    应用到全部文件
+                  </Button>
+                )}
                 <Button
                   size="xs"
                   variant="light"
                   leftSection={<RotateCcw size={13} />}
                   onClick={undoBrushStroke}
-                  disabled={hardWatermarkBrushStrokes.length === 0}
+                  disabled={!hardWatermarkBrushStrokes.some((s) => strokeMatchesFile(s, brushFile || files[0] || ""))}
                 >
                   撤销
                 </Button>
@@ -4293,10 +4781,10 @@ function App() {
                   variant="light"
                   color="red"
                   leftSection={<Trash2 size={13} />}
-                  onClick={clearBrushStrokes}
-                  disabled={hardWatermarkBrushStrokes.length === 0}
+                  onClick={clearCurrentFileBrushStrokes}
+                  disabled={!hardWatermarkBrushStrokes.some((s) => strokeMatchesFile(s, brushFile || files[0] || ""))}
                 >
-                  清空
+                  {files.length > 1 ? "清空本文件" : "清空"}
                 </Button>
               </Group>
             </Group>
@@ -4320,12 +4808,28 @@ function App() {
                 <SegmentedControl
                   size="xs"
                   value={brushViewTab}
-                  onChange={(v) => setBrushViewTab(v as "canvas" | "preview")}
+                  onChange={(v) => {
+                    setBrushCompareOriginal(false);
+                    setBrushViewTab(v as "canvas" | "preview");
+                  }}
                   data={[
-                    { label: "🎨 手动涂抹画板", value: "canvas" },
-                    { label: "✨ AI 修复效果预览", value: "preview" },
+                    { label: "手动涂抹画板", value: "canvas" },
+                    { label: "AI 修复效果预览", value: "preview" },
                   ]}
                 />
+              )}
+              {brushPreviewResult && brushViewTab === "preview" && (
+                <Button
+                  size="xs"
+                  variant={brushCompareOriginal ? "filled" : "light"}
+                  color={brushCompareOriginal ? "orange" : "gray"}
+                  onPointerDown={() => setBrushCompareOriginal(true)}
+                  onPointerUp={() => setBrushCompareOriginal(false)}
+                  onPointerLeave={() => setBrushCompareOriginal(false)}
+                  onPointerCancel={() => setBrushCompareOriginal(false)}
+                >
+                  {brushCompareOriginal ? "正在显示原图" : "按住对比原图"}
+                </Button>
               )}
               {(brushPreviewResult?.info || brushPreviewResult?.message) && brushViewTab === "preview" && (
                 <Text size="xs" c="teal.4">
@@ -4410,7 +4914,7 @@ function App() {
 
           {/* 画板 / 效果展示区 */}
           {brushViewTab === "canvas" ? (
-            <div className="brush-preview" ref={bindBrushContainer}>
+            <div className="brush-preview" ref={bindBrushContainer} onScroll={() => scheduleBrushHdPreview()}>
               {previewLoading && (
                 <Stack align="center" gap="xs">
                   <Loader size="md" color="violet" />
@@ -4418,16 +4922,8 @@ function App() {
                 </Stack>
               )}
               {previewError && <Alert color="red">{previewError}</Alert>}
-              {preview?.dataUrl && (
-                <img
-                  src={preview.dataUrl}
-                  alt=""
-                  hidden
-                  aria-hidden="true"
-                  onLoad={drawBrushBaseImage}
-                />
-              )}
               <div
+                ref={brushPageRef}
                 className="brush-preview-page"
                 hidden={previewLoading || !preview?.dataUrl}
                 style={{
@@ -4436,6 +4932,19 @@ function App() {
                 }}
               >
                 <canvas ref={brushBaseCanvasRef} className="brush-base-canvas" />
+                {brushHdTile?.dataUrl && brushHdTile.clip && (
+                  <img
+                    src={brushHdTile.dataUrl}
+                    alt=""
+                    className="brush-preview-hd-tile"
+                    style={{
+                      left: `${brushHdTile.clip.x0 * 100}%`,
+                      top: `${brushHdTile.clip.y0 * 100}%`,
+                      width: `${(brushHdTile.clip.x1 - brushHdTile.clip.x0) * 100}%`,
+                      height: `${(brushHdTile.clip.y1 - brushHdTile.clip.y0) * 100}%`,
+                    }}
+                  />
+                )}
                 <canvas
                   ref={brushOverlayCanvasRef}
                   className="brush-overlay-canvas"
@@ -4449,7 +4958,10 @@ function App() {
                   }}
                   onPointerEnter={() => setBrushCursorPos((p) => ({ ...p, visible: true }))}
                 />
-                {brushCursorPos.visible && !isSpacePressed && (
+                {brushRectDraft && (
+                  <div className="brush-rect-draft" style={rangeBoxStyle(brushRectDraft)} />
+                )}
+                {brushCursorPos.visible && !isSpacePressed && brushTool !== "rect" && (
                   <div
                     className={`brush-cursor-indicator ${brushTool === "eraser" ? "eraser" : ""}`}
                     style={{
@@ -4464,7 +4976,7 @@ function App() {
             </div>
           ) : (
             <div className="brush-preview" ref={bindBrushContainer}>
-              {brushPreviewResult?.dataUrl ? (
+              {(brushCompareOriginal ? preview?.dataUrl : brushPreviewResult?.dataUrl) ? (
                 <div
                   className="brush-preview-page"
                   style={{
@@ -4473,8 +4985,8 @@ function App() {
                   }}
                 >
                   <img
-                    src={brushPreviewResult.dataUrl}
-                    alt="AI 修复效果"
+                    src={(brushCompareOriginal ? preview?.dataUrl : brushPreviewResult?.dataUrl)!}
+                    alt={brushCompareOriginal ? "原始页面" : "AI 修复效果"}
                     style={{ width: "100%", height: "100%", display: "block" }}
                   />
                 </div>
@@ -4487,7 +4999,7 @@ function App() {
           {/* 底部说明与操作 */}
           <Group justify="space-between" align="center" pt={4}>
             <Text size="xs" c="dimmed">
-              💡 提示：支持 <strong>放大/缩小</strong> 及 <strong>Ctrl + 滚轮</strong> 放大精确涂抹；放大后可使用滚轮、滚动条或 <strong>按住空格键/鼠标中键拖拽</strong> 移动画面。红色半透明高光覆盖区域即为送入 LaMa AI 重构的修复区域。
+              提示：支持 Ctrl + 滚轮放大（放大后自动加载高清细节）、按住空格键/鼠标中键拖拽画面；支持 Shift 画直线、Ctrl+Z 撤销、[ / ] 调粗细、B/R/E 切换工具。
             </Text>
             <Group gap="xs">
               <Button
@@ -5451,6 +5963,49 @@ function App() {
                                   label: segmentedTooltipLabel("标准", "扩大浅灰色识别范围，适合大多数普通浅灰硬水印。"),
                                   value: "standard",
                                 },
+                                {
+                                  label: segmentedTooltipLabel("强力", "进一步扩大偏深灰色识别范围，适合较深的灰色水印（注意预览检查正文）。"),
+                                  value: "strong",
+                                },
+                              ]}
+                            />
+                          </Stack>
+                          <Stack gap={6}>
+                            <Text size="sm" fw={600}>纸张底色填充</Text>
+                            <SegmentedControl
+                              value={hardWatermarkBgFill}
+                              onChange={(value) => setHardWatermarkBgFill(value as HardWatermarkBgFill)}
+                              disabled={hardWatermarkAiEnabled && !hardWatermarkLevelsEnabled}
+                              data={[
+                                {
+                                  label: segmentedTooltipLabel("自适应纸底", "自动采样当前页真实纸张底色填充，避免泛黄或灰底扫描件出现纯白补丁。"),
+                                  value: "adaptive",
+                                },
+                                {
+                                  label: segmentedTooltipLabel("纯白填充", "统一使用纯白 RGB(255,255,255) 擦除水印，适合纯白底电子文档。"),
+                                  value: "white",
+                                },
+                              ]}
+                            />
+                          </Stack>
+                          <Stack gap={6}>
+                            <Text size="sm" fw={600}>导出体积压缩</Text>
+                            <SegmentedControl
+                              value={hardWatermarkOutputFormat}
+                              onChange={(value) => setHardWatermarkOutputFormat(value as HardWatermarkOutputFormat)}
+                              data={[
+                                {
+                                  label: segmentedTooltipLabel("智能压缩", "扫描图片页使用高质量 JPEG 控体积，纯黑白锐利文字页自动使用无损 PNG。"),
+                                  value: "auto",
+                                },
+                                {
+                                  label: segmentedTooltipLabel("高清紧凑", "统一采用高质量 JPEG 90 压缩，显著减小多页扫描件输出体积。"),
+                                  value: "jpeg",
+                                },
+                                {
+                                  label: segmentedTooltipLabel("无损原图", "全部页面使用无损 PNG 封装，清晰度最高但输出文件体积较大。"),
+                                  value: "png",
+                                },
                               ]}
                             />
                           </Stack>
@@ -5509,13 +6064,20 @@ function App() {
                               <Switch
                                 size="xs"
                                 color="violet"
-                                checked={hardWatermarkAiEnabled}
+                                disabled={!isAiSupported}
+                                checked={isAiSupported && hardWatermarkAiEnabled}
                                 onChange={(event) => setHardWatermarkAiEnabled(event.currentTarget.checked)}
-                                label={hardWatermarkAiEnabled ? "已开启" : "按需开启"}
+                                label={!isAiSupported ? "需 64 位系统" : (hardWatermarkAiEnabled ? "已开启" : "按需开启")}
                               />
                             </Group>
 
-                            {hardWatermarkAiEnabled && (
+                            {!isAiSupported && (
+                              <Alert color="orange" variant="light" py={6}>
+                                {lamaModelInfo?.unsupportedReason || "当前为 32 位版本，硬水印 AI 修复清除仅支持 64 位系统。请使用上方的色阶差自动选择或框选色阶模式，或在 64 位电脑上使用 64 位安装包。"}
+                              </Alert>
+                            )}
+
+                            {isAiSupported && hardWatermarkAiEnabled && (
                               <Stack gap={8} className="lama-ai-setting-panel">
                                 {/* 模型就绪/下载卡片 */}
                                 {lamaModelInfo?.exists ? (
@@ -5539,6 +6101,7 @@ function App() {
                                             if (selected) {
                                               const info = await pdfTool.getLamaModelInfo?.(selected);
                                               if (info && info.exists) {
+                                                setCustomLamaModelPath(selected);
                                                 setLamaModelInfo(info);
                                                 showImportFeedback("本地模型已更换！", "success");
                                               }
@@ -5576,9 +6139,19 @@ function App() {
                                             <Text size="xs" c="violet.4" fw={600}>
                                               正在高速下载模型...
                                             </Text>
-                                            <Text size="xs" c="dimmed">
-                                              {(lamaDownloadProgress.downloadedBytes / 1024 / 1024).toFixed(1)} / {(lamaDownloadProgress.totalBytes / 1024 / 1024).toFixed(1)} MB ({lamaDownloadProgress.percent}%)
-                                            </Text>
+                                            <Group gap="xs">
+                                              <Text size="xs" c="dimmed">
+                                                {(lamaDownloadProgress.downloadedBytes / 1024 / 1024).toFixed(1)} / {(lamaDownloadProgress.totalBytes / 1024 / 1024).toFixed(1)} MB ({lamaDownloadProgress.percent}%)
+                                              </Text>
+                                              <Button
+                                                size="compact-xs"
+                                                variant="subtle"
+                                                color="red"
+                                                onClick={() => void pdfTool.cancelLamaDownload?.()}
+                                              >
+                                                取消下载
+                                              </Button>
+                                            </Group>
                                           </Group>
                                           <Progress value={lamaDownloadProgress.percent} animated size="sm" color="violet" />
                                           {lamaDownloadProgress.speedMBs && (
@@ -5601,7 +6174,7 @@ function App() {
                                                 const info = await pdfTool.getLamaModelInfo?.(res.path);
                                                 if (info) setLamaModelInfo(info);
                                                 showImportFeedback("LaMa 模型下载成功并已就绪！", "success");
-                                              } else {
+                                              } else if (!res?.canceled) {
                                                 showImportFeedback(`下载失败：${res?.error || "请检查网络或加载本地模型"}`, "warning");
                                               }
                                               setLamaDownloading(false);
@@ -5618,6 +6191,7 @@ function App() {
                                               if (selected) {
                                                 const info = await pdfTool.getLamaModelInfo?.(selected);
                                                 if (info && info.exists) {
+                                                  setCustomLamaModelPath(selected);
                                                   setLamaModelInfo(info);
                                                   showImportFeedback("本地模型加载成功！", "success");
                                                 } else {
@@ -5644,6 +6218,15 @@ function App() {
                                   description="开启后与传统色阶差擦除联合生效；默认不开启，仅基于画板涂抹的高光区域触发 LaMa AI 重构"
                                 />
 
+                                <Switch
+                                  size="xs"
+                                  color="violet"
+                                  checked={hardWatermarkProtectDarkText}
+                                  onChange={(e) => setHardWatermarkProtectDarkText(e.currentTarget.checked)}
+                                  label="涂抹区保护深黑正文"
+                                  description="开启后自动扣除涂抹范围内的深黑色正文像素，降低误伤字迹风险"
+                                />
+
                                 {/* 手动涂抹画板入口 */}
                                 <Stack gap={6}>
                                   <Button
@@ -5655,7 +6238,7 @@ function App() {
                                     fullWidth
                                   >
                                     {hardWatermarkBrushStrokes.length > 0
-                                      ? `涂抹画板 (已涂抹 ${hardWatermarkBrushStrokes.length} 笔 · ${hardWatermarkBrushScope === "allPages" ? "全文档" : "当前页"})`
+                                      ? `涂抹画板 (已涂抹 ${hardWatermarkBrushStrokes.length} 处 · ${hardWatermarkBrushScope === "allPages" ? "全文档" : "当前页"})`
                                       : "打开手动涂抹画板 (涂抹指定水印)"}
                                   </Button>
                                   {hardWatermarkBrushStrokes.length > 0 ? (
@@ -5674,7 +6257,7 @@ function App() {
                                     </Group>
                                   ) : (
                                     <Text size="xs" c="dimmed">
-                                      💡 点击上方按钮在画板中用画笔自由涂抹水印部位（笔触粗细可调，支持放大精确涂抹）。
+                                      提示：点击上方按钮在画板中用画笔或矩形框自由标记水印部位（笔触粗细可调，支持放大精确涂抹）。
                                     </Text>
                                   )}
                                 </Stack>
@@ -5697,7 +6280,7 @@ function App() {
                     <div>
                       <Title order={3}>任务列表</Title>
                       <Text size="sm" c={replaceOriginal ? "red.7" : "dimmed"} fw={replaceOriginal ? 600 : 400}>
-                        {replaceOriginal ? "⚠️ 已启用直接替换原文件模式，源文件将被直接覆盖" : "所有输出都会写入新文件，源文件不被覆盖"}
+                        {replaceOriginal ? "警告：已启用直接替换原文件模式，源文件将被直接覆盖" : "所有输出都会写入新文件，源文件不被覆盖"}
                       </Text>
                     </div>
                     <Group gap="xs">

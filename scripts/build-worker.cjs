@@ -27,15 +27,31 @@ function findPython() {
   return "python3";
 }
 
+const root = path.resolve(__dirname, "..");
 const python = findPython();
 console.log(`[build:worker] Using Python: ${python}`);
+
+const workerOutDir = path.join(root, "build", "worker");
+if (fs.existsSync(workerOutDir)) {
+  fs.rmSync(workerOutDir, { recursive: true, force: true });
+}
+
+const has64BitOnnx = spawnSync(
+  python,
+  ["-c", "import struct, importlib.util, sys; sys.exit(0 if struct.calcsize('P') == 8 and importlib.util.find_spec('onnxruntime') else 1)"],
+  { windowsHide: true },
+).status === 0;
+
+if (!has64BitOnnx) {
+  console.log("[build:worker] 32-bit Python or missing onnxruntime detected; building worker without onnxruntime.");
+}
 
 const args = [
   "-m",
   "PyInstaller",
   "--clean",
   "--noconfirm",
-  "--onefile",
+  "--onedir",
   "--name",
   "pdf-worker",
   "--distpath",
@@ -44,8 +60,7 @@ const args = [
   "build/pyinstaller",
   "--specpath",
   "build",
-  "--collect-all",
-  "onnxruntime",
+  ...(has64BitOnnx ? ["--collect-all", "onnxruntime"] : []),
   "--collect-all",
   "cv2",
   "scripts/pdf_worker.py",
@@ -54,7 +69,7 @@ const args = [
 const result = spawnSync(python, args, {
   stdio: "inherit",
   shell: false,
-  cwd: path.resolve(__dirname, ".."),
+  cwd: root,
 });
 
 if (result.error) {

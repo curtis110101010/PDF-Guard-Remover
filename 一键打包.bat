@@ -72,12 +72,12 @@ if errorlevel 1 (
 
 echo.
 echo [2/5] Checking Python worker dependencies...
-"%PYTHON_EXE%" -c "import fitz,pypdf,cryptography,numpy,PyInstaller" >nul 2>&1
+"%PYTHON_EXE%" -c "import fitz,pypdf,cryptography,numpy,cv2,onnxruntime,PyInstaller" >nul 2>&1
 if errorlevel 1 (
   echo       Python dependencies are incomplete. Installing them now...
   "%PYTHON_EXE%" -m pip install -r requirements.txt pyinstaller
   if errorlevel 1 goto :failed
-  "%PYTHON_EXE%" -c "import fitz,pypdf,cryptography,numpy,PyInstaller" >nul 2>&1
+  "%PYTHON_EXE%" -c "import fitz,pypdf,cryptography,numpy,cv2,onnxruntime,PyInstaller" >nul 2>&1
   if errorlevel 1 (
     echo [ERROR] Python dependencies are still incomplete after installation.
     goto :failed

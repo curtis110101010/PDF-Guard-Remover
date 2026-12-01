@@ -3,9 +3,11 @@
 type ProcessMode = "unlock" | "watermark" | "hardWatermark" | "annotations";
 type RecoverCharset = "digits" | "lower" | "upper" | "letters" | "alnum" | "custom";
 type RecoverBuiltinDictionary = "none" | "common-weak" | "digits6" | "birthday";
-type HardWatermarkPreset = "light" | "standard";
+type HardWatermarkPreset = "light" | "standard" | "strong";
 type HardWatermarkQuality = "balanced" | "high";
 type HardWatermarkAiMode = "auto" | "brush" | "both";
+type HardWatermarkOutputFormat = "auto" | "jpeg" | "png";
+type HardWatermarkBgFill = "adaptive" | "white";
 
 interface BrushStrokePoint {
   x: number;
@@ -18,6 +20,10 @@ interface BrushStroke {
   size: number;
   page: number;
   isEraser?: boolean;
+  file?: string;
+  shape?: "freehand" | "rect";
+  rect?: NormalizedPageRect;
+  applyAllFiles?: boolean;
 }
 
 interface LamaModelInfo {
@@ -26,10 +32,12 @@ interface LamaModelInfo {
   size: number;
   filename: string;
   defaultDir?: string;
+  supported?: boolean;
+  unsupportedReason?: string;
 }
 
 interface LamaDownloadProgress {
-  status: "downloading" | "completed" | "error";
+  status: "downloading" | "completed" | "error" | "canceled";
   percent: number;
   downloadedBytes: number;
   totalBytes: number;
@@ -43,6 +51,23 @@ interface PickedWatermarkColor {
   g: number;
   b: number;
   hex: string;
+  isDark?: boolean;
+}
+
+interface UserConfig {
+  outputDir?: string;
+  hardWatermarkPreset?: HardWatermarkPreset;
+  hardWatermarkQuality?: HardWatermarkQuality;
+  hardWatermarkOutputFormat?: HardWatermarkOutputFormat;
+  hardWatermarkBgFill?: HardWatermarkBgFill;
+  hardWatermarkAiEnabled?: boolean;
+  hardWatermarkLevelsEnabled?: boolean;
+  hardWatermarkProtectDarkText?: boolean;
+  pickedColorTolerance?: number;
+  brushSize?: number;
+  hardWatermarkBrushScope?: "currentPage" | "allPages";
+  excludeDarkColorsOnAnalyze?: boolean;
+  customLamaModelPath?: string;
 }
 
 interface NormalizedPageRect {
@@ -86,6 +111,9 @@ interface PdfProcessPayload {
     selectedBackgroundImageIds?: string[];
     hardWatermarkPreset?: HardWatermarkPreset;
     hardWatermarkQuality?: HardWatermarkQuality;
+    hardWatermarkOutputFormat?: HardWatermarkOutputFormat;
+    hardWatermarkBgFill?: HardWatermarkBgFill;
+    hardWatermarkProtectDarkText?: boolean;
     hardWatermarkColors?: PickedWatermarkColor[];
     hardWatermarkColorTolerance?: number;
     hardWatermarkAiEnabled?: boolean;
@@ -390,7 +418,9 @@ interface Window {
     openExternal: (targetUrl: string) => Promise<{ ok: boolean; message?: string }>;
     openLog: () => Promise<string>;
     getLogPath: () => Promise<string>;
-    getAppInfo: () => Promise<{ name: string; version: string }>;
+    getAppInfo: () => Promise<{ name: string; version: string; arch?: string; is64Bit?: boolean; aiSupported?: boolean }>;
+    getConfig: () => Promise<{ ok: boolean; config?: UserConfig; error?: string }>;
+    saveConfig: (partial: Partial<UserConfig>) => Promise<{ ok: boolean; config?: UserConfig; error?: string }>;
     notifyStartupReady: () => void;
     getActivationState: () => Promise<ActivationState>;
     activateLicense: (licenseKey: string) => Promise<ActivationResponse>;
@@ -428,6 +458,7 @@ interface Window {
       clip: NormalizedPageRect,
       tolerance: number,
       quality: HardWatermarkQuality,
+      excludeDarkText?: boolean,
     ) => Promise<WatermarkColorAnalysisResponse>;
     analyzeSoftWatermarkTargets: (
       file: string,
@@ -450,8 +481,9 @@ interface Window {
     onUpdateStatus: (callback: (payload: UpdateStatusPayload) => void) => () => void;
     getLamaModelInfo: (customPath?: string) => Promise<LamaModelInfo>;
     selectLamaModelFile: () => Promise<string | null>;
-    downloadLamaModel: () => Promise<{ ok: boolean; error?: string; path?: string }>;
-    deleteLamaModel: (targetPath?: string) => Promise<{ ok: boolean; error?: string; deletedPaths?: string[] }>;
+    downloadLamaModel: () => Promise<{ ok: boolean; error?: string; path?: string; canceled?: boolean }>;
+    cancelLamaDownload: () => Promise<{ ok: boolean; error?: string }>;
+    deleteLamaModel: (targetPath?: string) => Promise<{ ok: boolean; error?: string; deletedPaths?: string[]; detachedCustomPath?: boolean }>;
     onLamaDownloadProgress: (callback: (payload: LamaDownloadProgress) => void) => () => void;
     onFilesDropped: (callback: (paths: string[]) => void) => () => void;
   };

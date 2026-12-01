@@ -32,6 +32,8 @@ contextBridge.exposeInMainWorld("pdfTool", {
   openLog: () => ipcRenderer.invoke("logs:open"),
   getLogPath: () => ipcRenderer.invoke("logs:path"),
   getAppInfo: () => ipcRenderer.invoke("app:get-info"),
+  getConfig: () => ipcRenderer.invoke("config:get"),
+  saveConfig: (partial) => ipcRenderer.invoke("config:set", partial),
   notifyStartupReady: () => ipcRenderer.send("app:startup-ready"),
   getActivationState: () => ipcRenderer.invoke("activation:get-state"),
   activateLicense: (licenseKey) => ipcRenderer.invoke("activation:activate", licenseKey),
@@ -58,13 +60,14 @@ contextBridge.exposeInMainWorld("pdfTool", {
     scale,
     clip,
   }),
-  analyzeWatermarkColors: (file, sourcePassword, page, clip, tolerance, quality) => ipcRenderer.invoke("pdf:analyze-watermark-colors", {
+  analyzeWatermarkColors: (file, sourcePassword, page, clip, tolerance, quality, excludeDarkText) => ipcRenderer.invoke("pdf:analyze-watermark-colors", {
     file,
     sourcePassword,
     page,
     clip,
     tolerance,
     quality,
+    excludeDarkText,
   }),
   analyzeSoftWatermarkTargets: (file, sourcePassword, page = 0) => ipcRenderer.invoke("pdf:analyze-soft-watermark-targets", {
     file,
@@ -116,6 +119,7 @@ contextBridge.exposeInMainWorld("pdfTool", {
   getLamaModelInfo: (customPath) => ipcRenderer.invoke("lama:get-info", customPath),
   selectLamaModelFile: () => ipcRenderer.invoke("lama:select-model-file"),
   downloadLamaModel: () => ipcRenderer.invoke("lama:download-model"),
+  cancelLamaDownload: () => ipcRenderer.invoke("lama:cancel-download"),
   deleteLamaModel: (targetPath) => ipcRenderer.invoke("lama:delete-model", targetPath),
   onLamaDownloadProgress: (callback) => {
     const listener = (_event, payload) => callback(payload);

@@ -77,7 +77,8 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pyinstaller
+          python -c "import pathlib; lines=[l for l in pathlib.Path('requirements.txt').read_text(encoding='utf-8').splitlines() if not l.strip().lower().startswith('onnxruntime')]; pathlib.Path('requirements-x86.txt').write_text('\n'.join(lines)+'\n', encoding='utf-8')"
+          python -m pip install -r requirements-x86.txt pyinstaller
 
       - name: Verify 32-bit Python
         run: python -c "import struct; assert struct.calcsize('P') == 4, 'Expected 32-bit Python'"
@@ -132,7 +133,7 @@ jobs:
 
       - name: Smoke test macOS worker
         run: |
-          echo '{}' | build/worker/pdf-worker
+          echo '{}' | build/worker/pdf-worker/pdf-worker
 
       - name: Build macOS app
         run: npm run build && npx electron-builder --mac --arm64 --publish never
@@ -185,12 +186,12 @@ jobs:
 
       - name: Verify Intel worker architecture
         run: |
-          file build/worker/pdf-worker
-          file build/worker/pdf-worker | grep -q "x86_64"
+          file build/worker/pdf-worker/pdf-worker
+          file build/worker/pdf-worker/pdf-worker | grep -q "x86_64"
 
       - name: Smoke test Intel macOS worker
         run: |
-          echo '{}' | build/worker/pdf-worker
+          echo '{}' | build/worker/pdf-worker/pdf-worker
 
       - name: Build Intel macOS app
         run: npm run build && npx electron-builder --mac --x64 --publish never
