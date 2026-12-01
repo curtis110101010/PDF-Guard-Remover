@@ -86,9 +86,9 @@ async function runTests() {
     fs.writeFileSync(path.join(artifactsDir, "dist-mac-arm64", "pdf-guard-remover-0.2.9-arm64.zip"), Buffer.from("zip"));
     fs.writeFileSync(path.join(artifactsDir, "dist-mac-x64", "pdf-guard-remover-0.2.9-x64.dmg"), macX64Bytes);
 
-    // 2. Test sync-gitcode-release bundle generation
+    // 2. Test sync-gitcode-release bundle generation & GitCode release upload_url flow
     const syncModuleUrl = pathToFileURL(path.resolve(__dirname, "../scripts/sync-gitcode-release.mjs")).href;
-    const { buildSyncBundle } = await import(syncModuleUrl);
+    const { buildSyncBundle, publishGitCodeRelease } = await import(syncModuleUrl);
     const bundle = buildSyncBundle({
       artifactsDir,
       stagingDir,
@@ -275,6 +275,75 @@ async function runTests() {
       assert.deepStrictEqual(legacyMeta.releaseNotes, ["legacy note"]);
     } finally {
       await legacySrv.close();
+    }
+
+    // 11. Test publishGitCodeRelease against mock GitCode API v5 (/upload_url + PUT)
+    const uploadedFiles = {};
+    let deletedAssetId = "";
+    const apiSrv = await new Promise((resolve) => {
+      const srv = http.createServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (req.method === "GET" && u.pathname === "/api/v5/repos/curtis110101010/pdf-guard-remover-released/releases/tags/v0.2.9") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            tag_name: "v0.2.9",
+            assets: [{ id: 99, name: path.basename(winX64File) }],
+          }));
+          return;
+        }
+        if (req.method === "DELETE" && u.pathname === "/api/v5/repos/curtis110101010/pdf-guard-remover-released/releases/v0.2.9/attach_files/99") {
+          deletedAssetId = "99";
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        if (req.method === "GET" && u.pathname === "/api/v5/repos/curtis110101010/pdf-guard-remover-released/releases/v0.2.9/upload_url") {
+          const fname = u.searchParams.get("file_name");
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            url: `http://127.0.0.1:${srv.address().port}/obs/${encodeURIComponent(fname)}`,
+            headers: {
+              "x-obs-acl": "public-read",
+              "Content-Type": "application/octet-stream",
+            },
+          }));
+          return;
+        }
+        if (req.method === "PUT" && u.pathname.startsWith("/obs/")) {
+          const fname = decodeURIComponent(u.pathname.slice("/obs/".length));
+          assert.strictEqual(req.headers["x-obs-acl"], "public-read");
+          const chunks = [];
+          req.on("data", (c) => chunks.push(c));
+          req.on("end", () => {
+            uploadedFiles[fname] = Buffer.concat(chunks);
+            res.writeHead(200);
+            res.end();
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end("Not found");
+      });
+      srv.listen(0, "127.0.0.1", () => resolve(srv));
+    });
+
+    try {
+      const apiPort = apiSrv.address().port;
+      const pubRes = await publishGitCodeRelease({
+        owner: "curtis110101010",
+        repo: "pdf-guard-remover-released",
+        tag: "v0.2.9",
+        tagCommitSha: "0123456789abcdef",
+        releaseNotes: ["test note"],
+        releaseAssets: bundle.releaseAssets,
+        token: "fake-token",
+        apiRoot: `http://127.0.0.1:${apiPort}/api/v5`,
+      });
+      assert.strictEqual(deletedAssetId, "99");
+      assert.strictEqual(pubRes.uploadedCount, bundle.releaseAssets.length);
+      assert.ok(Buffer.compare(uploadedFiles[path.basename(winX64File)], winX64Bytes) === 0);
+    } finally {
+      await new Promise((done) => apiSrv.close(done));
     }
 
     console.log("All updater & sync tests passed!");

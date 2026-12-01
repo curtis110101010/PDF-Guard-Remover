@@ -344,8 +344,17 @@ async function gitcodeApiJson(url, options = {}) {
   return { status: response.status, ok: response.ok, data, text };
 }
 
-async function publishGitCodeRelease({ owner, repo, tag, tagCommitSha, releaseNotes, releaseAssets, token }) {
-  const apiBase = `https://api.gitcode.com/api/v5/repos/${owner}/${repo}`;
+export async function publishGitCodeRelease({
+  owner,
+  repo,
+  tag,
+  tagCommitSha,
+  releaseNotes,
+  releaseAssets,
+  token,
+  apiRoot = "https://api.gitcode.com/api/v5",
+}) {
+  const apiBase = `${apiRoot.replace(/\/+$/, "")}/repos/${owner}/${repo}`;
   const bodyMarkdown = [
     `## PDF Guard Remover ${tag}`,
     "",
@@ -357,6 +366,7 @@ async function publishGitCodeRelease({ owner, repo, tag, tagCommitSha, releaseNo
     { headers: { Accept: "application/json" } },
   );
 
+  let existingAssets = [];
   if (!existing.ok) {
     const created = await gitcodeApiJson(
       `${apiBase}/releases?access_token=${encodeURIComponent(token)}`,
@@ -378,14 +388,30 @@ async function publishGitCodeRelease({ owner, repo, tag, tagCommitSha, releaseNo
     }
     console.log(`[gitcode-release] Created release ${tag}`);
   } else {
-    console.log(`[gitcode-release] Release ${tag} already exists, uploading assets`);
+    existingAssets = Array.isArray(existing.data?.assets) ? existing.data.assets : [];
+    console.log(`[gitcode-release] Release ${tag} already exists (${existingAssets.length} existing assets), syncing assets`);
   }
 
+  let uploadedCount = 0;
   for (const assetPath of releaseAssets) {
     const fileName = path.basename(assetPath);
     const stat = fs.statSync(assetPath);
+
+    const duplicate = existingAssets.find((item) => item && item.name === fileName && item.id);
+    if (duplicate) {
+      const delResp = await gitcodeApiJson(
+        `${apiBase}/releases/${encodeURIComponent(tag)}/attach_files/${encodeURIComponent(String(duplicate.id))}?access_token=${encodeURIComponent(token)}`,
+        { method: "DELETE", headers: { Accept: "application/json" } },
+      );
+      if (delResp.ok) {
+        console.log(`[gitcode-release] Removed previous asset ${fileName} (id=${duplicate.id})`);
+      } else {
+        console.warn(`[warn] Failed to delete previous asset ${fileName} (HTTP ${delResp.status})`);
+      }
+    }
+
     const uploadInfo = await gitcodeApiJson(
-      `${apiBase}/releases/${encodeURIComponent(tag)}/attach_files?access_token=${encodeURIComponent(token)}&file_name=${encodeURIComponent(fileName)}`,
+      `${apiBase}/releases/${encodeURIComponent(tag)}/upload_url?access_token=${encodeURIComponent(token)}&file_name=${encodeURIComponent(fileName)}`,
       { headers: { Accept: "application/json" } },
     );
 
@@ -414,8 +440,11 @@ async function publishGitCodeRelease({ owner, repo, tag, tagCommitSha, releaseNo
       console.warn(`[warn] Upload failed for ${fileName} (HTTP ${putResp.status}): ${errBody}`);
       continue;
     }
+    uploadedCount += 1;
     console.log(`[gitcode-release] Uploaded asset ${fileName} (${formatSizeMB(stat.size)})`);
   }
+
+  return { uploadedCount, totalAssets: releaseAssets.length };
 }
 
 async function main() {
