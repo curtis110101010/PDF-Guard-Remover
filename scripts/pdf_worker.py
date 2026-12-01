@@ -4,6 +4,7 @@ import hashlib
 import io
 import itertools
 import json
+import math
 import multiprocessing
 import os
 import re
@@ -11,7 +12,7 @@ import struct
 import sys
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
 from dataclasses import dataclass
 from pathlib import Path
@@ -698,20 +699,138 @@ WATERMARK_HINTS = (
     "watermark",
     "水印",
     "浮水印",
-    "stamp",
-    "layer",
-    "background",
     "wm",
 )
 
+WATERMARK_STRUCTURAL_HINTS = (
+    *WATERMARK_HINTS,
+    "background",
+)
 
-def text_matches_hints(value: str, hints: list[str]) -> bool:
-    lower = value.lower()
-    return any(hint and hint.lower() in lower for hint in hints)
+
+def text_matches_hints(value: str, hints: list[str] | tuple[str, ...]) -> bool:
+    lower = (value or "").lower()
+    if not lower:
+        return False
+    for hint in hints:
+        h = (hint or "").strip().lower()
+        if not h:
+            continue
+        if len(h) <= 3 and h.isascii() and h.isalpha():
+            if re.search(r"(?:^|[^a-z])" + re.escape(h) + r"(?:[^a-z]|$)", lower):
+                return True
+            if value and re.search(r"(?:^|[a-z0-9_/-])" + re.escape(h.capitalize()) + r"(?:[^a-z]|$)", value):
+                return True
+        elif h in lower:
+            return True
+    return False
+
+
+def parse_soft_watermark_keywords(options: dict | None) -> list[str]:
+    raw = (options or {}).get("softWatermarkKeywords")
+    parts: list[str] = []
+    if isinstance(raw, str):
+        parts = re.split(r"[,，;\n\r]+", raw)
+    elif isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            if isinstance(item, str):
+                parts.extend(re.split(r"[,，;\n\r]+", item))
+            elif item is not None:
+                parts.append(str(item))
+    seen: set[str] = set()
+    keywords: list[str] = []
+    for part in parts:
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            keywords.append(cleaned)
+    return keywords
+
+
+def is_watermark_annotation(annot, extra_hints: list[str] | None = None) -> bool:
+    info = annot.info or {}
+    content = str(info.get("content", "") or "")
+    title = str(info.get("title", "") or "")
+    subject = str(info.get("subject", "") or "")
+    annot_type = str(annot.type[1] if annot.type else "")
+    if annot_type.lower() == "watermark":
+        return True
+    hints = [*WATERMARK_HINTS, *(extra_hints or [])]
+    return any(text_matches_hints(value, hints) for value in (content, title, subject))
 
 
 def operator_name(operator) -> str:
     return operator.decode("latin1") if isinstance(operator, bytes) else str(operator)
+
+
+IDENTITY_MATRIX = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+
+def build_operator_pair_map(operations: list) -> dict[int, int]:
+    """Build an O(N) mapping of matching q->Q, BT->ET, and BDC/BMC->EMC indices."""
+    pair_map: dict[int, int] = {}
+    q_stack: list[int] = []
+    bt_stack: list[int] = []
+    mc_stack: list[int] = []
+    for index, (_operands, operator) in enumerate(operations):
+        op = operator_name(operator)
+        if op == "q":
+            q_stack.append(index)
+        elif op == "Q":
+            if q_stack:
+                pair_map[q_stack.pop()] = index
+        elif op == "BT":
+            bt_stack.append(index)
+        elif op == "ET":
+            if bt_stack:
+                pair_map[bt_stack.pop()] = index
+        elif op in {"BDC", "BMC"}:
+            mc_stack.append(index)
+        elif op == "EMC":
+            if mc_stack:
+                pair_map[mc_stack.pop()] = index
+    return pair_map
+
+
+def _parse_matrix_operands(operands) -> tuple[float, float, float, float, float, float] | None:
+    if not operands or len(operands) != 6:
+        return None
+    try:
+        return (
+            float(operands[0]),
+            float(operands[1]),
+            float(operands[2]),
+            float(operands[3]),
+            float(operands[4]),
+            float(operands[5]),
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _concat_ctm(
+    cur: tuple[float, float, float, float, float, float],
+    cm_vals: tuple[float, float, float, float, float, float],
+) -> tuple[float, float, float, float, float, float]:
+    """Concatenate PDF row-vector matrix: M' = cm_vals x cur."""
+    a1, b1, c1, d1, e1, f1 = cm_vals
+    a2, b2, c2, d2, e2, f2 = cur
+    return (
+        a1 * a2 + b1 * c2,
+        a1 * b2 + b1 * d2,
+        c1 * a2 + d1 * c2,
+        c1 * b2 + d1 * d2,
+        e1 * a2 + f1 * c2 + e2,
+        e1 * b2 + f1 * d2 + f2,
+    )
+
+
+def _transform_point(ctm: tuple[float, float, float, float, float, float], x: float, y: float) -> tuple[float, float]:
+    a, b, c, d, e, f = ctm
+    return (a * x + c * y + e, b * x + d * y + f)
 
 
 def sanitize_content_operations(operations: list) -> list:
@@ -846,15 +965,22 @@ def find_xobject_block_bounds(operations: list, index: int) -> tuple[int, int]:
 
 def write_content_stream(page, operations):
     sanitized_operations = sanitize_content_operations(operations)
-    content = ContentStream(page.get_contents(), page.pdf)
+    content = ContentStream(None, page.pdf)
     content.operations = sanitized_operations
     stream = DecodedStreamObject()
     stream.set_data(content.get_data())
-    page[NameObject("/Contents")] = stream
+    try:
+        encoded = stream.flate_encode()
+    except Exception:
+        encoded = stream
+    if hasattr(page.pdf, "_add_object"):
+        page[NameObject("/Contents")] = page.pdf._add_object(encoded)
+    else:
+        page[NameObject("/Contents")] = encoded
 
 
 def collect_soft_watermark_properties(reader: PdfReader, extra_hints: list[str]) -> set[str]:
-    hints = [*WATERMARK_HINTS, *extra_hints]
+    hints = [*WATERMARK_STRUCTURAL_HINTS, *extra_hints]
     matches: set[str] = set()
 
     for page in reader.pages:
@@ -944,17 +1070,66 @@ def low_alpha_graphics_states(page, max_alpha: float = 0.50) -> set[str]:
     return matches
 
 
-def is_rotated_matrix(operands) -> bool:
-    if len(operands) != 6:
+def is_rotated_matrix(operands, min_angle_deg: float = 5.0) -> bool:
+    parsed = _parse_matrix_operands(operands)
+    if parsed is None:
         return False
-    a, b, c, d, _e, _f = [float(item) for item in operands]
-    return abs(b) > 0.2 and abs(c) > 0.2 and abs(a) > 0.2 and abs(d) > 0.2
+    a, b, c, d, _e, _f = parsed
+    norm1 = math.hypot(a, b)
+    norm2 = math.hypot(c, d)
+    if norm1 < 1e-6 or norm2 < 1e-6:
+        return False
+    sin_min = math.sin(math.radians(min_angle_deg))
+    cos_max = math.cos(math.radians(min_angle_deg))
+    r_a = abs(a) / norm1
+    r_b = abs(b) / norm1
+    r_c = abs(c) / norm2
+    r_d = abs(d) / norm2
+    return (sin_min <= r_b <= cos_max) and (sin_min <= r_c <= cos_max) and (r_a >= sin_min) and (r_d >= sin_min)
+
+
+def is_light_watermark_fill_color(operands, op: str) -> bool | None:
+    """Return True if op sets a light/pastel watermark fill color, False if op sets a non-light color, None if not a color op."""
+    if op not in {"g", "rg", "k", "sc", "scn"}:
+        return None
+    if not operands:
+        return False
+    if op in {"sc", "scn"}:
+        if any(isinstance(item, NameObject) or (isinstance(item, str) and item.startswith("/")) for item in operands):
+            return False
+        if len(operands) == 1:
+            op = "g"
+        elif len(operands) == 3:
+            op = "rg"
+        elif len(operands) == 4:
+            op = "k"
+        else:
+            return False
+    try:
+        if op == "g":
+            v = float(operands[0])
+            return 0.65 <= v <= 0.985
+        if op == "rg" and len(operands) >= 3:
+            r, g, b = float(operands[0]), float(operands[1]), float(operands[2])
+            lum = 0.299 * r + 0.587 * g + 0.114 * b
+            return 0.70 <= lum <= 0.985 and min(r, g, b) >= 0.55
+        if op == "k" and len(operands) >= 4:
+            c, m, y, k_val = float(operands[0]), float(operands[1]), float(operands[2]), float(operands[3])
+            r = (1.0 - c) * (1.0 - k_val)
+            g = (1.0 - m) * (1.0 - k_val)
+            b = (1.0 - y) * (1.0 - k_val)
+            lum = 0.299 * r + 0.587 * g + 0.114 * b
+            return 0.70 <= lum <= 0.985 and min(r, g, b) >= 0.55
+    except (TypeError, ValueError):
+        return False
+    return False
 
 
 def is_large_matrix(operands) -> bool:
-    if len(operands) != 6:
+    parsed = _parse_matrix_operands(operands)
+    if parsed is None:
         return False
-    a, b, c, d, _e, _f = [float(item) for item in operands]
+    a, b, c, d, _e, _f = parsed
     return max(abs(a), abs(b), abs(c), abs(d)) >= 90
 
 
@@ -970,65 +1145,340 @@ def is_short_text_operand(operands) -> bool:
     return 1 <= len(text) <= 24
 
 
-def collect_repeated_transparent_text_blocks(content, low_alpha_states: set[str]) -> list[tuple[int, int]]:
-    blocks: list[tuple[int, int]] = []
+def _normalize_wm_text(value: str) -> str:
+    return re.sub(r"\s+", "", value or "").lower()
+
+
+def _decode_pdf_text_piece(val) -> str:
+    if isinstance(val, bytes):
+        if val.startswith(b"\xfe\xff"):
+            return val[2:].decode("utf-16-be", errors="ignore")
+        return val.decode("latin1", errors="ignore")
+    return str(val)
+
+
+def _extract_text_from_operand(operands) -> str:
+    if not operands:
+        return ""
+    val = operands[0]
+    if isinstance(val, list):
+        return "".join(_decode_pdf_text_piece(x) for x in val if isinstance(x, (str, bytes)))
+    return _decode_pdf_text_piece(val)
+
+
+def _build_resource_font_decoders(resource_owner) -> dict[str, tuple]:
+    decoders: dict[str, tuple] = {}
+    if resource_owner is None or not hasattr(resource_owner, "get"):
+        return decoders
+    try:
+        resources = resolved_object(resource_owner.get("/Resources") or {})
+        if not isinstance(resources, dict):
+            return decoders
+        fonts = resolved_object(resources.get("/Font") or {})
+        if not isinstance(fonts, dict) or not fonts:
+            return decoders
+        from pypdf._cmap import build_char_map
+
+        for font_name, font_ref in fonts.items():
+            key = str(font_name)
+            try:
+                font_obj = resolved_object(font_ref)
+                subtype = str(font_obj.get("/Subtype", "")) if isinstance(font_obj, dict) else ""
+                enc_name = str(font_obj.get("/Encoding", "")) if isinstance(font_obj, dict) else ""
+                cm = build_char_map(key, 1000, resource_owner)
+                cm_enc = cm[2] if len(cm) > 2 else None
+                map_dict = cm[3] if len(cm) > 3 else {}
+                if isinstance(map_dict, dict) and len(map_dict) > 0:
+                    decoders[key] = ("cmap", cm_enc, map_dict)
+                elif subtype == "/Type0" and any(t in enc_name for t in ("UTF16", "UCS2")):
+                    decoders[key] = ("utf16be", "utf-16-be", None)
+                elif isinstance(cm_enc, dict) or (isinstance(cm_enc, str) and cm_enc):
+                    decoders[key] = ("enc", cm_enc, None)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return decoders
+
+
+def _raw_bytes_from_text_piece(piece) -> bytes:
+    if hasattr(piece, "original_bytes"):
+        try:
+            return bytes(piece.original_bytes)
+        except Exception:
+            pass
+    if isinstance(piece, (bytes, bytearray)):
+        return bytes(piece)
+    return str(piece).encode("latin1", errors="ignore")
+
+
+def _decode_text_operand_with_font(operands, font_decoder: tuple | None) -> str:
+    fallback = _extract_text_from_operand(operands)
+    if not operands or font_decoder is None:
+        return fallback
+    val = operands[0]
+    pieces = [x for x in val if isinstance(x, (str, bytes))] if isinstance(val, list) else [val]
+    raw_bytes = b"".join(_raw_bytes_from_text_piece(p) for p in pieces if not isinstance(p, (int, float)))
+    if not raw_bytes:
+        return fallback
+    try:
+        mode, cm_enc, map_dict = font_decoder
+        decoded = ""
+        if mode == "cmap" and isinstance(map_dict, dict):
+            if isinstance(cm_enc, dict):
+                intermediate = "".join(cm_enc.get(b, chr(b)) for b in raw_bytes)
+            elif isinstance(cm_enc, str) and cm_enc and cm_enc != "charmap":
+                intermediate = raw_bytes.decode(cm_enc, errors="ignore")
+            else:
+                intermediate = raw_bytes.decode("latin1", errors="ignore")
+            decoded = "".join(str(map_dict.get(ch, ch)) for ch in intermediate)
+        elif mode == "utf16be":
+            decoded = raw_bytes.decode("utf-16-be", errors="ignore")
+        elif mode == "enc":
+            if isinstance(cm_enc, dict):
+                decoded = "".join(cm_enc.get(b, chr(b)) for b in raw_bytes)
+            elif isinstance(cm_enc, str) and cm_enc and cm_enc != "charmap":
+                decoded = raw_bytes.decode(cm_enc, errors="ignore")
+            else:
+                decoded = fallback
+        return decoded if decoded else fallback
+    except Exception:
+        return fallback
+
+
+def _tokens_match_sample_norms(tokens: list[str], sample_norms: set[str]) -> bool:
+    if not sample_norms:
+        return False
+    joined = _normalize_wm_text("".join(tokens))
+    norm_tokens = [_normalize_wm_text(t) for t in tokens if _normalize_wm_text(t)]
+    if joined:
+        norm_tokens.append(joined)
+    for tok in norm_tokens:
+        if tok in sample_norms:
+            return True
+        for sample in sample_norms:
+            if len(sample) >= 2 and len(tok) >= 2 and (sample in tok or tok in sample):
+                return True
+    return False
+
+
+def _filter_text_blocks_by_samples(
+    candidate_blocks: list[tuple[int, int, list[str]]],
+    allowed_texts: list[str] | set[str] | None,
+    all_sample_texts: list[str] | set[str] | None,
+) -> list[tuple[int, int]]:
+    if not candidate_blocks:
+        return []
+    if allowed_texts is None:
+        return [(s, e) for s, e, _ in candidate_blocks]
+    allowed_norms = {_normalize_wm_text(t) for t in allowed_texts if _normalize_wm_text(t)}
+    if not allowed_norms:
+        return []
+    known_norms = {_normalize_wm_text(t) for t in (all_sample_texts or allowed_texts) if _normalize_wm_text(t)}
+    if known_norms and not any(_tokens_match_sample_norms(toks, known_norms) for _, _, toks in candidate_blocks):
+        return [(s, e) for s, e, _ in candidate_blocks]
+    return [(s, e) for s, e, toks in candidate_blocks if _tokens_match_sample_norms(toks, allowed_norms)]
+
+
+def _scan_faint_rotated_text_container(
+    operations: list,
+    start: int,
+    end: int,
+    low_alpha_states: set[str],
+    init_alpha: bool,
+    init_light: bool,
+    init_ctm: tuple[float, float, float, float, float, float],
+    init_font: str,
+    init_font_size: float,
+    font_decoders: dict[str, tuple] | None = None,
+) -> dict | None:
+    """Inspect operations[start..end] and return metrics if every text op is faint and rotated (and no Do appears)."""
+    inner_stack: list[tuple[bool, bool, tuple[float, float, float, float, float, float], str, float]] = []
+    in_alpha = init_alpha
+    in_light = init_light
+    in_ctm = init_ctm
+    in_tm = IDENTITY_MATRIX
+    in_font = init_font
+    in_font_size = init_font_size
+
+    total_text_ops = 0
+    has_big_font = False
+    has_short_text = False
+    max_eff_font_size = 0.0
+    raw_tokens: list[str] = []
+    decoded_tokens: list[str] = []
+    last_tx = 0.0
+    last_ty = 0.0
+
+    for cursor in range(start, end + 1):
+        sub_operands, sub_operator = operations[cursor]
+        sub_op = operator_name(sub_operator)
+        if sub_op == "q":
+            inner_stack.append((in_alpha, in_light, in_ctm, in_font, in_font_size))
+        elif sub_op == "Q":
+            if inner_stack:
+                in_alpha, in_light, in_ctm, in_font, in_font_size = inner_stack.pop()
+        elif sub_op == "gs":
+            in_alpha = bool(sub_operands and str(sub_operands[0]) in low_alpha_states)
+        elif (color_res := is_light_watermark_fill_color(sub_operands, sub_op)) is not None:
+            in_light = color_res
+        elif sub_op == "cm":
+            parsed_m = _parse_matrix_operands(sub_operands)
+            if parsed_m is not None:
+                in_ctm = _concat_ctm(in_ctm, parsed_m)
+        elif sub_op == "BT":
+            in_tm = IDENTITY_MATRIX
+        elif sub_op == "Tm":
+            parsed_m = _parse_matrix_operands(sub_operands)
+            if parsed_m is not None:
+                in_tm = parsed_m
+        elif sub_op in {"Td", "TD"} and len(sub_operands) >= 2:
+            try:
+                tx, ty = float(sub_operands[0]), float(sub_operands[1])
+                in_tm = _concat_ctm(in_tm, (1.0, 0.0, 0.0, 1.0, tx, ty))
+            except (TypeError, ValueError):
+                pass
+        elif sub_op == "Tf" and len(sub_operands) >= 2:
+            in_font = str(sub_operands[0])
+            try:
+                in_font_size = abs(float(sub_operands[1]))
+            except (TypeError, ValueError):
+                in_font_size = 0.0
+        elif sub_op == "Do":
+            return None
+        elif sub_op in {"Tj", "TJ", "'", '"'}:
+            eff_ctm = _concat_ctm(in_ctm, in_tm)
+            if not (in_alpha or in_light) or not is_rotated_matrix(eff_ctm):
+                return None
+            total_text_ops += 1
+            eff_font_size = in_font_size * math.hypot(eff_ctm[2], eff_ctm[3]) if in_font_size > 0 else 0.0
+            max_eff_font_size = max(max_eff_font_size, in_font_size, eff_font_size)
+            if max(in_font_size, eff_font_size) >= 28:
+                has_big_font = True
+            if sub_op in {"Tj", "TJ"} and is_short_text_operand(sub_operands):
+                has_short_text = True
+            raw_tok = _extract_text_from_operand(sub_operands)
+            dec_tok = _decode_text_operand_with_font(sub_operands, font_decoders.get(in_font)) if font_decoders else raw_tok
+            if raw_tok or sub_operands:
+                raw_tokens.append(raw_tok)
+                decoded_tokens.append(dec_tok)
+            last_tx = eff_ctm[4]
+            last_ty = eff_ctm[5]
+
+    if total_text_ops == 0:
+        return None
+    return {
+        "total_text_ops": total_text_ops,
+        "has_big_font": has_big_font,
+        "has_short_text": has_short_text,
+        "max_eff_font_size": max_eff_font_size,
+        "raw_tokens": raw_tokens,
+        "decoded_tokens": decoded_tokens,
+        "tx": last_tx,
+        "ty": last_ty,
+    }
+
+
+def collect_repeated_transparent_text_blocks(
+    content,
+    low_alpha_states: set[str],
+    allowed_texts: list[str] | set[str] | None = None,
+    all_sample_texts: list[str] | set[str] | None = None,
+    pair_map: dict[int, int] | None = None,
+    resource_owner=None,
+) -> list[tuple[int, int]]:
+    candidate_blocks: list[tuple[int, int, list[str]]] = []
     operations = content.operations
-    index = 0
+    if pair_map is None:
+        pair_map = build_operator_pair_map(operations)
+    font_decoders = _build_resource_font_decoders(resource_owner) if resource_owner is not None else {}
+
+    outer_stack: list[tuple[bool, bool, tuple[float, float, float, float, float, float], str, float]] = []
     active_low_alpha = False
+    active_light_color = False
+    cur_ctm = IDENTITY_MATRIX
+    active_font = ""
+    active_font_size = 0.0
+    index = 0
 
     while index < len(operations):
         operands, operator = operations[index]
         op = operator_name(operator)
-        if op == "gs":
+        matched_end = None
+
+        if op == "q":
+            end = pair_map.get(index)
+            if end is not None and end - index <= 40:
+                scan = _scan_faint_rotated_text_container(
+                    operations,
+                    index,
+                    end,
+                    low_alpha_states,
+                    active_low_alpha,
+                    active_light_color,
+                    cur_ctm,
+                    active_font,
+                    active_font_size,
+                    font_decoders=font_decoders,
+                )
+                if scan is not None and scan["has_big_font"] and scan["has_short_text"]:
+                    candidate_blocks.append((index, end, scan["decoded_tokens"]))
+                    matched_end = end
+
+        if matched_end is not None:
+            index = matched_end + 1
+            continue
+
+        if op == "q":
+            outer_stack.append((active_low_alpha, active_light_color, cur_ctm, active_font, active_font_size))
+        elif op == "Q":
+            if outer_stack:
+                active_low_alpha, active_light_color, cur_ctm, active_font, active_font_size = outer_stack.pop()
+            else:
+                active_low_alpha = False
+                active_light_color = False
+                cur_ctm = IDENTITY_MATRIX
+        elif op == "gs":
             active_low_alpha = bool(operands and str(operands[0]) in low_alpha_states)
-
-        starts_candidate = (
-            active_low_alpha
-            and op == "q"
-            and index + 7 < len(operations)
-            and operator_name(operations[index + 1][1]) == "cm"
-            and is_rotated_matrix(operations[index + 1][0])
-        )
-
-        if not starts_candidate:
-            index += 1
-            continue
-
-        depth = 0
-        end = None
-        has_big_font = False
-        has_short_text = False
-        for cursor in range(index, min(index + 20, len(operations))):
-            next_operands, next_operator = operations[cursor]
-            next_op = operator_name(next_operator)
-            if next_op == "q":
-                depth += 1
-            elif next_op == "Q":
-                depth -= 1
-                if depth == 0:
-                    end = cursor
-                    break
-            elif next_op == "Tf" and len(next_operands) >= 2 and float(next_operands[1]) >= 28:
-                has_big_font = True
-            elif next_op in {"Tj", "TJ"} and is_short_text_operand(next_operands):
-                has_short_text = True
-
-        if end is not None and has_big_font and has_short_text:
-            blocks.append((index, end))
-            index = end + 1
-            continue
+        elif (color_res := is_light_watermark_fill_color(operands, op)) is not None:
+            active_light_color = color_res
+        elif op == "cm":
+            parsed_m = _parse_matrix_operands(operands)
+            if parsed_m is not None:
+                cur_ctm = _concat_ctm(cur_ctm, parsed_m)
+        elif op == "Tf" and len(operands) >= 2:
+            active_font = str(operands[0])
+            try:
+                active_font_size = abs(float(operands[1]))
+            except (TypeError, ValueError):
+                active_font_size = 0.0
         index += 1
 
-    return blocks if len(blocks) >= 3 else []
-
-
-def collect_tiled_rotated_text_blocks(content, low_alpha_states: set[str]) -> list[tuple[int, int]]:
-    if not low_alpha_states:
+    if len(candidate_blocks) < 3:
         return []
-    blocks: list[tuple[int, int]] = []
+    return _filter_text_blocks_by_samples(candidate_blocks, allowed_texts, all_sample_texts)
+
+
+def collect_tiled_rotated_text_blocks(
+    content,
+    low_alpha_states: set[str],
+    allowed_texts: list[str] | set[str] | None = None,
+    all_sample_texts: list[str] | set[str] | None = None,
+    pair_map: dict[int, int] | None = None,
+    resource_owner=None,
+) -> list[tuple[int, int]]:
+    matched_blocks: list[tuple[int, int, list[str]]] = []
     operations = content.operations
-    gs_stack: list[bool] = [False]
+    if pair_map is None:
+        pair_map = build_operator_pair_map(operations)
+    font_decoders = _build_resource_font_decoders(resource_owner) if resource_owner is not None else {}
+
+    outer_stack: list[tuple[bool, bool, tuple[float, float, float, float, float, float], str, float]] = []
     active_low_alpha = False
+    active_light_color = False
+    cur_ctm = IDENTITY_MATRIX
+    active_font = ""
+    active_font_size = 0.0
     index = 0
 
     candidate_individual_blocks: list[tuple[int, int, list[str]]] = []
@@ -1036,102 +1486,271 @@ def collect_tiled_rotated_text_blocks(content, low_alpha_states: set[str]) -> li
     while index < len(operations):
         operands, operator = operations[index]
         op = operator_name(operator)
+        matched_candidate = False
+
+        if op in {"q", "BT"}:
+            end = pair_map.get(index)
+            if end is not None:
+                scan = _scan_faint_rotated_text_container(
+                    operations,
+                    index,
+                    end,
+                    low_alpha_states,
+                    active_low_alpha,
+                    active_light_color,
+                    cur_ctm,
+                    active_font,
+                    active_font_size,
+                    font_decoders=font_decoders,
+                )
+                if scan is not None:
+                    tokens = scan["decoded_tokens"]
+                    total_text_ops = scan["total_text_ops"]
+                    if total_text_ops >= 3:
+                        counts = Counter(tokens)
+                        if any(c >= 2 for c in counts.values()):
+                            matched_blocks.append((index, end, tokens))
+                            index = end + 1
+                            matched_candidate = True
+                    if not matched_candidate and total_text_ops >= 1 and op == "q":
+                        candidate_individual_blocks.append((index, end, tokens))
+                    elif not matched_candidate and total_text_ops >= 1 and op == "BT":
+                        candidate_individual_blocks.append((index, end, tokens))
+
+        if matched_candidate:
+            continue
 
         if op == "q":
-            gs_stack.append(active_low_alpha)
+            outer_stack.append((active_low_alpha, active_light_color, cur_ctm, active_font, active_font_size))
         elif op == "Q":
-            if len(gs_stack) > 1:
-                active_low_alpha = gs_stack.pop()
+            if outer_stack:
+                active_low_alpha, active_light_color, cur_ctm, active_font, active_font_size = outer_stack.pop()
             else:
                 active_low_alpha = False
+                active_light_color = False
+                cur_ctm = IDENTITY_MATRIX
         elif op == "gs":
             active_low_alpha = bool(operands and str(operands[0]) in low_alpha_states)
-
-        matched_candidate = False
-        candidate_containers = ["q"] if op == "q" else (["BT"] if op == "BT" else [])
-        for container_type in candidate_containers:
-            close_op = "Q" if container_type == "q" else "ET"
-            depth = 1
-            cursor = index + 1
-            end = None
-            while cursor < len(operations):
-                cur_operands, cur_operator = operations[cursor]
-                cur_op = operator_name(cur_operator)
-                if cur_op == container_type:
-                    depth += 1
-                elif cur_op == close_op:
-                    depth -= 1
-                    if depth == 0:
-                        end = cursor
-                        break
-                cursor += 1
-
-            if end is not None:
-                sub_ops = operations[index : end + 1]
-                has_alpha = active_low_alpha
-                total_text_ops = 0
-                rotated_text_ops = 0
-                text_tokens: list[str] = []
-                current_rotated = False
-
-                for sub_operands, sub_operator in sub_ops:
-                    sub_op = operator_name(sub_operator)
-                    if sub_op == "gs" and sub_operands and str(sub_operands[0]) in low_alpha_states:
-                        has_alpha = True
-                    elif sub_op in {"Tm", "cm"}:
-                        current_rotated = is_rotated_matrix(sub_operands)
-                    elif sub_op in {"Tj", "TJ", "'", '"'}:
-                        total_text_ops += 1
-                        if current_rotated:
-                            rotated_text_ops += 1
-                            if sub_operands:
-                                val = sub_operands[0]
-                                if isinstance(val, list):
-                                    text_tokens.append("".join(str(x) for x in val if isinstance(x, (str, bytes))))
-                                else:
-                                    text_tokens.append(str(val))
-
-                if has_alpha and rotated_text_ops >= 3 and rotated_text_ops == total_text_ops:
-                    counts = Counter(text_tokens)
-                    if any(c >= 2 for c in counts.values()):
-                        blocks.append((index, end))
-                        if container_type == "q" and len(gs_stack) > 1:
-                            active_low_alpha = gs_stack.pop()
-                        index = end + 1
-                        matched_candidate = True
-                        break
-                elif has_alpha and rotated_text_ops >= 1 and rotated_text_ops == total_text_ops:
-                    candidate_individual_blocks.append((index, end, text_tokens))
-
-        if not matched_candidate:
-            index += 1
+        elif (color_res := is_light_watermark_fill_color(operands, op)) is not None:
+            active_light_color = color_res
+        elif op == "cm":
+            parsed_m = _parse_matrix_operands(operands)
+            if parsed_m is not None:
+                cur_ctm = _concat_ctm(cur_ctm, parsed_m)
+        elif op == "Tf" and len(operands) >= 2:
+            active_font = str(operands[0])
+            try:
+                active_font_size = abs(float(operands[1]))
+            except (TypeError, ValueError):
+                active_font_size = 0.0
+        index += 1
 
     if candidate_individual_blocks:
-        all_tokens = [t for _, _, toks in candidate_individual_blocks for t in toks]
+        deduped_individuals: list[tuple[int, int, list[str]]] = []
+        covered_end = -1
+        for s, e, toks in sorted(candidate_individual_blocks, key=lambda x: (x[0], -x[1])):
+            if s <= covered_end:
+                continue
+            deduped_individuals.append((s, e, toks))
+            covered_end = e
+        all_tokens = [t for _, _, toks in deduped_individuals for t in toks]
         counts = Counter(all_tokens)
-        for s, e, toks in candidate_individual_blocks:
-            if any(counts[t] >= 2 for t in toks) or len(candidate_individual_blocks) >= 3:
-                blocks.append((s, e))
+        for s, e, toks in deduped_individuals:
+            if any(counts[t] >= 2 for t in toks) or len(deduped_individuals) >= 3:
+                matched_blocks.append((s, e, toks))
 
-    return blocks
+    return _filter_text_blocks_by_samples(matched_blocks, allowed_texts, all_sample_texts)
 
 
-def has_watermark_artifact_metadata(operands) -> bool:
-    if len(operands) < 2:
+def collect_single_rotated_faint_text_candidates(
+    content,
+    low_alpha_states: set[str],
+    pair_map: dict[int, int] | None = None,
+    resource_owner=None,
+) -> list[dict]:
+    """Collect candidate standalone faint+rotated text blocks (e.g. a single centered watermark per page)."""
+    operations = content.operations
+    if pair_map is None:
+        pair_map = build_operator_pair_map(operations)
+    font_decoders = _build_resource_font_decoders(resource_owner) if resource_owner is not None else {}
+
+    outer_stack: list[tuple[bool, bool, tuple[float, float, float, float, float, float], str, float]] = []
+    active_low_alpha = False
+    active_light_color = False
+    cur_ctm = IDENTITY_MATRIX
+    active_font = ""
+    active_font_size = 0.0
+    candidates: list[dict] = []
+    index = 0
+
+    while index < len(operations):
+        operands, operator = operations[index]
+        op = operator_name(operator)
+        matched_end = None
+
+        if op in {"q", "BT"}:
+            end = pair_map.get(index)
+            if end is not None:
+                scan = _scan_faint_rotated_text_container(
+                    operations,
+                    index,
+                    end,
+                    low_alpha_states,
+                    active_low_alpha,
+                    active_light_color,
+                    cur_ctm,
+                    active_font,
+                    active_font_size,
+                    font_decoders=font_decoders,
+                )
+                if scan is not None and scan["total_text_ops"] >= 1:
+                    if scan["max_eff_font_size"] <= 0 or scan["max_eff_font_size"] >= 10.0:
+                        display_text = "".join(scan["decoded_tokens"]).strip()
+                        norm_text = _normalize_wm_text(display_text)
+                        raw_text = re.sub(r"\s+", "", "".join(scan["raw_tokens"]))
+                        sig = ""
+                        if 1 <= len(norm_text) <= 60:
+                            sig = f"t:{norm_text}"
+                        elif 1 <= len(raw_text) <= 60:
+                            pos_x = int(round(scan["tx"] / 25.0))
+                            pos_y = int(round(scan["ty"] / 25.0))
+                            sig = f"r:{raw_text}:{pos_x}:{pos_y}"
+                        if sig:
+                            candidates.append({
+                                "range": (index, end),
+                                "tokens": scan["decoded_tokens"],
+                                "sig": sig,
+                                "display_text": display_text or raw_text,
+                            })
+                            matched_end = end
+
+        if matched_end is not None:
+            index = matched_end + 1
+            continue
+
+        if op == "q":
+            outer_stack.append((active_low_alpha, active_light_color, cur_ctm, active_font, active_font_size))
+        elif op == "Q":
+            if outer_stack:
+                active_low_alpha, active_light_color, cur_ctm, active_font, active_font_size = outer_stack.pop()
+            else:
+                active_low_alpha = False
+                active_light_color = False
+                cur_ctm = IDENTITY_MATRIX
+        elif op == "gs":
+            active_low_alpha = bool(operands and str(operands[0]) in low_alpha_states)
+        elif (color_res := is_light_watermark_fill_color(operands, op)) is not None:
+            active_light_color = color_res
+        elif op == "cm":
+            parsed_m = _parse_matrix_operands(operands)
+            if parsed_m is not None:
+                cur_ctm = _concat_ctm(cur_ctm, parsed_m)
+        elif op == "Tf" and len(operands) >= 2:
+            active_font = str(operands[0])
+            try:
+                active_font_size = abs(float(operands[1]))
+            except (TypeError, ValueError):
+                active_font_size = 0.0
+        index += 1
+
+    return candidates
+
+
+def _collect_single_rotated_sigs_in_owner(owner_obj, pdf, depth: int = 0, visited: set | None = None) -> set[str]:
+    if visited is None:
+        visited = set()
+    marker = getattr(owner_obj, "indirect_reference", None)
+    marker_key = getattr(marker, "idnum", None) if marker is not None else id(owner_obj)
+    if marker_key in visited:
+        return set()
+    visited.add(marker_key)
+
+    sigs: set[str] = set()
+    try:
+        raw_stream = owner_obj.get_contents() if hasattr(owner_obj, "get_contents") else owner_obj
+        if raw_stream is not None:
+            cs = ContentStream(raw_stream, pdf)
+            low_alpha = low_alpha_graphics_states(owner_obj)
+            pmap = build_operator_pair_map(cs.operations)
+            for c in collect_single_rotated_faint_text_candidates(cs, low_alpha, pair_map=pmap, resource_owner=owner_obj):
+                sigs.add(c["sig"])
+    except Exception:
+        pass
+
+    if depth < 2:
+        for _name, xo_ref in form_xobjects(owner_obj).items():
+            xo = resolved_object(xo_ref)
+            if isinstance(xo, dict) and str(xo.get("/Subtype", "")) == "/Form":
+                sigs.update(_collect_single_rotated_sigs_in_owner(xo, pdf, depth + 1, visited))
+    return sigs
+
+
+def collect_cross_page_rotated_watermark_sigs(
+    reader: PdfReader,
+    sample_page_indices: list[int] | None = None,
+) -> set[str]:
+    total_pages = len(reader.pages)
+    if total_pages < 2:
+        return set()
+    if total_pages <= 30:
+        indices = list(range(total_pages))
+    else:
+        step = max(1, (total_pages - 1) // 23)
+        index_set = set(range(0, total_pages, step))
+        index_set.add(0)
+        index_set.add(total_pages - 1)
+        if sample_page_indices:
+            for idx in sample_page_indices:
+                if 0 <= idx < total_pages:
+                    index_set.add(idx)
+        indices = sorted(index_set)[:24]
+        if len(indices) < 2 and total_pages >= 2:
+            indices = [0, total_pages - 1]
+
+    sig_page_counts: Counter = Counter()
+    for p_idx in indices:
+        page = reader.pages[p_idx]
+        page_sigs = _collect_single_rotated_sigs_in_owner(page, reader, depth=0, visited=set())
+        for sig in page_sigs:
+            sig_page_counts[sig] += 1
+    return {sig for sig, count in sig_page_counts.items() if count >= 2}
+
+
+def has_watermark_artifact_metadata(
+    operands,
+    extra_hints: list[str] | None = None,
+    properties: dict | None = None,
+) -> bool:
+    if not operands:
         return False
     tag = str(operands[0])
-    props = operands[1]
-    if tag not in {"/Artifact", "/Watermark"}:
+    if tag == "/Watermark":
+        return True
+    if tag != "/Artifact" or len(operands) < 2:
         return False
-    text = str(props).lower()
-    return "watermark" in text or "水印" in text or "pagination" not in text
+    props = operands[1]
+    if isinstance(properties, dict) and isinstance(props, (str, NameObject)) and str(props).startswith("/"):
+        prop_val = properties.get(NameObject(str(props))) or properties.get(str(props))
+        if prop_val is not None:
+            props = resolved_object(prop_val)
+    if isinstance(props, dict):
+        if str(props.get("/Subtype", "")) == "/Watermark" or str(props.get("/Type", "")) == "/Watermark":
+            return True
+    hints = [*WATERMARK_HINTS, *(extra_hints or [])]
+    return text_matches_hints(str(props), hints)
 
 
-def collect_layer_blocks(content, layer_names: set[str]) -> list[tuple[int, int]]:
+def collect_layer_blocks(
+    content,
+    layer_names: set[str],
+    pair_map: dict[int, int] | None = None,
+) -> list[tuple[int, int]]:
     if not layer_names:
         return []
     blocks: list[tuple[int, int]] = []
     operations = content.operations
+    if pair_map is None:
+        pair_map = build_operator_pair_map(operations)
     index = 0
     while index < len(operations):
         operands, operator = operations[index]
@@ -1145,47 +1764,38 @@ def collect_layer_blocks(content, layer_names: set[str]) -> list[tuple[int, int]
         if not starts_matching_layer:
             index += 1
             continue
-        depth = 1
-        for cursor in range(index + 1, len(operations)):
-            cursor_op = operator_name(operations[cursor][1])
-            if cursor_op in {"BDC", "BMC"}:
-                depth += 1
-            elif cursor_op == "EMC":
-                depth -= 1
-                if depth == 0:
-                    blocks.append(expand_block_graphics_state(operations, index, cursor))
-                    index = cursor + 1
-                    break
-        else:
-            index += 1
+        end = pair_map.get(index)
+        if end is not None:
+            blocks.append(expand_block_graphics_state(operations, index, end))
+            index = end + 1
             continue
+        index += 1
     return blocks
 
 
-def collect_watermark_artifact_blocks(content) -> list[tuple[int, int]]:
+def collect_watermark_artifact_blocks(
+    content,
+    extra_hints: list[str] | None = None,
+    properties: dict | None = None,
+    pair_map: dict[int, int] | None = None,
+) -> list[tuple[int, int]]:
     blocks: list[tuple[int, int]] = []
     operations = content.operations
+    if pair_map is None:
+        pair_map = build_operator_pair_map(operations)
     index = 0
     while index < len(operations):
         operands, operator = operations[index]
         op = operator_name(operator)
-        if op not in {"BDC", "BMC"} or not has_watermark_artifact_metadata(operands):
+        if op not in {"BDC", "BMC"} or not has_watermark_artifact_metadata(operands, extra_hints=extra_hints, properties=properties):
             index += 1
             continue
-        depth = 1
-        for cursor in range(index + 1, len(operations)):
-            cursor_op = operator_name(operations[cursor][1])
-            if cursor_op in {"BDC", "BMC"}:
-                depth += 1
-            elif cursor_op == "EMC":
-                depth -= 1
-                if depth == 0:
-                    blocks.append(expand_block_graphics_state(operations, index, cursor))
-                    index = cursor + 1
-                    break
-        else:
-            index += 1
+        end = pair_map.get(index)
+        if end is not None:
+            blocks.append(expand_block_graphics_state(operations, index, end))
+            index = end + 1
             continue
+        index += 1
     return blocks
 
 
@@ -1227,200 +1837,273 @@ def path_operation_points(operands, operator: str) -> list[tuple[float, float]]:
     return []
 
 
-def collect_pagination_header_vector_watermark_blocks(content, page) -> list[tuple[int, int]]:
+def _resource_box_bounds(page_or_form) -> tuple[float, float, float, float] | None:
+    try:
+        if hasattr(page_or_form, "mediabox") and page_or_form.mediabox is not None:
+            return (
+                float(page_or_form.mediabox.left),
+                float(page_or_form.mediabox.bottom),
+                float(page_or_form.mediabox.width),
+                float(page_or_form.mediabox.height),
+            )
+        if isinstance(page_or_form, dict) and page_or_form.get("/BBox"):
+            bbox = page_or_form.get("/BBox")
+            if len(bbox) == 4:
+                x0, y0, x1, y1 = [float(v) for v in bbox]
+                return (min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+    except Exception:
+        pass
+    return None
+
+
+def collect_pagination_header_vector_watermark_blocks(
+    content,
+    page,
+    pair_map: dict[int, int] | None = None,
+) -> list[tuple[int, int]]:
+    bounds = _resource_box_bounds(page)
+    if bounds is None:
+        return []
+    page_x0, page_y0, page_width, page_height = bounds
     operations = content.operations
-    page_width = float(page.mediabox.width)
-    page_height = float(page.mediabox.height)
+    if pair_map is None:
+        pair_map = build_operator_pair_map(operations)
+
+    ctm_stack: list[tuple[float, float, float, float, float, float]] = []
+    cur_ctm = IDENTITY_MATRIX
     index = 0
 
     while index < len(operations):
         operands, operator = operations[index]
-        if operator_name(operator) != "BDC" or not pagination_header_artifact(operands):
-            index += 1
+        op = operator_name(operator)
+        if op == "BDC" and pagination_header_artifact(operands):
+            artifact_end = pair_map.get(index)
+            if artifact_end is None:
+                return []
+
+            first_text = None
+            for cursor in range(index + 1, artifact_end):
+                if operator_name(operations[cursor][1]) == "BT":
+                    first_text = cursor
+                    break
+
+            scan_end = min(first_text or artifact_end, artifact_end)
+            current_gray = None
+            inner_ctm = cur_ctm
+            state_stack: list[tuple[float | None, tuple[float, float, float, float, float, float]]] = []
+            path_start = None
+            path_points: list[tuple[float, float]] = []
+            path_curve_count = 0
+            candidate_ranges: list[tuple[int, int]] = []
+            candidate_points: list[tuple[float, float]] = []
+            candidate_curve_count = 0
+            candidate_fill_count = 0
+
+            for cursor in range(index + 1, scan_end):
+                next_operands, next_operator = operations[cursor]
+                next_op = operator_name(next_operator)
+                if next_op == "q":
+                    state_stack.append((current_gray, inner_ctm))
+                elif next_op == "Q":
+                    if state_stack:
+                        current_gray, inner_ctm = state_stack.pop()
+                    else:
+                        current_gray = None
+                        inner_ctm = cur_ctm
+                elif next_op == "cm":
+                    parsed_m = _parse_matrix_operands(next_operands)
+                    if parsed_m is not None:
+                        inner_ctm = _concat_ctm(inner_ctm, parsed_m)
+
+                fill_gray = gray_fill_value(next_operands, next_op)
+                if fill_gray is not None:
+                    current_gray = fill_gray
+
+                points = path_operation_points(next_operands, next_op)
+                if points:
+                    if path_start is None:
+                        path_start = cursor
+                    path_points.extend(_transform_point(inner_ctm, px, py) for px, py in points)
+                    if next_op in {"c", "v", "y"}:
+                        path_curve_count += 1
+                    continue
+
+                if next_op in {"f", "f*", "B", "B*", "b", "b*"}:
+                    if (
+                        path_start is not None
+                        and current_gray is not None
+                        and 0.55 <= current_gray <= 0.9
+                        and path_curve_count > 0
+                    ):
+                        candidate_ranges.append((path_start, cursor))
+                        candidate_points.extend(path_points)
+                        candidate_curve_count += path_curve_count
+                        candidate_fill_count += 1
+                    path_start = None
+                    path_points = []
+                    path_curve_count = 0
+                elif next_op in {"S", "s", "n", "BT", "Do"}:
+                    path_start = None
+                    path_points = []
+                    path_curve_count = 0
+
+            if candidate_points:
+                xs = [point[0] for point in candidate_points]
+                ys = [point[1] for point in candidate_points]
+                width = max(xs) - min(xs)
+                height = max(ys) - min(ys)
+                center_x = (min(xs) + max(xs)) / 2 - page_x0
+                center_y = (min(ys) + max(ys)) / 2 - page_y0
+                is_large_repeated_outline = (
+                    candidate_fill_count >= 8
+                    and candidate_curve_count >= 40
+                    and width >= page_width * 0.45
+                    and height >= page_height * 0.25
+                    and page_width * 0.2 <= center_x <= page_width * 0.8
+                    and page_height * 0.2 <= center_y <= page_height * 0.8
+                )
+                if is_large_repeated_outline:
+                    return candidate_ranges
+
+            for c in range(index + 1, artifact_end + 1):
+                c_op = operator_name(operations[c][1])
+                if c_op == "q":
+                    ctm_stack.append(cur_ctm)
+                elif c_op == "Q":
+                    cur_ctm = ctm_stack.pop() if ctm_stack else IDENTITY_MATRIX
+                elif c_op == "cm":
+                    pm = _parse_matrix_operands(operations[c][0])
+                    if pm is not None:
+                        cur_ctm = _concat_ctm(cur_ctm, pm)
+            index = artifact_end + 1
             continue
 
-        depth = 1
-        artifact_end = None
-        first_text = None
-        for cursor in range(index + 1, len(operations)):
-            cursor_op = operator_name(operations[cursor][1])
-            if cursor_op in {"BDC", "BMC"}:
-                depth += 1
-            elif cursor_op == "EMC":
-                depth -= 1
-                if depth == 0:
-                    artifact_end = cursor
-                    break
-            elif cursor_op == "BT" and first_text is None:
-                first_text = cursor
-
-        if artifact_end is None:
-            return []
-
-        scan_end = min(first_text or artifact_end, artifact_end)
-        current_gray = None
-        gray_stack = []
-        path_start = None
-        path_points: list[tuple[float, float]] = []
-        path_curve_count = 0
-        candidate_ranges: list[tuple[int, int]] = []
-        candidate_points: list[tuple[float, float]] = []
-        candidate_curve_count = 0
-        candidate_fill_count = 0
-
-        for cursor in range(index + 1, scan_end):
-            next_operands, next_operator = operations[cursor]
-            next_op = operator_name(next_operator)
-            if next_op == "q":
-                gray_stack.append(current_gray)
-            elif next_op == "Q":
-                current_gray = gray_stack.pop() if gray_stack else None
-
-            fill_gray = gray_fill_value(next_operands, next_op)
-            if fill_gray is not None:
-                current_gray = fill_gray
-
-            points = path_operation_points(next_operands, next_op)
-            if points:
-                if path_start is None:
-                    path_start = cursor
-                path_points.extend(points)
-                if next_op in {"c", "v", "y"}:
-                    path_curve_count += 1
-                continue
-
-            if next_op in {"f", "f*", "B", "B*", "b", "b*"}:
-                if (
-                    path_start is not None
-                    and current_gray is not None
-                    and 0.55 <= current_gray <= 0.9
-                    and path_curve_count > 0
-                ):
-                    candidate_ranges.append((path_start, cursor))
-                    candidate_points.extend(path_points)
-                    candidate_curve_count += path_curve_count
-                    candidate_fill_count += 1
-                path_start = None
-                path_points = []
-                path_curve_count = 0
-            elif next_op in {"S", "s", "n", "BT", "Do"}:
-                path_start = None
-                path_points = []
-                path_curve_count = 0
-
-        if candidate_points:
-            xs = [point[0] for point in candidate_points]
-            ys = [point[1] for point in candidate_points]
-            width = max(xs) - min(xs)
-            height = max(ys) - min(ys)
-            center_x = (min(xs) + max(xs)) / 2
-            center_y = (min(ys) + max(ys)) / 2
-            is_large_repeated_outline = (
-                candidate_fill_count >= 8
-                and candidate_curve_count >= 40
-                and width >= page_width * 0.45
-                and height >= page_height * 0.25
-                and page_width * 0.2 <= center_x <= page_width * 0.8
-                and page_height * 0.2 <= center_y <= page_height * 0.8
-            )
-            if is_large_repeated_outline:
-                return candidate_ranges
-
-        index = artifact_end + 1
+        if op == "q":
+            ctm_stack.append(cur_ctm)
+        elif op == "Q":
+            cur_ctm = ctm_stack.pop() if ctm_stack else IDENTITY_MATRIX
+        elif op == "cm":
+            pm = _parse_matrix_operands(operands)
+            if pm is not None:
+                cur_ctm = _concat_ctm(cur_ctm, pm)
+        index += 1
 
     return []
 
 
-def collect_edge_vector_watermark_details(content, page) -> list[dict]:
+def collect_edge_vector_watermark_details(
+    content,
+    page,
+    pair_map: dict[int, int] | None = None,
+) -> list[dict]:
     operations = content.operations
-    try:
-        page_height = float(page.mediabox.height)
-    except Exception:
+    bounds = _resource_box_bounds(page)
+    if bounds is None or bounds[3] <= 0:
         return []
-    bottom_zone = page_height * 0.08
-    top_zone = page_height * 0.92
+    _page_x0, page_y0, _page_w, page_height = bounds
+    bottom_zone = page_y0 + page_height * 0.08
+    top_zone = page_y0 + page_height * 0.92
+    if pair_map is None:
+        pair_map = build_operator_pair_map(operations)
 
     blocks: list[dict] = []
     seen_ids: dict[str, int] = {}
+    ctm_stack: list[tuple[float, float, float, float, float, float]] = []
+    cur_ctm = IDENTITY_MATRIX
     index = 0
+
     while index < len(operations):
         operands, operator = operations[index]
         op = operator_name(operator)
-        if op != "q":
-            index += 1
-            continue
+        if op == "q":
+            block_end = pair_map.get(index)
+            if block_end is not None:
+                aborted = False
+                all_points: list[tuple[float, float]] = []
+                fill_count = 0
+                curve_count = 0
+                gray_values: list[float] = []
+                inner_stack: list[tuple[float, float, float, float, float, float]] = []
+                inner_ctm = cur_ctm
 
-        depth = 1
-        block_end = None
-        for cursor in range(index + 1, len(operations)):
-            c_op = operator_name(operations[cursor][1])
-            if c_op == "q":
-                depth += 1
-            elif c_op == "Q":
-                depth -= 1
-                if depth == 0:
-                    block_end = cursor
-                    break
-        if block_end is None:
-            index += 1
-            continue
+                for sub_operands, sub_operator in operations[index : block_end + 1]:
+                    s_op = operator_name(sub_operator)
+                    if s_op in {"BT", "Do"}:
+                        aborted = True
+                        break
+                    if s_op == "q":
+                        inner_stack.append(inner_ctm)
+                        continue
+                    if s_op == "Q":
+                        inner_ctm = inner_stack.pop() if inner_stack else cur_ctm
+                        continue
+                    if s_op == "cm":
+                        pm = _parse_matrix_operands(sub_operands)
+                        if pm is not None:
+                            inner_ctm = _concat_ctm(inner_ctm, pm)
+                        continue
+                    g = gray_fill_value(sub_operands, s_op)
+                    if g is not None:
+                        if g < 0.50:
+                            aborted = True
+                            break
+                        gray_values.append(g)
+                    pts = path_operation_points(sub_operands, s_op)
+                    if pts:
+                        for px, py in pts:
+                            tx, ty = _transform_point(inner_ctm, px, py)
+                            if bottom_zone < ty < top_zone:
+                                aborted = True
+                                break
+                            all_points.append((tx, ty))
+                        if aborted:
+                            break
+                        if s_op in {"c", "v", "y"}:
+                            curve_count += 1
+                    if s_op in {"f", "f*", "B", "B*", "b", "b*"}:
+                        fill_count += 1
 
-        sub_ops = operations[index : block_end + 1]
-        has_text_or_image = False
-        all_points: list[tuple[float, float]] = []
-        fill_count = 0
-        curve_count = 0
-        gray_values: list[float] = []
+                if not aborted and all_points and fill_count >= 10 and curve_count >= 30 and gray_values:
+                    ys = [p[1] for p in all_points]
+                    xs = [p[0] for p in all_points]
+                    min_y, max_y = min(ys), max(ys)
+                    min_x, max_x = min(xs), max(xs)
+                    is_in_bottom = (max_y <= bottom_zone)
+                    is_in_top = (min_y >= top_zone)
 
-        for sub_operands, sub_operator in sub_ops:
-            s_op = operator_name(sub_operator)
-            if s_op in {"BT", "Do"}:
-                has_text_or_image = True
-                break
-            g = gray_fill_value(sub_operands, s_op)
-            if g is not None:
-                gray_values.append(g)
-            pts = path_operation_points(sub_operands, s_op)
-            if pts:
-                all_points.extend(pts)
-                if s_op in {"c", "v", "y"}:
-                    curve_count += 1
-            if s_op in {"f", "f*", "B", "B*", "b", "b*"}:
-                fill_count += 1
+                    if is_in_bottom or is_in_top:
+                        avg_gray = sum(gray_values) / len(gray_values)
+                        gray_pct = int(round(avg_gray * 100))
+                        zone_str = "bottom" if is_in_bottom else "top"
+                        base_id = f"edge_vector_{zone_str}_gray_{gray_pct}"
+                        if base_id in seen_ids:
+                            seen_ids[base_id] += 1
+                            edge_id = f"{base_id}_{seen_ids[base_id]}"
+                        else:
+                            seen_ids[base_id] = 1
+                            edge_id = base_id
 
-        if not has_text_or_image and all_points and fill_count >= 10 and curve_count >= 30:
-            ys = [p[1] for p in all_points]
-            xs = [p[0] for p in all_points]
-            min_y, max_y = min(ys), max(ys)
-            min_x, max_x = min(xs), max(xs)
-            is_in_bottom = (max_y <= bottom_zone)
-            is_in_top = (min_y >= top_zone)
-            is_gray = bool(gray_values and all(g >= 0.50 for g in gray_values))
+                        blocks.append({
+                            "id": edge_id,
+                            "range": (index, block_end),
+                            "bbox_pdf": (min_x, min_y, max_x, max_y),
+                            "gray": round(avg_gray, 2),
+                            "fill_count": fill_count,
+                            "curve_count": curve_count,
+                            "zone": zone_str,
+                            "aliases": {edge_id, f"edge_vector_gray_{gray_pct}", f"edge_vector_{zone_str}", "edge_vector_watermarks"},
+                        })
+                        index = block_end + 1
+                        continue
 
-            if (is_in_bottom or is_in_top) and is_gray:
-                avg_gray = sum(gray_values) / len(gray_values) if gray_values else 0.70
-                gray_pct = int(round(avg_gray * 100))
-                zone_str = "bottom" if is_in_bottom else "top"
-                base_id = f"edge_vector_{zone_str}_gray_{gray_pct}"
-                if base_id in seen_ids:
-                    seen_ids[base_id] += 1
-                    edge_id = f"{base_id}_{seen_ids[base_id]}"
-                else:
-                    seen_ids[base_id] = 1
-                    edge_id = base_id
-
-                blocks.append({
-                    "id": edge_id,
-                    "range": (index, block_end),
-                    "bbox_pdf": (min_x, min_y, max_x, max_y),
-                    "gray": round(avg_gray, 2),
-                    "fill_count": fill_count,
-                    "curve_count": curve_count,
-                    "zone": zone_str,
-                    "aliases": {edge_id, f"edge_vector_gray_{gray_pct}", f"edge_vector_{zone_str}", "edge_vector_watermarks"},
-                })
-                index = block_end + 1
-                continue
+        if op == "q":
+            ctm_stack.append(cur_ctm)
+        elif op == "Q":
+            cur_ctm = ctm_stack.pop() if ctm_stack else IDENTITY_MATRIX
+        elif op == "cm":
+            pm = _parse_matrix_operands(operands)
+            if pm is not None:
+                cur_ctm = _concat_ctm(cur_ctm, pm)
         index += 1
     return blocks
 
@@ -1429,8 +2112,9 @@ def collect_edge_vector_watermark_blocks(
     content,
     page,
     selected_ids: set[str] | list[str] | None = None,
+    pair_map: dict[int, int] | None = None,
 ) -> list[tuple[int, int]]:
-    details = collect_edge_vector_watermark_details(content, page)
+    details = collect_edge_vector_watermark_details(content, page, pair_map=pair_map)
     if selected_ids is None:
         return [b["range"] for b in details]
     selected_set = set(selected_ids)
@@ -1508,7 +2192,7 @@ def collect_footer_image_blocks(content, footer_image_names: set[str]) -> list[t
     return blocks
 
 
-def collect_watermark_xobjects(page) -> set[str]:
+def collect_watermark_xobjects(page, extra_hints: list[str] | None = None) -> set[str]:
     resources = page.get("/Resources") or {}
     resources = resources.get_object() if hasattr(resources, "get_object") else resources
     if not isinstance(resources, dict):
@@ -1517,6 +2201,7 @@ def collect_watermark_xobjects(page) -> set[str]:
     xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
     if not isinstance(xobjects, dict):
         return set()
+    hints = [*WATERMARK_STRUCTURAL_HINTS, *(extra_hints or [])]
     matches: set[str] = set()
     for name, ref in xobjects.items():
         try:
@@ -1529,7 +2214,7 @@ def collect_watermark_xobjects(page) -> set[str]:
         for key in ("/Name", "/Subtype", "/Type"):
             if key in obj:
                 values.append(str(obj.get(key)))
-        if any(text_matches_hints(value, list(WATERMARK_HINTS)) for value in values):
+        if any(text_matches_hints(value, hints) for value in values):
             matches.add(str(name))
     return matches
 
@@ -1653,15 +2338,18 @@ def is_repeated_tiled_form(value, pdf, page_width: float, page_height: float, de
     return not contains_text_or_image(obj, pdf)
 
 
-def collect_tiled_form_watermark_xobjects(page) -> set[str]:
+def collect_tiled_form_watermark_xobjects(page, pdf=None) -> set[str]:
     resources = resolved_object(page.get("/Resources") or {})
     if not isinstance(resources, dict):
         return set()
     xobjects = resolved_object(resources.get("/XObject") or {})
     if not isinstance(xobjects, dict):
         return set()
-    page_width = float(page.mediabox.width)
-    page_height = float(page.mediabox.height)
+    bounds = _resource_box_bounds(page)
+    if bounds is None:
+        return set()
+    page_width, page_height = bounds[2], bounds[3]
+    owner_pdf = pdf or getattr(page, "pdf", None)
     matches = set()
     for name, ref in xobjects.items():
         obj = resolved_object(ref)
@@ -1672,7 +2360,7 @@ def collect_tiled_form_watermark_xobjects(page) -> set[str]:
         width, height = form_bbox_size(obj)
         if width < page_width * 0.85 or height < page_height * 0.85:
             continue
-        if is_repeated_tiled_form(obj, page.pdf, page_width, page_height):
+        if is_repeated_tiled_form(obj, owner_pdf, page_width, page_height):
             matches.add(str(name))
     return matches
 
@@ -1721,45 +2409,68 @@ def page_image_xobject_names(page) -> set[str]:
 def remove_xobject_resource_entries(page, names: set[str]):
     if not names:
         return
-    resources = page.get("/Resources") or {}
-    resources = resources.get_object() if hasattr(resources, "get_object") else resources
+    resources = resolved_object(page.get("/Resources") or {})
     if not isinstance(resources, dict):
         return
-    xobjects = resources.get("/XObject") or {}
-    xobjects = xobjects.get_object() if hasattr(xobjects, "get_object") else xobjects
+    xobjects = resolved_object(resources.get("/XObject") or {})
     if not isinstance(xobjects, dict):
         return
-    for name in names:
-        key = NameObject(name)
-        if key in xobjects:
-            del xobjects[key]
+    keys_to_remove = [NameObject(name) for name in names if NameObject(name) in xobjects]
+    if not keys_to_remove:
+        return
+    new_xobjects = DictionaryObject(xobjects)
+    for key in keys_to_remove:
+        del new_xobjects[key]
+    new_resources = DictionaryObject(resources)
+    new_resources[NameObject("/XObject")] = new_xobjects
+    page[NameObject("/Resources")] = new_resources
 
 
-def form_xobject_internal_low_alpha(xobj, max_alpha: float = 0.35) -> bool:
+def form_xobject_internal_low_alpha(xobj, max_alpha: float = 0.35, pdf=None) -> bool:
     obj = resolved_object(xobj)
     if not isinstance(obj, dict) or str(obj.get("/Subtype", "")) != "/Form":
         return False
-    resources = resolved_object(obj.get("/Resources") or {})
-    if not isinstance(resources, dict):
+    low_alpha_names = low_alpha_graphics_states(obj, max_alpha=max_alpha)
+    if not low_alpha_names:
         return False
-    extgstates = resolved_object(resources.get("/ExtGState") or {})
-    if not isinstance(extgstates, dict):
+    if pdf is None:
+        pdf = getattr(obj, "pdf", None)
+    try:
+        content = ContentStream(obj, pdf)
+    except Exception:
         return False
-    for _name, state_ref in extgstates.items():
-        state = resolved_object(state_ref)
-        if not isinstance(state, dict):
-            continue
-        for key in ("/ca", "/CA"):
-            if key in state:
-                try:
-                    if float(state[key]) <= max_alpha:
-                        return True
-                except (TypeError, ValueError):
-                    pass
-    return False
+    gs_stack: list[bool] = [False]
+    active_low_alpha = False
+    used_low_alpha_gs = 0
+    low_alpha_ops = 0
+    opaque_text_ops = 0
+    opaque_paint_ops = 0
+    for operands, operator in content.operations:
+        op = operator_name(operator)
+        if op == "q":
+            gs_stack.append(active_low_alpha)
+        elif op == "Q":
+            active_low_alpha = gs_stack.pop() if len(gs_stack) > 1 else False
+        elif op == "gs":
+            active_low_alpha = bool(operands and str(operands[0]) in low_alpha_names)
+            if active_low_alpha:
+                used_low_alpha_gs += 1
+        elif op in {"Tj", "TJ", "'", '"'}:
+            if active_low_alpha:
+                low_alpha_ops += 1
+            else:
+                opaque_text_ops += 1
+        elif op in {"f", "f*", "F", "B", "B*", "b", "b*", "S", "s", "Do"}:
+            if active_low_alpha:
+                low_alpha_ops += 1
+            else:
+                opaque_paint_ops += 1
+    if used_low_alpha_gs == 0 or low_alpha_ops == 0 or opaque_text_ops > 0:
+        return False
+    return low_alpha_ops >= opaque_paint_ops
 
 
-def is_vector_tiled_form(obj, pdf) -> bool:
+def is_vector_tiled_form(obj, pdf=None) -> bool:
     if not isinstance(obj, dict) or not hasattr(obj, "get_data"):
         return False
     try:
@@ -1769,23 +2480,34 @@ def is_vector_tiled_form(obj, pdf) -> bool:
     if "BT" in data and "ET" in data:
         return False
     res = resolved_object(obj.get("/Resources") or {})
-    if not isinstance(res, dict):
-        return False
-    xobjs = resolved_object(res.get("/XObject") or {})
-    if not isinstance(xobjs, dict):
-        return False
-    if any(isinstance(resolved_object(v), dict) and str(resolved_object(v).get("/Subtype", "")) == "/Image" for v in xobjs.values()):
-        return False
+    if isinstance(res, dict):
+        xobjs = resolved_object(res.get("/XObject") or {})
+        if isinstance(xobjs, dict) and any(
+            isinstance(resolved_object(v), dict) and str(resolved_object(v).get("/Subtype", "")) == "/Image"
+            for v in xobjs.values()
+        ):
+            return False
     cms = re.findall(r'([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+cm', data)
-    if len(cms) >= 2:
-        a0, b0 = float(cms[0][0]), float(cms[0][1])
-        match_count = sum(1 for cm in cms if abs(float(cm[0]) - a0) < 0.01 and abs(float(cm[1]) - b0) < 0.01)
-        if match_count >= 2:
-            return True
-    return False
+    if len(cms) < 3:
+        return False
+    positions_by_rot: dict[tuple[float, float, float, float], set[tuple[float, float]]] = {}
+    for cm in cms:
+        parsed = _parse_matrix_operands(cm)
+        if parsed is None or not is_rotated_matrix(parsed):
+            continue
+        a, b, c, d, e, f = parsed
+        sig = (round(a, 2), round(b, 2), round(c, 2), round(d, 2))
+        pos = (round(e, 1), round(f, 1))
+        positions_by_rot.setdefault(sig, set()).add(pos)
+    return any(len(positions) >= 3 for positions in positions_by_rot.values())
 
 
-def collect_transparent_form_xobject_blocks(content, page, max_alpha: float = 0.35) -> tuple[list[tuple[int, int]], set[str]]:
+def collect_transparent_form_xobject_blocks(
+    content,
+    page,
+    max_alpha: float = 0.35,
+    pdf=None,
+) -> tuple[list[tuple[int, int]], set[str]]:
     resources = resolved_object(page.get("/Resources") or {})
     if not isinstance(resources, dict):
         return [], set()
@@ -1793,6 +2515,7 @@ def collect_transparent_form_xobject_blocks(content, page, max_alpha: float = 0.
     if not isinstance(xobjects, dict):
         return [], set()
 
+    owner_pdf = pdf or getattr(page, "pdf", None)
     low_alpha_states = low_alpha_graphics_states(page, max_alpha=max_alpha)
 
     watermark_forms: set[str] = set()
@@ -1800,9 +2523,9 @@ def collect_transparent_form_xobject_blocks(content, page, max_alpha: float = 0.
         obj = resolved_object(ref)
         if not isinstance(obj, dict) or str(obj.get("/Subtype", "")) != "/Form":
             continue
-        if form_xobject_internal_low_alpha(ref, max_alpha=max_alpha):
+        if form_xobject_internal_low_alpha(ref, max_alpha=max_alpha, pdf=owner_pdf):
             watermark_forms.add(str(name))
-        elif is_vector_tiled_form(obj, page.pdf):
+        elif is_vector_tiled_form(obj, owner_pdf):
             watermark_forms.add(str(name))
 
     blocks: list[tuple[int, int]] = []
@@ -1904,6 +2627,50 @@ def is_light_bg_watermark_pixmap(pix, doc=None, xref: int = 0) -> bool:
         return False
 
 
+def _extract_dict_xref_targets(doc: fitz.Document, owner_xref: int, subkey: str) -> list[int]:
+    xrefs: list[int] = []
+    try:
+        ktype, kval = doc.xref_get_key(owner_xref, subkey)
+    except Exception:
+        return xrefs
+    dict_str = ""
+    if ktype == "xref":
+        try:
+            ref_xref = int(kval.split()[0])
+            dict_str = doc.xref_object(ref_xref)
+        except Exception:
+            return xrefs
+    elif ktype == "dict":
+        dict_str = kval
+    else:
+        return xrefs
+    for match in re.findall(r"/[^\s/<>\[\]()#%]+\s+(\d+)\s+\d+\s+R", dict_str):
+        xrefs.append(int(match))
+    return xrefs
+
+
+def _collect_pattern_image_xrefs_for_page(doc: fitz.Document, page_xref: int) -> set[int]:
+    image_xrefs: set[int] = set()
+    visited_forms: set[int] = set()
+    for pat_xref in _extract_dict_xref_targets(doc, page_xref, "Resources/Pattern"):
+        for xo_xref in _extract_dict_xref_targets(doc, pat_xref, "Resources/XObject"):
+            try:
+                subtype = doc.xref_get_key(xo_xref, "Subtype")
+            except Exception:
+                continue
+            if subtype == ("name", "/Image"):
+                image_xrefs.add(xo_xref)
+            elif subtype == ("name", "/Form") and xo_xref not in visited_forms:
+                visited_forms.add(xo_xref)
+                for nested_xref in _extract_dict_xref_targets(doc, xo_xref, "Resources/XObject"):
+                    try:
+                        if doc.xref_get_key(nested_xref, "Subtype") == ("name", "/Image"):
+                            image_xrefs.add(nested_xref)
+                    except Exception:
+                        pass
+    return image_xrefs
+
+
 def collect_background_watermark_image_xrefs(doc_or_path, password: str = "") -> tuple[dict[int, set[int]], dict[int, dict]]:
     opened_locally = False
     if isinstance(doc_or_path, fitz.Document):
@@ -1941,34 +2708,22 @@ def collect_background_watermark_image_xrefs(doc_or_path, password: str = "") ->
                     if cache[xr]:
                         cur_xrefs.add(xr)
 
-            res_str = ""
-            try:
-                res_str = doc.xref_object(page.xref)
-            except Exception:
-                pass
-            if "/Pattern" in res_str:
-                for px_str in re.findall(r"/P\d+\s+(\d+)\s+0\s+R", res_str):
+            for ixr in _collect_pattern_image_xrefs_for_page(doc, page.xref):
+                if ixr not in cache:
                     try:
-                        p_obj = doc.xref_object(int(px_str))
-                        for ix_str in re.findall(r"/X\d+\s+(\d+)\s+0\s+R", p_obj):
-                            ixr = int(ix_str)
-                            if ixr not in cache:
-                                try:
-                                    pix = fitz.Pixmap(doc, ixr)
-                                    cache[ixr] = is_light_bg_watermark_pixmap(pix, doc, ixr)
-                                    if cache[ixr]:
-                                        info_by_xref[ixr] = {
-                                            "xref": ixr,
-                                            "width": pix.width,
-                                            "height": pix.height,
-                                            "pages": [],
-                                        }
-                                except Exception:
-                                    cache[ixr] = False
-                            if cache[ixr]:
-                                cur_xrefs.add(ixr)
+                        pix = fitz.Pixmap(doc, ixr)
+                        cache[ixr] = is_light_bg_watermark_pixmap(pix, doc, ixr)
+                        if cache[ixr]:
+                            info_by_xref[ixr] = {
+                                "xref": ixr,
+                                "width": pix.width,
+                                "height": pix.height,
+                                "pages": [],
+                            }
                     except Exception:
-                        pass
+                        cache[ixr] = False
+                if cache[ixr]:
+                    cur_xrefs.add(ixr)
 
             if cur_xrefs:
                 page_xrefs[p_idx] = cur_xrefs
@@ -1982,23 +2737,34 @@ def collect_background_watermark_image_xrefs(doc_or_path, password: str = "") ->
             doc.close()
 
 
+def _reset_image_xref_to_1x1(doc: fitz.Document, xref: int, pixel_byte: bytes):
+    for key in ("DecodeParms", "Decode", "Mask", "ImageMask", "ColorTransform", "Matte"):
+        if doc.xref_get_key(xref, key)[0] != "null":
+            doc.xref_set_key(xref, key, "null")
+    doc.xref_set_key(xref, "Width", "1")
+    doc.xref_set_key(xref, "Height", "1")
+    doc.xref_set_key(xref, "BitsPerComponent", "8")
+    doc.xref_set_key(xref, "ColorSpace", "/DeviceGray")
+    doc.update_stream(xref, pixel_byte, compress=True)
+
+
 def clean_background_watermark_images_in_doc(doc: fitz.Document, target_xrefs: set[int]) -> int:
     cleaned_count = 0
     for xref in target_xrefs:
         try:
-            w_str = doc.xref_get_key(xref, "Width")[1]
-            h_str = doc.xref_get_key(xref, "Height")[1]
-            if w_str and h_str:
-                w, h = int(w_str), int(h_str)
-                white_bytes = b"\xff" * (w * h * 3)
-                doc.update_stream(xref, white_bytes)
-                doc.xref_set_key(xref, "Filter", "/FlateDecode")
-                smask_info = doc.xref_get_key(xref, "SMask")
-                if smask_info and smask_info[0] == "xref":
-                    m_xref = int(smask_info[1].split()[0])
-                    doc.update_stream(m_xref, b"\x00" * (w * h))
-                    doc.xref_set_key(m_xref, "Filter", "/FlateDecode")
-                cleaned_count += 1
+            w_info = doc.xref_get_key(xref, "Width")
+            h_info = doc.xref_get_key(xref, "Height")
+            w = int(w_info[1]) if w_info and w_info[1] else 0
+            h = int(h_info[1]) if h_info and h_info[1] else 0
+            if w <= 0 or h <= 0:
+                continue
+
+            smask_info = doc.xref_get_key(xref, "SMask")
+            if smask_info and smask_info[0] == "xref":
+                m_xref = int(smask_info[1].split()[0])
+                _reset_image_xref_to_1x1(doc, m_xref, b"\x00")
+            _reset_image_xref_to_1x1(doc, xref, b"\xff")
+            cleaned_count += 1
         except Exception:
             pass
     return cleaned_count
@@ -2100,34 +2866,22 @@ def collect_soft_watermark_scan_assets(
                 if cache[xr]:
                     cur_xrefs.add(xr)
 
-            res_str = ""
-            try:
-                res_str = doc.xref_object(page.xref)
-            except Exception:
-                pass
-            if "/Pattern" in res_str:
-                for px_str in re.findall(r"/P\d+\s+(\d+)\s+0\s+R", res_str):
+            for ixr in _collect_pattern_image_xrefs_for_page(doc, page.xref):
+                if ixr not in cache:
                     try:
-                        p_obj = doc.xref_object(int(px_str))
-                        for ix_str in re.findall(r"/X\d+\s+(\d+)\s+0\s+R", p_obj):
-                            ixr = int(ix_str)
-                            if ixr not in cache:
-                                try:
-                                    pix = fitz.Pixmap(doc, ixr)
-                                    cache[ixr] = is_light_bg_watermark_pixmap(pix, doc, ixr)
-                                    if cache[ixr]:
-                                        info_by_xref[ixr] = {
-                                            "xref": ixr,
-                                            "width": pix.width,
-                                            "height": pix.height,
-                                            "pages": [],
-                                        }
-                                except Exception:
-                                    cache[ixr] = False
-                            if cache[ixr]:
-                                cur_xrefs.add(ixr)
+                        pix = fitz.Pixmap(doc, ixr)
+                        cache[ixr] = is_light_bg_watermark_pixmap(pix, doc, ixr)
+                        if cache[ixr]:
+                            info_by_xref[ixr] = {
+                                "xref": ixr,
+                                "width": pix.width,
+                                "height": pix.height,
+                                "pages": [],
+                            }
                     except Exception:
-                        pass
+                        cache[ixr] = False
+                if cache[ixr]:
+                    cur_xrefs.add(ixr)
 
             if cur_xrefs:
                 page_xrefs[p_idx] = cur_xrefs
@@ -2150,35 +2904,117 @@ def collect_soft_watermark_scan_assets(
             doc.close()
 
 
-def collect_primary_page_image_xrefs(input_path: str, password: str) -> dict[int, int]:
-    doc = fitz.open(input_path)
-    if doc.needs_pass:
-        if not doc.authenticate(password or ""):
-            raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+_SOFT_WATERMARK_SCAN_CACHE: OrderedDict[tuple[str, int, int], tuple[dict, dict, dict, int]] = OrderedDict()
+SOFT_WATERMARK_SCAN_CACHE_MAX = 4
+
+
+def _soft_watermark_file_cache_key(file_path: str | None) -> tuple[str, int, int] | None:
+    if not file_path:
+        return None
+    try:
+        st = os.stat(file_path)
+        return (os.path.normcase(os.path.abspath(file_path)), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _clone_scan_assets(
+    bg_page_xrefs: dict[int, set[int]],
+    info_by_xref: dict[int, dict],
+    footer_result: dict[int, set[int]],
+) -> tuple[dict[int, set[int]], dict[int, dict], dict[int, set[int]]]:
+    return (
+        {p: set(xrefs) for p, xrefs in bg_page_xrefs.items()},
+        {
+            xr: {**info, "pages": list(info.get("pages", []))}
+            for xr, info in info_by_xref.items()
+        },
+        {p: set(xrefs) for p, xrefs in footer_result.items()},
+    )
+
+
+def get_soft_watermark_scan_assets_cached(
+    doc_or_path,
+    password: str = "",
+    page_progress=None,
+    *,
+    cache_path: str | None = None,
+) -> tuple[dict[int, set[int]], dict[int, dict], dict[int, set[int]]]:
+    cache_key = _soft_watermark_file_cache_key(cache_path)
+    if cache_key is not None and cache_key in _SOFT_WATERMARK_SCAN_CACHE:
+        _SOFT_WATERMARK_SCAN_CACHE.move_to_end(cache_key)
+        bg_page_xrefs, info_by_xref, footer_result, total_pages = _SOFT_WATERMARK_SCAN_CACHE[cache_key]
+        if page_progress and total_pages > 0:
+            page_progress(max(1, int(total_pages * 0.5)), total_pages)
+        return _clone_scan_assets(bg_page_xrefs, info_by_xref, footer_result)
+
+    bg_page_xrefs, info_by_xref, footer_result = collect_soft_watermark_scan_assets(
+        doc_or_path, password, page_progress=page_progress
+    )
+    if cache_key is not None:
+        if isinstance(doc_or_path, fitz.Document):
+            total_pages = len(doc_or_path)
+        else:
+            try:
+                tmp_doc = fitz.open(doc_or_path)
+                try:
+                    if tmp_doc.needs_pass and password:
+                        tmp_doc.authenticate(password)
+                    total_pages = len(tmp_doc)
+                finally:
+                    tmp_doc.close()
+            except Exception:
+                total_pages = max(
+                    max(bg_page_xrefs.keys(), default=-1) + 1,
+                    max(footer_result.keys(), default=-1) + 1,
+                )
+        _SOFT_WATERMARK_SCAN_CACHE[cache_key] = (
+            *_clone_scan_assets(bg_page_xrefs, info_by_xref, footer_result),
+            total_pages,
+        )
+        while len(_SOFT_WATERMARK_SCAN_CACHE) > SOFT_WATERMARK_SCAN_CACHE_MAX:
+            _SOFT_WATERMARK_SCAN_CACHE.popitem(last=False)
+    return bg_page_xrefs, info_by_xref, footer_result
+
+
+def collect_primary_page_image_xrefs(doc_or_path, password: str = "") -> dict[int, int]:
+    opened_locally = False
+    if isinstance(doc_or_path, fitz.Document):
+        doc = doc_or_path
+    else:
+        doc = fitz.open(doc_or_path)
+        opened_locally = True
+        if doc.needs_pass:
+            if not doc.authenticate(password or ""):
+                doc.close()
+                raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
 
     primary_by_page: dict[int, int] = {}
-    for page_index, page in enumerate(doc):
-        page_area = max(page.rect.get_area(), 1e-9)
-        candidates: dict[int, float] = {}
-        for image in page.get_image_info(xrefs=True):
-            xref = int(image.get("xref") or 0)
-            if xref <= 0:
+    try:
+        for page_index, page in enumerate(doc):
+            page_area = max(page.rect.get_area(), 1e-9)
+            candidates: dict[int, float] = {}
+            for image in page.get_image_info(xrefs=True):
+                xref = int(image.get("xref") or 0)
+                if xref <= 0:
+                    continue
+                rect = fitz.Rect(image.get("bbox")) & page.rect
+                if rect.is_empty:
+                    continue
+                coverage = rect.get_area() / page_area
+                candidates[xref] = max(candidates.get(xref, 0.0), coverage)
+            if not candidates:
                 continue
-            rect = fitz.Rect(image.get("bbox")) & page.rect
-            if rect.is_empty:
-                continue
-            coverage = rect.get_area() / page_area
-            candidates[xref] = max(candidates.get(xref, 0.0), coverage)
-        if not candidates:
-            continue
-        primary_xref, coverage = max(candidates.items(), key=lambda item: item[1])
-        if coverage >= 0.72:
-            primary_by_page[page_index] = primary_xref
-    doc.close()
-    return primary_by_page
+            primary_xref, coverage = max(candidates.items(), key=lambda item: item[1])
+            if coverage >= 0.72:
+                primary_by_page[page_index] = primary_xref
+        return primary_by_page
+    finally:
+        if opened_locally:
+            doc.close()
 
 
-def resolve_selected_image_xrefs(input_path: str, password: str, options: dict) -> set[int] | None:
+def resolve_selected_image_xrefs(doc_or_path, password: str, options: dict) -> set[int] | None:
     remove_image_xrefs = options.get("removeImageXrefs")
     remove_image_hashes = options.get("removeImageHashes")
     if remove_image_xrefs is None and remove_image_hashes is None:
@@ -2188,10 +3024,16 @@ def resolve_selected_image_xrefs(input_path: str, password: str, options: dict) 
         selected_xrefs.update(int(x) for x in remove_image_xrefs)
     if remove_image_hashes:
         target_hashes = set(remove_image_hashes)
-        doc = fitz.open(input_path)
+        opened_locally = False
+        if isinstance(doc_or_path, fitz.Document):
+            doc = doc_or_path
+        else:
+            doc = fitz.open(doc_or_path)
+            opened_locally = True
         try:
-            if doc.needs_pass:
-                doc.authenticate(password or "")
+            if opened_locally and doc.needs_pass:
+                if not doc.authenticate(password or ""):
+                    raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
             for p in doc:
                 for img_info in p.get_image_info(xrefs=True):
                     xr = int(img_info.get("xref") or 0)
@@ -2205,7 +3047,8 @@ def resolve_selected_image_xrefs(input_path: str, password: str, options: dict) 
                         except Exception:
                             pass
         finally:
-            doc.close()
+            if opened_locally:
+                doc.close()
     return selected_xrefs
 
 
@@ -2305,11 +3148,41 @@ def extract_non_primary_images(input_path: str, password: str, current_page: int
         doc.close()
 
 
-def collect_watermark_patterns(page) -> set[str]:
+def _pattern_stream_has_watermark_indicators(pattern_obj, pdf, hints: list[str]) -> bool:
+    try:
+        p_cs = ContentStream(pattern_obj, pdf)
+    except Exception:
+        return False
+    low_alpha_states = low_alpha_graphics_states(pattern_obj, max_alpha=0.50)
+    for operands, operator in p_cs.operations:
+        op = operator_name(operator)
+        if op == "gs" and operands and str(operands[0]) in low_alpha_states:
+            return True
+        if op in {"cm", "Tm"} and is_rotated_matrix(operands):
+            return True
+        if is_light_watermark_fill_color(operands, op) is True:
+            return True
+        if op in {"Tj", "TJ", "'", '"'}:
+            txt = _extract_text_from_operand(operands)
+            if txt and text_matches_hints(txt, hints):
+                return True
+    return False
+
+
+def collect_watermark_patterns(
+    page,
+    extra_hints: list[str] | None = None,
+    bg_xrefs: set[int] | None = None,
+) -> set[str]:
     resources = resolved_object(page.get("/Resources") or {})
+    if not isinstance(resources, dict):
+        return set()
     patterns = resolved_object(resources.get("/Pattern") or {})
     if not isinstance(patterns, dict):
         return set()
+    hints = [*WATERMARK_STRUCTURAL_HINTS, *(extra_hints or [])]
+    owner_pdf = getattr(page, "pdf", None)
+    bg_xref_set = bg_xrefs or set()
     watermark_patterns = set()
     for name, ref in patterns.items():
         obj = resolved_object(ref)
@@ -2318,12 +3191,11 @@ def collect_watermark_patterns(page) -> set[str]:
         pt = obj.get("/PatternType")
         if pt != 1:
             continue
-        name_str = str(name).lower()
-        if any(h in name_str for h in WATERMARK_HINTS):
+        if text_matches_hints(str(name), hints):
             watermark_patterns.add(str(name))
             continue
         p_res = resolved_object(obj.get("/Resources") or {})
-        extg = resolved_object(p_res.get("/ExtGState") or {})
+        extg = resolved_object(p_res.get("/ExtGState") or {}) if isinstance(p_res, dict) else {}
         has_low_alpha = False
         if isinstance(extg, dict):
             for _, s_ref in extg.items():
@@ -2331,13 +3203,20 @@ def collect_watermark_patterns(page) -> set[str]:
                 if isinstance(st, dict):
                     ca = st.get("/ca")
                     CA = st.get("/CA")
-                    if (ca is not None and float(ca) <= 0.35) or (CA is not None and float(CA) <= 0.35):
-                        has_low_alpha = True
-                        break
-        xobjs = resolved_object(p_res.get("/XObject") or {})
+                    try:
+                        if (ca is not None and float(ca) <= 0.35) or (CA is not None and float(CA) <= 0.35):
+                            has_low_alpha = True
+                            break
+                    except (TypeError, ValueError):
+                        pass
+        xobjs = resolved_object(p_res.get("/XObject") or {}) if isinstance(p_res, dict) else {}
         has_watermark_image = False
         if isinstance(xobjs, dict):
             for _, xo_ref in xobjs.items():
+                xo_id = getattr(xo_ref, "idnum", None)
+                if xo_id is not None and xo_id in bg_xref_set:
+                    has_watermark_image = True
+                    break
                 xo = resolved_object(xo_ref)
                 if isinstance(xo, dict) and str(xo.get("/Subtype", "")) == "/Image":
                     if xo.get("/SMask"):
@@ -2349,7 +3228,7 @@ def collect_watermark_patterns(page) -> set[str]:
         try:
             xstep = float(obj.get("/XStep") or 0)
             ystep = float(obj.get("/YStep") or 0)
-            if xstep >= 200 or ystep >= 200:
+            if (xstep >= 200 or ystep >= 200) and _pattern_stream_has_watermark_indicators(obj, owner_pdf, hints):
                 watermark_patterns.add(str(name))
         except (TypeError, ValueError):
             pass
@@ -2367,23 +3246,27 @@ def collect_pattern_watermark_blocks(content, watermark_patterns: set[str]) -> l
         op_name = operator_name(operator)
         if op_name in {"scn", "SCN"} and operands and any(str(x) in watermark_patterns for x in operands):
             start = idx
-            for b_idx in range(idx - 1, max(-1, idx - 5), -1):
+            for b_idx in range(idx - 1, max(-1, idx - 6), -1):
                 b_op = operator_name(operations[b_idx][1])
                 b_opnds = operations[b_idx][0]
                 if b_op in {"CS", "cs"} and b_opnds and str(b_opnds[0]) == "/Pattern":
                     start = b_idx
-                elif b_op in {"RG", "rg", "G", "g", "k", "K"}:
+                elif b_op == "gs":
+                    start = b_idx
+                else:
                     break
-                elif b_op == "q":
-                    if b_idx == start - 1:
-                        start = b_idx
-                    break
-            end = idx
-            for f_idx in range(idx + 1, min(len(operations), idx + 8)):
+            paint_idx = None
+            for f_idx in range(idx + 1, min(len(operations), idx + 64)):
                 f_op = operator_name(operations[f_idx][1])
                 if f_op in {"f", "f*", "F", "B", "B*", "b", "b*", "S", "s"}:
-                    end = f_idx
+                    paint_idx = f_idx
                     break
+                if f_op in {"Q", "BT", "Do", "n", "cs", "CS", "scn", "SCN", "rg", "RG", "g", "G", "k", "K"}:
+                    break
+            if paint_idx is None:
+                idx += 1
+                continue
+            end = paint_idx
             if (
                 start > 0
                 and operator_name(operations[start - 1][1]) == "q"
@@ -2399,7 +3282,6 @@ def collect_pattern_watermark_blocks(content, watermark_patterns: set[str]) -> l
     return blocks
 
 
-
 TEXT_LAYER_NON_TEXT_OPERATORS = {
     "Do", "BI", "ID", "EI",  # Images
     "m", "l", "c", "v", "y", "h", "re",  # Path construction
@@ -2408,57 +3290,58 @@ TEXT_LAYER_NON_TEXT_OPERATORS = {
 }
 
 
-def collect_text_layer_blocks(content) -> list[tuple[int, int]]:
+def _expand_text_block_to_enclosing_q(operations: list, bt_idx: int, et_idx: int) -> tuple[int, int]:
+    cand_start = bt_idx
+    cand_end = et_idx
+    q_found = -1
+    has_non_text_before = False
+    for k in range(bt_idx - 1, -1, -1):
+        prev_op = operator_name(operations[k][1])
+        if prev_op in TEXT_LAYER_NON_TEXT_OPERATORS:
+            has_non_text_before = True
+            break
+        if prev_op in {"Q", "ET"}:
+            break
+        if prev_op == "q":
+            q_found = k
+            break
+
+    Q_found = -1
+    has_non_text_after = False
+    if q_found != -1 and not has_non_text_before:
+        for k in range(et_idx + 1, len(operations)):
+            next_op = operator_name(operations[k][1])
+            if next_op in TEXT_LAYER_NON_TEXT_OPERATORS:
+                has_non_text_after = True
+                break
+            if next_op in {"q", "BT"}:
+                break
+            if next_op == "Q":
+                Q_found = k
+                break
+
+    if q_found != -1 and Q_found != -1 and not has_non_text_before and not has_non_text_after:
+        cand_start = q_found
+        cand_end = Q_found
+    return cand_start, cand_end
+
+
+def collect_text_layer_blocks(content, pair_map: dict[int, int] | None = None) -> list[tuple[int, int]]:
     """Collect all text blocks (BT ... ET), safely expanding to wrapping dedicated q...Q
     if the enclosing block contains only text styling and no images or drawings.
     """
     blocks: list[tuple[int, int]] = []
     operations = content.operations
+    if pair_map is None:
+        pair_map = build_operator_pair_map(operations)
     n = len(operations)
     i = 0
     while i < n:
         op = operator_name(operations[i][1])
         if op == "BT":
             bt_idx = i
-            j = i + 1
-            while j < n and operator_name(operations[j][1]) != "ET":
-                j += 1
-            et_idx = min(j, n - 1)
-
-            cand_start = bt_idx
-            cand_end = et_idx
-
-            q_found = -1
-            has_non_text_before = False
-            for k in range(bt_idx - 1, -1, -1):
-                prev_op = operator_name(operations[k][1])
-                if prev_op in TEXT_LAYER_NON_TEXT_OPERATORS:
-                    has_non_text_before = True
-                    break
-                if prev_op == "Q":
-                    break
-                if prev_op == "q":
-                    q_found = k
-                    break
-
-            Q_found = -1
-            has_non_text_after = False
-            if q_found != -1 and not has_non_text_before:
-                for k in range(et_idx + 1, n):
-                    next_op = operator_name(operations[k][1])
-                    if next_op in TEXT_LAYER_NON_TEXT_OPERATORS:
-                        has_non_text_after = True
-                        break
-                    if next_op == "q":
-                        break
-                    if next_op == "Q":
-                        Q_found = k
-                        break
-
-            if q_found != -1 and Q_found != -1 and not has_non_text_before and not has_non_text_after:
-                cand_start = q_found
-                cand_end = Q_found
-
+            et_idx = pair_map.get(bt_idx, n - 1)
+            cand_start, cand_end = _expand_text_block_to_enclosing_q(operations, bt_idx, et_idx)
             blocks.append((cand_start, cand_end))
             i = cand_end + 1
         else:
@@ -2466,85 +3349,306 @@ def collect_text_layer_blocks(content) -> list[tuple[int, int]]:
     return blocks
 
 
-def filter_content_watermarks(
-    page,
+def collect_keyword_text_blocks(
+    content,
+    keywords: list[str],
+    resource_owner=None,
+    pair_map: dict[int, int] | None = None,
+) -> list[tuple[int, int]]:
+    kw_norms = [_normalize_wm_text(k) for k in (keywords or []) if _normalize_wm_text(k)]
+    if not kw_norms:
+        return []
+    operations = content.operations
+    if pair_map is None:
+        pair_map = build_operator_pair_map(operations)
+    font_decoders = _build_resource_font_decoders(resource_owner) if resource_owner is not None else {}
+
+    blocks: list[tuple[int, int]] = []
+    font_stack: list[str] = []
+    current_font = ""
+    i = 0
+    n = len(operations)
+
+    while i < n:
+        operands, operator = operations[i]
+        op = operator_name(operator)
+        if op == "q":
+            font_stack.append(current_font)
+        elif op == "Q":
+            current_font = font_stack.pop() if font_stack else ""
+        elif op == "Tf" and operands:
+            current_font = str(operands[0])
+        elif op == "BT":
+            bt_idx = i
+            et_idx = pair_map.get(bt_idx, n - 1)
+            text_ops: list[tuple[int, str, str]] = []
+            for cursor in range(bt_idx + 1, et_idx):
+                c_opnds, c_operator = operations[cursor]
+                c_op = operator_name(c_operator)
+                if c_op == "Tf" and c_opnds:
+                    current_font = str(c_opnds[0])
+                elif c_op in {"Tj", "TJ", "'", '"'}:
+                    raw_str = _extract_text_from_operand(c_opnds)
+                    dec_str = _decode_text_operand_with_font(c_opnds, font_decoders.get(current_font)) if font_decoders else raw_str
+                    text_ops.append((cursor, _normalize_wm_text(dec_str), _normalize_wm_text(raw_str)))
+
+            if text_ops:
+                joined_dec = "".join(nd for _, nd, _ in text_ops)
+                joined_raw = "".join(nr for _, _, nr in text_ops)
+                if any((kw in joined_dec) or (kw in joined_raw) for kw in kw_norms):
+                    non_empty_ops = [(op_i, nd, nr) for op_i, nd, nr in text_ops if nd or nr]
+                    matched_indices: set[int] = set()
+                    for op_i, nd, nr in text_ops:
+                        if any((kw in nd) or (kw in nr) for kw in kw_norms):
+                            matched_indices.add(op_i)
+                    for start_j in range(len(text_ops)):
+                        win_dec = ""
+                        win_raw = ""
+                        for end_j in range(start_j, min(len(text_ops), start_j + 8)):
+                            win_dec += text_ops[end_j][1]
+                            win_raw += text_ops[end_j][2]
+                            if any((kw in win_dec) or (kw in win_raw) for kw in kw_norms):
+                                trim_start = start_j
+                                while trim_start < end_j:
+                                    sub_dec = "".join(text_ops[k][1] for k in range(trim_start + 1, end_j + 1))
+                                    sub_raw = "".join(text_ops[k][2] for k in range(trim_start + 1, end_j + 1))
+                                    if any((kw in sub_dec) or (kw in sub_raw) for kw in kw_norms):
+                                        trim_start += 1
+                                    else:
+                                        break
+                                for k in range(trim_start, end_j + 1):
+                                    matched_indices.add(text_ops[k][0])
+                                break
+                    if non_empty_ops and all(op_i in matched_indices for op_i, _, _ in non_empty_ops):
+                        blocks.append(_expand_text_block_to_enclosing_q(operations, bt_idx, et_idx))
+                    else:
+                        for op_i in sorted(matched_indices):
+                            blocks.append((op_i, op_i))
+            i = et_idx + 1
+            continue
+        i += 1
+    return blocks
+
+
+def _update_owner_xobject_resources(
+    owner_obj,
+    remove_names: set[str],
+    replace_refs: dict[str, object],
+):
+    if not remove_names and not replace_refs:
+        return
+    resources = resolved_object(owner_obj.get("/Resources") or {})
+    if not isinstance(resources, dict):
+        return
+    xobjects = resolved_object(resources.get("/XObject") or {})
+    if not isinstance(xobjects, dict):
+        return
+    new_xobjects = DictionaryObject(xobjects)
+    changed = False
+    for name in remove_names:
+        key = NameObject(name)
+        if key in new_xobjects:
+            del new_xobjects[key]
+            changed = True
+    for name, ref in replace_refs.items():
+        new_xobjects[NameObject(name)] = ref
+        changed = True
+    if not changed:
+        return
+    new_resources = DictionaryObject(resources)
+    new_resources[NameObject("/XObject")] = new_xobjects
+    owner_obj[NameObject("/Resources")] = new_resources
+
+
+def _serialize_updated_form_xobject(form_obj, operations: list, pdf):
+    sanitized_operations = sanitize_content_operations(operations)
+    cs = ContentStream(None, pdf)
+    cs.operations = sanitized_operations
+    new_stream = DecodedStreamObject()
+    skip_keys = {"/Filter", "/DecodeParms", "/Length", "/F", "/FFilter", "/FDecodeParms"}
+    for key, val in form_obj.items():
+        if str(key) not in skip_keys:
+            new_stream[NameObject(str(key))] = val
+    new_stream.set_data(cs.get_data())
+    try:
+        encoded = new_stream.flate_encode()
+    except Exception:
+        encoded = new_stream
+    if hasattr(pdf, "_add_object"):
+        return pdf._add_object(encoded)
+    return encoded
+
+
+def _collect_content_watermark_blocks_for_owner(
+    owner_obj,
+    content,
+    pdf,
     layer_names: set[str],
+    options: dict,
+    *,
+    custom_keywords: list[str],
+    cross_page_rotated_sigs: set[str] | None,
     footer_image_names: set[str] | None = None,
     removable_image_names: set[str] | None = None,
-    options: dict | None = None,
-) -> bool:
-    options = options or {}
+    target_bg_xrefs: set[int] | None = None,
+    enable_edge_and_pagination: bool = True,
+) -> tuple[list[tuple[int, int]], set[str]]:
     remove_tiled_text = options.get("removeTiledText", True)
-    remove_large_rotated_text = options.get("removeLargeRotatedText", True)
+    remove_large_rotated_text = options.get("removeLargeRotatedText", remove_tiled_text)
     remove_ocg_layers = options.get("removeOcgLayers", True)
-    remove_artifacts = options.get("removeArtifacts", True)
+    remove_artifacts = options.get("removeArtifacts", remove_ocg_layers)
     remove_footer_images = options.get("removeFooterImages", True)
-    remove_form_watermarks = options.get("removeFormWatermarks", True)
-    remove_edge_vector_watermarks = options.get("removeEdgeVectorWatermarks", True)
+    remove_form_watermarks = options.get("removeFormWatermarks", remove_tiled_text)
+    remove_edge_vector_watermarks = options.get("removeEdgeVectorWatermarks", remove_footer_images)
     remove_watermark_text_layer = bool(options.get("removeWatermarkTextLayer") or options.get("removeTextLayer"))
 
     if not remove_footer_images:
         remove_edge_vector_watermarks = False
 
+    remove_tiled_text_blocks = bool(remove_tiled_text)
     selected_tiled_text = options.get("selectedTiledTextIds")
+    selected_tiled_samples = options.get("selectedTiledTextSamples")
+    all_tiled_samples = options.get("allTiledTextSamples")
+    allowed_tiled_texts = None
+    all_known_tiled_texts = None
     if selected_tiled_text is not None:
-        if "transparent_form_watermarks" not in selected_tiled_text and "removeTiledText" not in selected_tiled_text:
+        selected_tiled_set = set(selected_tiled_text)
+        has_wildcard = "removeTiledText" in selected_tiled_set
+        has_form_selected = has_wildcard or ("transparent_form_watermarks" in selected_tiled_set)
+        has_text_selected = has_wildcard or any(
+            item_id != "transparent_form_watermarks" for item_id in selected_tiled_set
+        )
+        if not has_form_selected:
             remove_form_watermarks = False
+        if not has_text_selected:
+            remove_tiled_text_blocks = False
+            remove_large_rotated_text = False
+        elif (
+            not has_wildcard
+            and "tiled_text_blocks" not in selected_tiled_set
+            and isinstance(selected_tiled_samples, list)
+            and len(selected_tiled_samples) > 0
+        ):
+            allowed_tiled_texts = selected_tiled_samples
+            all_known_tiled_texts = all_tiled_samples if isinstance(all_tiled_samples, list) else selected_tiled_samples
+
     if not remove_tiled_text:
         remove_form_watermarks = False
+        remove_tiled_text_blocks = False
+        remove_large_rotated_text = False
 
     selected_edge_vector_ids = options.get("selectedEdgeVectorIds")
     if selected_edge_vector_ids is not None and len(selected_edge_vector_ids) == 0:
         remove_edge_vector_watermarks = False
 
     selected_ocg = options.get("selectedOcgLayers")
+    active_layers = set(layer_names)
     if selected_ocg is not None:
-        layer_names = {n for n in layer_names if n in set(selected_ocg)}
+        active_layers = {n for n in active_layers if n in set(selected_ocg)}
 
-    contents = page.get_contents()
-    if contents is None:
-        return False
+    pair_map = build_operator_pair_map(content.operations)
+    owner_resources = resolved_object(owner_obj.get("/Resources") or {})
+    owner_properties = resolved_object(owner_resources.get("/Properties") or {}) if isinstance(owner_resources, dict) else {}
 
-    content = ContentStream(contents, page.pdf)
-    low_alpha_states = low_alpha_graphics_states(page)
-    watermark_xobjects = collect_watermark_xobjects(page)
-    tiled_form_xobjects = collect_tiled_form_watermark_xobjects(page)
+    low_alpha_states = low_alpha_graphics_states(owner_obj)
+    watermark_xobjects = collect_watermark_xobjects(owner_obj, extra_hints=custom_keywords)
+    tiled_form_xobjects = collect_tiled_form_watermark_xobjects(owner_obj, pdf=pdf) if remove_form_watermarks else set()
     transparent_form_blocks: list[tuple[int, int]] = []
     transparent_form_names: set[str] = set()
     if remove_form_watermarks:
-        transparent_form_blocks, transparent_form_names = collect_transparent_form_xobject_blocks(content, page)
+        transparent_form_blocks, transparent_form_names = collect_transparent_form_xobject_blocks(content, owner_obj, pdf=pdf)
 
     remove_bg_images = options.get("removeBackgroundImages", True)
+    selected_bg_ids = options.get("selectedBackgroundImageIds")
+    bg_active = bool(remove_bg_images) and (selected_bg_ids is None or len(selected_bg_ids) > 0)
     pattern_blocks: list[tuple[int, int]] = []
-    if remove_bg_images or remove_tiled_text:
-        watermark_patterns = collect_watermark_patterns(page)
+    if bg_active or remove_tiled_text_blocks or remove_form_watermarks:
+        watermark_patterns = collect_watermark_patterns(
+            owner_obj,
+            extra_hints=custom_keywords,
+            bg_xrefs=target_bg_xrefs if bg_active else None,
+        )
         pattern_blocks = collect_pattern_watermark_blocks(content, watermark_patterns)
 
     edge_vector_blocks: list[tuple[int, int]] = []
-    if remove_edge_vector_watermarks:
+    if remove_edge_vector_watermarks and enable_edge_and_pagination:
         edge_vector_blocks = collect_edge_vector_watermark_blocks(
             content,
-            page,
+            owner_obj,
             selected_ids=selected_edge_vector_ids,
+            pair_map=pair_map,
         )
 
     blocks: list[tuple[int, int]] = []
 
-    if remove_ocg_layers and layer_names:
-        blocks.extend(collect_layer_blocks(content, layer_names))
+    if remove_ocg_layers and active_layers:
+        blocks.extend(collect_layer_blocks(content, active_layers, pair_map=pair_map))
     if remove_artifacts:
-        blocks.extend(collect_watermark_artifact_blocks(content))
-        blocks.extend(collect_pagination_header_vector_watermark_blocks(content, page))
+        blocks.extend(
+            collect_watermark_artifact_blocks(
+                content,
+                extra_hints=custom_keywords,
+                properties=owner_properties if isinstance(owner_properties, dict) else None,
+                pair_map=pair_map,
+            )
+        )
+        if enable_edge_and_pagination:
+            blocks.extend(collect_pagination_header_vector_watermark_blocks(content, owner_obj, pair_map=pair_map))
     if remove_large_rotated_text:
-        blocks.extend(collect_repeated_transparent_text_blocks(content, low_alpha_states))
-    if remove_tiled_text:
-        blocks.extend(collect_tiled_rotated_text_blocks(content, low_alpha_states))
+        blocks.extend(
+            collect_repeated_transparent_text_blocks(
+                content,
+                low_alpha_states,
+                allowed_texts=allowed_tiled_texts,
+                all_sample_texts=all_known_tiled_texts,
+                pair_map=pair_map,
+                resource_owner=owner_obj,
+            )
+        )
+    if remove_tiled_text_blocks:
+        blocks.extend(
+            collect_tiled_rotated_text_blocks(
+                content,
+                low_alpha_states,
+                allowed_texts=allowed_tiled_texts,
+                all_sample_texts=all_known_tiled_texts,
+                pair_map=pair_map,
+                resource_owner=owner_obj,
+            )
+        )
+    if (remove_tiled_text_blocks or remove_large_rotated_text) and cross_page_rotated_sigs:
+        single_cands = collect_single_rotated_faint_text_candidates(
+            content,
+            low_alpha_states,
+            pair_map=pair_map,
+            resource_owner=owner_obj,
+        )
+        matched_single = [
+            (c["range"][0], c["range"][1], c["tokens"])
+            for c in single_cands
+            if c["sig"] in cross_page_rotated_sigs
+        ]
+        if matched_single:
+            blocks.extend(
+                _filter_text_blocks_by_samples(matched_single, allowed_tiled_texts, all_known_tiled_texts)
+            )
     if remove_watermark_text_layer:
-        blocks.extend(collect_text_layer_blocks(content))
+        blocks.extend(collect_text_layer_blocks(content, pair_map=pair_map))
+    if custom_keywords:
+        blocks.extend(
+            collect_keyword_text_blocks(
+                content,
+                custom_keywords,
+                resource_owner=owner_obj,
+                pair_map=pair_map,
+            )
+        )
 
-    blocks.extend(collect_transparent_xobject_blocks(content, low_alpha_states, watermark_xobjects))
-    blocks.extend(collect_named_xobject_blocks(content, tiled_form_xobjects))
-    blocks.extend(transparent_form_blocks)
+    if remove_form_watermarks or remove_tiled_text_blocks or bg_active:
+        blocks.extend(collect_transparent_xobject_blocks(content, low_alpha_states, watermark_xobjects))
+    if remove_form_watermarks:
+        blocks.extend(collect_named_xobject_blocks(content, tiled_form_xobjects))
+        blocks.extend(transparent_form_blocks)
     blocks.extend(pattern_blocks)
     blocks.extend(edge_vector_blocks)
 
@@ -2553,17 +3657,7 @@ def filter_content_watermarks(
     if removable_image_names:
         blocks.extend(collect_footer_image_blocks(content, removable_image_names))
 
-    if not blocks:
-        return False
-
-    skip_indexes = set()
-    for start, end in blocks:
-        skip_indexes.update(range(start, end + 1))
-    if not skip_indexes:
-        return False
-
-    content.operations = [operation for index, operation in enumerate(content.operations) if index not in skip_indexes]
-    clean_xobjects = set()
+    clean_xobjects: set[str] = set()
     if remove_footer_images and footer_image_names:
         clean_xobjects.update(footer_image_names)
     if removable_image_names:
@@ -2571,43 +3665,255 @@ def filter_content_watermarks(
     clean_xobjects.update(tiled_form_xobjects)
     clean_xobjects.update(transparent_form_names)
 
-    remove_xobject_resource_entries(page, clean_xobjects)
+    return blocks, clean_xobjects
 
-    write_content_stream(page, content.operations)
+
+def _filter_nested_form_xobjects(
+    owner_obj,
+    pdf,
+    page_bounds: tuple[float, float, float, float] | None,
+    layer_names: set[str],
+    options: dict,
+    *,
+    custom_keywords: list[str],
+    cross_page_rotated_sigs: set[str] | None,
+    remaining_ops: list,
+    target_bg_xrefs: set[int] | None = None,
+    depth: int = 1,
+    ancestors: set | None = None,
+) -> dict[str, object]:
+    if depth > 3:
+        return {}
+    ancestors = ancestors or set()
+    referenced_names = {
+        str(opnd[0])
+        for opnd, op in remaining_ops
+        if operator_name(op) == "Do" and opnd
+    }
+    if not referenced_names:
+        return {}
+    resources = resolved_object(owner_obj.get("/Resources") or {})
+    if not isinstance(resources, dict):
+        return {}
+    xobjects = resolved_object(resources.get("/XObject") or {})
+    if not isinstance(xobjects, dict):
+        return {}
+
+    replacements: dict[str, object] = {}
+    for name in referenced_names:
+        ref = xobjects.get(NameObject(name))
+        if ref is None:
+            continue
+        form_obj = resolved_object(ref)
+        if not isinstance(form_obj, dict) or str(form_obj.get("/Subtype", "")) != "/Form":
+            continue
+        if not hasattr(form_obj, "get_data"):
+            continue
+        marker = getattr(ref, "idnum", None) or id(form_obj)
+        if marker in ancestors:
+            continue
+
+        try:
+            form_content = ContentStream(form_obj, pdf)
+        except Exception:
+            continue
+
+        form_bounds = _resource_box_bounds(form_obj)
+        is_fullpage = bool(
+            page_bounds is not None
+            and form_bounds is not None
+            and page_bounds[2] > 0
+            and page_bounds[3] > 0
+            and form_bounds[2] >= page_bounds[2] * 0.70
+            and form_bounds[3] >= page_bounds[3] * 0.70
+        )
+
+        blocks, clean_xobjects = _collect_content_watermark_blocks_for_owner(
+            form_obj,
+            form_content,
+            pdf,
+            layer_names,
+            options,
+            custom_keywords=custom_keywords,
+            cross_page_rotated_sigs=cross_page_rotated_sigs,
+            target_bg_xrefs=target_bg_xrefs,
+            enable_edge_and_pagination=is_fullpage,
+        )
+
+        skip_indexes: set[int] = set()
+        for start, end in blocks:
+            skip_indexes.update(range(start, end + 1))
+
+        self_modified = bool(skip_indexes)
+        next_ops = (
+            [op for idx, op in enumerate(form_content.operations) if idx not in skip_indexes]
+            if self_modified
+            else form_content.operations
+        )
+
+        child_replacements = _filter_nested_form_xobjects(
+            form_obj,
+            pdf,
+            page_bounds,
+            layer_names,
+            options,
+            custom_keywords=custom_keywords,
+            cross_page_rotated_sigs=cross_page_rotated_sigs,
+            remaining_ops=next_ops,
+            target_bg_xrefs=target_bg_xrefs,
+            depth=depth + 1,
+            ancestors=ancestors | {marker},
+        )
+
+        if self_modified or child_replacements:
+            encoded_form = _serialize_updated_form_xobject(form_obj, next_ops, pdf)
+            target_obj = resolved_object(encoded_form)
+            if isinstance(target_obj, dict):
+                _update_owner_xobject_resources(
+                    target_obj,
+                    clean_xobjects if self_modified else set(),
+                    child_replacements,
+                )
+            replacements[name] = encoded_form
+
+    return replacements
+
+
+def filter_content_watermarks(
+    page,
+    layer_names: set[str],
+    footer_image_names: set[str] | None = None,
+    removable_image_names: set[str] | None = None,
+    options: dict | None = None,
+    *,
+    cross_page_rotated_sigs: set[str] | None = None,
+    target_bg_xrefs: set[int] | None = None,
+) -> bool:
+    options = options or {}
+    contents = page.get_contents()
+    if contents is None:
+        return False
+
+    content = ContentStream(contents, page.pdf)
+    custom_keywords = parse_soft_watermark_keywords(options)
+    page_bounds = _resource_box_bounds(page)
+
+    blocks, clean_xobjects = _collect_content_watermark_blocks_for_owner(
+        page,
+        content,
+        page.pdf,
+        layer_names,
+        options,
+        custom_keywords=custom_keywords,
+        cross_page_rotated_sigs=cross_page_rotated_sigs,
+        footer_image_names=footer_image_names,
+        removable_image_names=removable_image_names,
+        target_bg_xrefs=target_bg_xrefs,
+        enable_edge_and_pagination=True,
+    )
+
+    skip_indexes = set()
+    for start, end in blocks:
+        skip_indexes.update(range(start, end + 1))
+
+    self_modified = bool(skip_indexes)
+    remaining_ops = (
+        [operation for index, operation in enumerate(content.operations) if index not in skip_indexes]
+        if self_modified
+        else content.operations
+    )
+
+    nested_replacements = _filter_nested_form_xobjects(
+        page,
+        page.pdf,
+        page_bounds,
+        layer_names,
+        options,
+        custom_keywords=custom_keywords,
+        cross_page_rotated_sigs=cross_page_rotated_sigs,
+        remaining_ops=remaining_ops,
+        target_bg_xrefs=target_bg_xrefs,
+        depth=1,
+        ancestors=set(),
+    )
+
+    if not self_modified and not nested_replacements:
+        return False
+
+    _update_owner_xobject_resources(
+        page,
+        clean_xobjects if self_modified else set(),
+        nested_replacements,
+    )
+
+    if self_modified:
+        write_content_stream(page, remaining_ops)
     return True
+
+
+def remove_watermark_annotations_in_doc(
+    doc: fitz.Document,
+    options: dict | None = None,
+    target_pages: set[int] | None = None,
+    page_index_map: dict[int, int] | None = None,
+) -> int:
+    options = options or {}
+    selected_annot_ids = options.get("selectedWatermarkAnnotIds")
+    selected_annot_set = set(selected_annot_ids) if selected_annot_ids is not None else None
+    custom_keywords = parse_soft_watermark_keywords(options)
+
+    removed = 0
+    for p_idx, page in enumerate(doc):
+        orig_p_idx = page_index_map[p_idx] if page_index_map is not None else p_idx
+        if target_pages is not None and orig_p_idx not in target_pages:
+            continue
+        annotations = list(page.annots() or [])
+        for annot_idx, annot in enumerate(annotations):
+            annot_id = f"annot_{orig_p_idx}_{annot_idx}"
+            if selected_annot_set is not None and annot_id not in selected_annot_set:
+                continue
+            if is_watermark_annotation(annot, extra_hints=custom_keywords):
+                page.delete_annot(annot)
+                removed += 1
+    return removed
 
 
 def remove_watermark_annotations(input_path: str, output_path: str, password: str, options: dict = None) -> bool:
     doc = fitz.open(input_path)
-    if doc.needs_pass:
-        if not doc.authenticate(password or ""):
-            raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+    tmp_path = None
+    try:
+        if doc.needs_pass:
+            if not doc.authenticate(password or ""):
+                raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
 
-    options = options or {}
-    selected_annot_ids = options.get("selectedWatermarkAnnotIds")
-    selected_annot_set = set(selected_annot_ids) if selected_annot_ids is not None else None
+        removed = remove_watermark_annotations_in_doc(doc, options)
+        if removed == 0:
+            return False
 
-    removed = 0
-    for p_idx, page in enumerate(doc):
-        annotations = list(page.annots() or [])
-        for annot_idx, annot in enumerate(annotations):
-            annot_id = f"annot_{p_idx}_{annot_idx}"
-            if selected_annot_set is not None and annot_id not in selected_annot_set:
-                continue
-            content = (annot.info or {}).get("content", "")
-            title = (annot.info or {}).get("title", "")
-            annot_type = str(annot.type[1] if annot.type else "")
-            if any(text_matches_hints(value, list(WATERMARK_HINTS)) for value in (content, title, annot_type)):
-                page.delete_annot(annot)
-                removed += 1
-
-    if removed == 0:
-        doc.close()
-        return False
-
-    doc.save(output_path, garbage=4, deflate=True, clean=True)
-    doc.close()
-    return True
+        if same_file_path(input_path, output_path):
+            out_dir = os.path.dirname(os.path.abspath(output_path)) or "."
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".wm_annot_", suffix=".pdf")
+            os.close(fd)
+            doc.save(tmp_path, garbage=4, deflate=True, clean=True)
+            doc.close()
+            doc = None
+            os.replace(tmp_path, output_path)
+            tmp_path = None
+        else:
+            doc.save(output_path, garbage=4, deflate=True, clean=True)
+        return True
+    finally:
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
 
 
 def normalize_footer_text(text: str) -> str:
@@ -2804,105 +4110,378 @@ def remove_header_footer_text(
     return removed
 
 
-def remove_soft_watermark(input_path: str, output_path: str, password: str, options: dict, page_progress=None) -> int:
-    remove_bg_images = options.get("removeBackgroundImages", True)
-    selected_bg_ids = options.get("selectedBackgroundImageIds")
-    bg_page_xrefs, _bg_info, footer_image_xrefs = collect_soft_watermark_scan_assets(
-        input_path, password, page_progress=page_progress
-    )
-    target_bg_xrefs: set[int] = set()
-    if selected_bg_ids is not None:
-        allowed_bg_set = {int(x) for x in selected_bg_ids if str(x).isdigit() and int(x) > 0}
-        target_bg_xrefs = {x for p, xrefs in bg_page_xrefs.items() for x in xrefs if x in allowed_bg_set}
-    elif remove_bg_images:
-        target_bg_xrefs = {x for p, xrefs in bg_page_xrefs.items() for x in xrefs}
+SOFT_WATERMARK_FILE_SPECIFIC_KEYS = (
+    "selectedFooterImageXrefs",
+    "selectedEdgeVectorIds",
+    "selectedOcgLayers",
+    "selectedWatermarkAnnotIds",
+    "selectedTiledTextIds",
+    "selectedTiledTextSamples",
+    "allTiledTextSamples",
+    "selectedBackgroundImageIds",
+    "removeImageXrefs",
+    "removeImageHashes",
+)
+
+
+def resolve_soft_watermark_options_for_file(options: dict | None, file_path: str | None) -> dict:
+    opts = dict(options or {})
+    by_file = opts.get("softWatermarkSelectionsByFile")
+    if not isinstance(by_file, dict) or not by_file:
+        return opts
+
+    matched_sel = None
+    if file_path:
+        for key_path, sel in by_file.items():
+            if isinstance(sel, dict) and same_file_path(str(key_path), str(file_path)):
+                matched_sel = sel
+                break
+
+    for key in SOFT_WATERMARK_FILE_SPECIFIC_KEYS:
+        opts.pop(key, None)
+
+    if matched_sel is not None:
+        for key, value in matched_sel.items():
+            if value is not None:
+                opts[key] = value
+    elif opts.get("removeNonPrimaryImages"):
+        shared_hashes: list[str] = []
+        for sel in by_file.values():
+            if isinstance(sel, dict) and sel.get("removeImageHashes"):
+                for h in sel["removeImageHashes"]:
+                    if h and h not in shared_hashes:
+                        shared_hashes.append(h)
+        if shared_hashes:
+            opts["removeImageXrefs"] = []
+            opts["removeImageHashes"] = shared_hashes
+    return opts
+
+
+def _apply_soft_watermark_cleanup(
+    doc_or_path,
+    password: str,
+    options: dict | None,
+    *,
+    page_progress=None,
+    target_pages: set[int] | None = None,
+    single_page_output: bool = False,
+    source_file_path: str | None = None,
+) -> dict:
+    opened_locally = False
+    original_input_path = None
+    if isinstance(doc_or_path, fitz.Document):
+        doc = doc_or_path
+    else:
+        original_input_path = doc_or_path
+        doc = fitz.open(doc_or_path)
+        opened_locally = True
+        if doc.needs_pass:
+            if not doc.authenticate(password or ""):
+                doc.close()
+                raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+
+    options = resolve_soft_watermark_options_for_file(options, source_file_path or original_input_path)
 
     intermediate_bytes = None
-    if target_bg_xrefs:
-        doc_bg = fitz.open(input_path)
-        try:
-            if doc_bg.needs_pass and password:
-                doc_bg.authenticate(password)
-            clean_background_watermark_images_in_doc(doc_bg, target_bg_xrefs)
-            buf = io.BytesIO()
-            doc_bg.save(buf, garbage=3, deflate=True)
-            intermediate_bytes = buf.getvalue()
-        finally:
-            doc_bg.close()
-
-    reader_source = io.BytesIO(intermediate_bytes) if intermediate_bytes else input_path
-    reader = open_reader(reader_source, password)
-    layer_names = collect_soft_watermark_properties(reader, [])
-    if options.get("selectedOcgLayers") is not None:
-        layer_names = {n for n in layer_names if n in set(options["selectedOcgLayers"])}
-
-    if options.get("selectedFooterImageXrefs") is not None:
-        allowed_footer_set = set(options["selectedFooterImageXrefs"])
-        footer_image_xrefs = {p: {x for x in xrefs if x in allowed_footer_set} for p, xrefs in footer_image_xrefs.items()}
-    elif not options.get("removeFooterImages", True):
-        footer_image_xrefs = {}
-
-    remove_non_primary_images = bool(options.get("removeNonPrimaryImages"))
-    selected_specific_xrefs = resolve_selected_image_xrefs(input_path, password, options)
-    has_specific_selection = (selected_specific_xrefs is not None)
-    primary_image_xrefs = collect_primary_page_image_xrefs(input_path, password) if (remove_non_primary_images and not has_specific_selection) else {}
-    writer = PdfWriter()
-    removed_content = 0
+    bg_cleaned_count = 0
     non_primary_image_pages = 0
-    total_pages = len(reader.pages)
+    removed_content_pages = 0
+    removed_annots = 0
+    working_bytes = None
+    is_single_page_bytes = False
+    total_pages = 0
 
-    for page_index, page in enumerate(reader.pages):
-        if page_progress and total_pages > 0:
-            page_progress(max(1, int(total_pages * 0.5 + (page_index + 1) * 0.5)), total_pages)
-        names_by_xref = page_xobject_names_by_xref(page)
-        footer_image_names = {names_by_xref[xref] for xref in footer_image_xrefs.get(page_index, set()) if xref in names_by_xref}
-        removable_image_names: set[str] = set()
-        if has_specific_selection:
-            removable_image_names = {
+    try:
+        bg_page_xrefs, _bg_info, footer_image_xrefs = get_soft_watermark_scan_assets_cached(
+            doc, password, page_progress=page_progress, cache_path=original_input_path
+        )
+        remove_bg_images = options.get("removeBackgroundImages", True)
+        selected_bg_ids = options.get("selectedBackgroundImageIds")
+        target_bg_xrefs: set[int] = set()
+        if selected_bg_ids is not None:
+            allowed_bg_set = {int(x) for x in selected_bg_ids if str(x).isdigit() and int(x) > 0}
+            target_bg_xrefs = {
+                x
+                for p, xrefs in bg_page_xrefs.items()
+                if (target_pages is None or p in target_pages)
+                for x in xrefs
+                if x in allowed_bg_set
+            }
+        elif remove_bg_images:
+            target_bg_xrefs = {
+                x
+                for p, xrefs in bg_page_xrefs.items()
+                if (target_pages is None or p in target_pages)
+                for x in xrefs
+            }
+
+        if options.get("selectedFooterImageXrefs") is not None:
+            allowed_footer_set = set(options["selectedFooterImageXrefs"])
+            footer_image_xrefs = {
+                p: {x for x in xrefs if x in allowed_footer_set}
+                for p, xrefs in footer_image_xrefs.items()
+            }
+        elif not options.get("removeFooterImages", True):
+            footer_image_xrefs = {}
+
+        remove_non_primary_images = bool(options.get("removeNonPrimaryImages"))
+        selected_specific_xrefs = resolve_selected_image_xrefs(doc, password, options)
+        has_specific_selection = selected_specific_xrefs is not None
+        primary_image_xrefs = (
+            collect_primary_page_image_xrefs(doc, password)
+            if (remove_non_primary_images and not has_specific_selection)
+            else {}
+        )
+
+        if target_bg_xrefs:
+            bg_cleaned_count = clean_background_watermark_images_in_doc(doc, target_bg_xrefs)
+
+        if bg_cleaned_count > 0 or original_input_path is None:
+            buf_bg = io.BytesIO()
+            doc.save(buf_bg, garbage=0, deflate=True)
+            intermediate_bytes = buf_bg.getvalue()
+    finally:
+        if opened_locally and doc is not None:
+            doc.close()
+            doc = None
+
+    reader_source = io.BytesIO(intermediate_bytes) if intermediate_bytes is not None else original_input_path
+    reader_password = "" if intermediate_bytes is not None else password
+    reader = open_reader(reader_source, reader_password)
+    try:
+        total_pages = len(reader.pages)
+        if total_pages == 0:
+            return {
+                "modified": False,
+                "pdf_bytes": None,
+                "page_count": 0,
+                "removed_content_pages": 0,
+                "bg_cleaned_count": bg_cleaned_count,
+                "removed_annots": 0,
+                "non_primary_image_pages": 0,
+                "is_single_page_bytes": False,
+            }
+
+        custom_keywords = parse_soft_watermark_keywords(options)
+        layer_names = collect_soft_watermark_properties(reader, custom_keywords)
+        if options.get("selectedOcgLayers") is not None:
+            layer_names = {n for n in layer_names if n in set(options["selectedOcgLayers"])}
+
+        if target_pages is not None:
+            page_indices = sorted(p for p in target_pages if 0 <= p < total_pages)
+        else:
+            page_indices = list(range(total_pages))
+
+        cross_page_rotated_sigs = (
+            collect_cross_page_rotated_watermark_sigs(reader, sample_page_indices=page_indices)
+            if (options.get("removeTiledText", True) and total_pages >= 2)
+            else set()
+        )
+
+        per_page_names: dict[int, tuple[set[str], set[str]]] = {}
+        for page_index in page_indices:
+            r_page = reader.pages[page_index]
+            names_by_xref = page_xobject_names_by_xref(r_page)
+            footer_image_names = {
                 names_by_xref[xref]
-                for xref in selected_specific_xrefs
+                for xref in footer_image_xrefs.get(page_index, set())
                 if xref in names_by_xref
             }
-            if removable_image_names:
-                non_primary_image_pages += 1
-        elif remove_non_primary_images:
-            primary_xref = primary_image_xrefs.get(page_index)
-            if primary_xref is not None and primary_xref in names_by_xref:
-                primary_name = names_by_xref[primary_xref]
-                removable_image_names = page_image_xobject_names(page) - {primary_name}
+            removable_image_names: set[str] = set()
+            if has_specific_selection:
+                removable_image_names = {
+                    names_by_xref[xref]
+                    for xref in selected_specific_xrefs
+                    if xref in names_by_xref
+                }
                 if removable_image_names:
                     non_primary_image_pages += 1
-        if filter_content_watermarks(page, layer_names, footer_image_names, removable_image_names, options):
-            removed_content += 1
-        writer.add_page(page)
+            elif remove_non_primary_images:
+                primary_xref = primary_image_xrefs.get(page_index)
+                if primary_xref is not None and primary_xref in names_by_xref:
+                    primary_name = names_by_xref[primary_xref]
+                    removable_image_names = page_image_xobject_names(r_page) - {primary_name}
+                    if removable_image_names:
+                        non_primary_image_pages += 1
+            if target_bg_xrefs:
+                bg_names_on_page = {
+                    names_by_xref[xref]
+                    for xref in target_bg_xrefs
+                    if xref in names_by_xref
+                }
+                if bg_names_on_page:
+                    removable_image_names = removable_image_names | bg_names_on_page
+            per_page_names[page_index] = (footer_image_names, removable_image_names)
 
-    if reader.metadata:
-        writer.add_metadata(dict(reader.metadata))
-
-    if removed_content:
-        with open(output_path, "wb") as file:
-            writer.write(file)
-        if options.get("removeWatermarkAnnots", True):
+        output_page_index_map: dict[int, int] | None = None
+        if single_page_output and target_pages is not None:
+            writer = PdfWriter()
+            output_page_index_map = {}
+            for out_idx, page_index in enumerate(page_indices):
+                if page_progress and total_pages > 0:
+                    page_progress(max(1, int(total_pages * 0.5 + (out_idx + 1) * 0.5)), total_pages)
+                page = reader.pages[page_index]
+                footer_image_names, removable_image_names = per_page_names[page_index]
+                if filter_content_watermarks(
+                    page,
+                    layer_names,
+                    footer_image_names,
+                    removable_image_names,
+                    options,
+                    cross_page_rotated_sigs=cross_page_rotated_sigs,
+                    target_bg_xrefs=target_bg_xrefs,
+                ):
+                    removed_content_pages += 1
+                writer.add_page(page)
+                output_page_index_map[out_idx] = page_index
+            if reader.metadata:
+                writer.add_metadata(dict(reader.metadata))
+        else:
+            writer = PdfWriter()
+            cloned = False
             try:
-                remove_watermark_annotations(output_path, output_path, password, options)
+                writer.clone_document_from_reader(reader)
+                if len(writer.pages) == total_pages:
+                    cloned = True
+            except Exception:
+                cloned = False
+
+            if not cloned:
+                if hasattr(reader, "stream") and hasattr(reader.stream, "close") and not isinstance(reader_source, io.BytesIO):
+                    try:
+                        reader.stream.close()
+                    except Exception:
+                        pass
+                if isinstance(reader_source, io.BytesIO):
+                    reader_source.seek(0)
+                reader = open_reader(reader_source, reader_password)
+                writer = PdfWriter()
+                for r_page in reader.pages:
+                    writer.add_page(r_page)
+                if reader.metadata:
+                    writer.add_metadata(dict(reader.metadata))
+
+            for pos_idx, page_index in enumerate(page_indices):
+                if page_progress and total_pages > 0:
+                    progress_idx = (page_index + 1) if target_pages is None else (pos_idx + 1)
+                    page_progress(max(1, int(total_pages * 0.5 + progress_idx * 0.5)), total_pages)
+                page = writer.pages[page_index]
+                footer_image_names, removable_image_names = per_page_names[page_index]
+                if filter_content_watermarks(
+                    page,
+                    layer_names,
+                    footer_image_names,
+                    removable_image_names,
+                    options,
+                    cross_page_rotated_sigs=cross_page_rotated_sigs,
+                    target_bg_xrefs=target_bg_xrefs,
+                ):
+                    removed_content_pages += 1
+
+        if removed_content_pages > 0:
+            out_buf = io.BytesIO()
+            writer.write(out_buf)
+            working_bytes = out_buf.getvalue()
+            is_single_page_bytes = bool(single_page_output and target_pages is not None)
+        elif bg_cleaned_count > 0:
+            working_bytes = intermediate_bytes
+            is_single_page_bytes = False
+        else:
+            working_bytes = None
+            is_single_page_bytes = False
+    finally:
+        if hasattr(reader, "stream") and hasattr(reader.stream, "close") and not isinstance(reader_source, io.BytesIO):
+            try:
+                reader.stream.close()
             except Exception:
                 pass
-        return non_primary_image_pages
 
-    if intermediate_bytes:
-        with open(output_path, "wb") as file:
-            file.write(intermediate_bytes)
-        if options.get("removeWatermarkAnnots", True):
+    if options.get("removeWatermarkAnnots", True):
+        if working_bytes is not None:
+            doc_annot = fitz.open("pdf", working_bytes)
             try:
-                remove_watermark_annotations(output_path, output_path, password, options)
-            except Exception:
-                pass
-        return non_primary_image_pages
+                removed_annots = remove_watermark_annotations_in_doc(
+                    doc_annot,
+                    options,
+                    target_pages=None if is_single_page_bytes else target_pages,
+                    page_index_map=output_page_index_map if is_single_page_bytes else None,
+                )
+                if removed_annots > 0:
+                    annot_buf = io.BytesIO()
+                    doc_annot.save(
+                        annot_buf,
+                        garbage=0 if single_page_output else 4,
+                        deflate=True,
+                        clean=True,
+                    )
+                    working_bytes = annot_buf.getvalue()
+            finally:
+                doc_annot.close()
+        else:
+            if intermediate_bytes is not None:
+                doc_annot = fitz.open("pdf", intermediate_bytes)
+            else:
+                doc_annot = fitz.open(original_input_path)
+            try:
+                if intermediate_bytes is None and doc_annot.needs_pass:
+                    if not doc_annot.authenticate(password or ""):
+                        raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
+                removed_annots = remove_watermark_annotations_in_doc(
+                    doc_annot,
+                    options,
+                    target_pages=target_pages,
+                )
+                if removed_annots > 0:
+                    annot_buf = io.BytesIO()
+                    doc_annot.save(
+                        annot_buf,
+                        garbage=0 if single_page_output else 4,
+                        deflate=True,
+                        clean=True,
+                    )
+                    working_bytes = annot_buf.getvalue()
+            finally:
+                doc_annot.close()
 
-    if options.get("removeWatermarkAnnots", True) and remove_watermark_annotations(input_path, output_path, password, options):
-        return non_primary_image_pages
+    modified = bool(
+        working_bytes is not None
+        and (removed_content_pages > 0 or bg_cleaned_count > 0 or removed_annots > 0)
+    )
+    return {
+        "modified": modified,
+        "pdf_bytes": working_bytes,
+        "page_count": total_pages,
+        "removed_content_pages": removed_content_pages,
+        "bg_cleaned_count": bg_cleaned_count,
+        "removed_annots": removed_annots,
+        "non_primary_image_pages": non_primary_image_pages,
+        "is_single_page_bytes": is_single_page_bytes,
+    }
 
-    raise RuntimeError("未发现可安全自动移除的浮水印")
+
+def remove_soft_watermark(
+    input_path: str,
+    output_path: str,
+    password: str,
+    options: dict,
+    page_progress=None,
+    source_file_path: str | None = None,
+) -> int:
+    res = _apply_soft_watermark_cleanup(
+        input_path,
+        password,
+        options,
+        page_progress=page_progress,
+        target_pages=None,
+        single_page_output=False,
+        source_file_path=source_file_path,
+    )
+    if not res["modified"] or not res["pdf_bytes"]:
+        raise RuntimeError("未发现可安全自动移除的浮水印")
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "wb") as file:
+        file.write(res["pdf_bytes"])
+    return res["non_primary_image_pages"]
 
 
 def remove_all_annotations(input_path: str, output_path: str, password: str, options: dict, page_progress=None) -> tuple[int, int]:
@@ -4512,76 +6091,223 @@ def analyze_watermark_colors(input_path: str, password: str, page_number: int, o
         document.close()
 
 
+def _analyze_owner_soft_watermark_metrics(
+    owner_obj,
+    pdf,
+    page_bounds: tuple[float, float, float, float] | None,
+    layer_names: set[str],
+    custom_keywords: list[str],
+    cross_page_rotated_sigs: set[str],
+    depth: int = 0,
+    visited: set | None = None,
+) -> dict:
+    if visited is None:
+        visited = set()
+    metrics = {
+        "tiled_text_count": 0,
+        "large_rotated_count": 0,
+        "single_rotated_samples": [],
+        "keyword_hits": 0,
+        "artifact_count": 0,
+        "layer_count": 0,
+        "form_watermark_count": 0,
+        "edge_vector_details": [],
+        "text_layer_count": 0,
+        "has_invisible_text": False,
+    }
+    marker = getattr(owner_obj, "indirect_reference", None)
+    marker_key = getattr(marker, "idnum", None) if marker is not None else id(owner_obj)
+    if marker_key in visited:
+        return metrics
+    visited = visited | {marker_key}
+
+    try:
+        raw_stream = owner_obj.get_contents() if hasattr(owner_obj, "get_contents") else owner_obj
+    except Exception:
+        raw_stream = None
+    if raw_stream is None:
+        return metrics
+
+    try:
+        content = ContentStream(raw_stream, pdf)
+    except Exception:
+        return metrics
+
+    pair_map = build_operator_pair_map(content.operations)
+    low_alpha_states = low_alpha_graphics_states(owner_obj)
+    owner_res = resolved_object(owner_obj.get("/Resources") or {})
+    owner_props = resolved_object(owner_res.get("/Properties") or {}) if isinstance(owner_res, dict) else {}
+
+    tiled_blocks = collect_tiled_rotated_text_blocks(
+        content,
+        low_alpha_states,
+        pair_map=pair_map,
+        resource_owner=owner_obj,
+    )
+    if tiled_blocks:
+        for s, e in tiled_blocks:
+            for _opnd, op in content.operations[s : e + 1]:
+                if operator_name(op) in {"Tj", "TJ"}:
+                    metrics["tiled_text_count"] += 1
+
+    large_blocks = collect_repeated_transparent_text_blocks(
+        content,
+        low_alpha_states,
+        pair_map=pair_map,
+        resource_owner=owner_obj,
+    )
+    metrics["large_rotated_count"] += len(large_blocks)
+
+    if cross_page_rotated_sigs:
+        for cand in collect_single_rotated_faint_text_candidates(
+            content,
+            low_alpha_states,
+            pair_map=pair_map,
+            resource_owner=owner_obj,
+        ):
+            if cand["sig"] in cross_page_rotated_sigs:
+                metrics["tiled_text_count"] += 1
+                disp = str(cand.get("display_text") or "").strip()
+                if disp and disp not in metrics["single_rotated_samples"]:
+                    metrics["single_rotated_samples"].append(disp)
+
+    if custom_keywords:
+        kw_blocks = collect_keyword_text_blocks(
+            content,
+            custom_keywords,
+            resource_owner=owner_obj,
+            pair_map=pair_map,
+        )
+        metrics["keyword_hits"] += len(kw_blocks)
+
+    metrics["layer_count"] += len(collect_layer_blocks(content, layer_names, pair_map=pair_map))
+    metrics["artifact_count"] += len(
+        collect_watermark_artifact_blocks(
+            content,
+            extra_hints=custom_keywords,
+            properties=owner_props if isinstance(owner_props, dict) else None,
+            pair_map=pair_map,
+        )
+    )
+
+    form_blocks, form_names = collect_transparent_form_xobject_blocks(content, owner_obj, pdf=pdf)
+    tiled_form_xobjects = collect_tiled_form_watermark_xobjects(owner_obj, pdf=pdf)
+    form_ranges = {tuple(r) for r in form_blocks}
+    for r in collect_named_xobject_blocks(content, tiled_form_xobjects):
+        form_ranges.add(tuple(r))
+    metrics["form_watermark_count"] += len(form_ranges)
+
+    if depth == 0:
+        metrics["edge_vector_details"] = collect_edge_vector_watermark_details(content, owner_obj, pair_map=pair_map)
+    elif page_bounds is not None and page_bounds[2] > 0 and page_bounds[3] > 0:
+        fb = _resource_box_bounds(owner_obj)
+        if fb is not None and fb[2] >= page_bounds[2] * 0.70 and fb[3] >= page_bounds[3] * 0.70:
+            edge_in_form = collect_edge_vector_watermark_details(content, owner_obj, pair_map=pair_map)
+            metrics["edge_vector_details"].extend(edge_in_form)
+
+    for _opnd, op in content.operations:
+        op_n = operator_name(op)
+        if op_n == "BT":
+            metrics["text_layer_count"] += 1
+        elif op_n == "Tr" and _opnd:
+            try:
+                if float(_opnd[0]) == 3:
+                    metrics["has_invisible_text"] = True
+            except (TypeError, ValueError):
+                pass
+    if not metrics["has_invisible_text"]:
+        try:
+            c_data = raw_stream.get_data() if hasattr(raw_stream, "get_data") else b""
+            if b"3 Tr" in c_data or b"3.0 Tr" in c_data or b"/Tr 3" in c_data:
+                metrics["has_invisible_text"] = True
+        except Exception:
+            pass
+
+    if depth < 2:
+        removed_xobj_names = set(form_names) | set(tiled_form_xobjects)
+        referenced = {
+            str(opnd[0])
+            for opnd, op in content.operations
+            if operator_name(op) == "Do" and opnd and str(opnd[0]) not in removed_xobj_names
+        }
+        xobjects = resolved_object(owner_res.get("/XObject") or {}) if isinstance(owner_res, dict) else {}
+        if isinstance(xobjects, dict):
+            for name in referenced:
+                xo = resolved_object(xobjects.get(NameObject(name)))
+                if isinstance(xo, dict) and str(xo.get("/Subtype", "")) == "/Form":
+                    sub_m = _analyze_owner_soft_watermark_metrics(
+                        xo,
+                        pdf,
+                        page_bounds,
+                        layer_names,
+                        custom_keywords,
+                        cross_page_rotated_sigs,
+                        depth=depth + 1,
+                        visited=visited,
+                    )
+                    metrics["tiled_text_count"] += sub_m["tiled_text_count"]
+                    metrics["large_rotated_count"] += sub_m["large_rotated_count"]
+                    metrics["keyword_hits"] += sub_m["keyword_hits"]
+                    metrics["artifact_count"] += sub_m["artifact_count"]
+                    metrics["layer_count"] += sub_m["layer_count"]
+                    metrics["form_watermark_count"] += sub_m["form_watermark_count"]
+                    metrics["text_layer_count"] += sub_m["text_layer_count"]
+                    metrics["has_invisible_text"] = metrics["has_invisible_text"] or sub_m["has_invisible_text"]
+                    for s in sub_m["single_rotated_samples"]:
+                        if s not in metrics["single_rotated_samples"]:
+                            metrics["single_rotated_samples"].append(s)
+    return metrics
+
+
 def analyze_soft_watermark_targets(input_path: str, password: str, page_number: int, options: dict = None) -> dict:
     if not os.path.isfile(input_path):
         raise RuntimeError("文件不存在")
+    options = options or {}
     reader = open_reader(input_path, password)
-    page_count = len(reader.pages)
-    if page_count == 0:
-        raise RuntimeError("PDF 没有可分析页面")
-    selected_page_idx = max(0, min(int(page_number or 0), page_count - 1))
-    page = reader.pages[selected_page_idx]
-
     doc = fitz.open(input_path)
     try:
+        page_count = len(reader.pages)
+        if page_count == 0:
+            raise RuntimeError("PDF 没有可分析页面")
+        selected_page_idx = max(0, min(int(page_number or 0), page_count - 1))
+        page = reader.pages[selected_page_idx]
+
         if doc.needs_pass and not doc.authenticate(password or ""):
             raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
         fitz_page = doc[selected_page_idx]
 
-        layer_names = collect_soft_watermark_properties(reader, [])
-        footer_image_xrefs = collect_repeated_footer_image_xrefs(input_path, password)
-        names_by_xref = page_xobject_names_by_xref(page)
-        footer_image_names = {names_by_xref[xref] for xref in footer_image_xrefs.get(selected_page_idx, set()) if xref in names_by_xref}
+        custom_keywords = parse_soft_watermark_keywords(options)
+        layer_names = collect_soft_watermark_properties(reader, custom_keywords)
+        bg_page_xrefs, bg_info, footer_image_xrefs = get_soft_watermark_scan_assets_cached(
+            doc, password, cache_path=input_path
+        )
 
-        contents = page.get_contents()
-        tiled_text_count = 0
-        large_rotated_count = 0
-        artifact_count = 0
-        layer_count = 0
+        cross_page_rotated_sigs = (
+            collect_cross_page_rotated_watermark_sigs(reader, sample_page_indices=[selected_page_idx])
+            if page_count >= 2
+            else set()
+        )
 
-        if contents is not None:
-            content = ContentStream(contents, page.pdf)
-            low_alpha_states = low_alpha_graphics_states(page)
-            tiled_blocks = collect_tiled_rotated_text_blocks(content, low_alpha_states)
-            if tiled_blocks:
-                for s, e in tiled_blocks:
-                    for opnd, op in content.operations[s : e + 1]:
-                        if operator_name(op) in {"Tj", "TJ"}:
-                            tiled_text_count += 1
-
-            large_blocks = collect_repeated_transparent_text_blocks(content, low_alpha_states)
-            large_rotated_count = len(large_blocks)
-
-            layer_blocks = collect_layer_blocks(content, layer_names)
-            layer_count = len(layer_blocks)
-
-            art_blocks = collect_watermark_artifact_blocks(content)
-            artifact_count = len(art_blocks)
-
-            form_blocks, _form_names = collect_transparent_form_xobject_blocks(content, page)
-            form_watermark_count = len(form_blocks)
-
-            edge_vector_details = collect_edge_vector_watermark_details(content, page)
-            edge_vector_count = len(edge_vector_details)
-        else:
-            form_watermark_count = 0
-            edge_vector_details = []
-            edge_vector_count = 0
-
-        text_layer_count = 0
-        has_invisible_text = False
-        if contents is not None:
-            for _opnd, _op in content.operations:
-                if operator_name(_op) == "BT":
-                    text_layer_count += 1
-            raw_c = page.get_contents()
-            if raw_c is not None:
-                try:
-                    c_data = raw_c.get_data() if hasattr(raw_c, "get_data") else b""
-                    if b"3 Tr" in c_data or b"3.0 Tr" in c_data or b"/Tr 3" in c_data:
-                        has_invisible_text = True
-                except Exception:
-                    pass
+        metrics = _analyze_owner_soft_watermark_metrics(
+            page,
+            page.pdf,
+            _resource_box_bounds(page),
+            layer_names,
+            custom_keywords,
+            cross_page_rotated_sigs,
+            depth=0,
+            visited=set(),
+        )
+        tiled_text_count = metrics["tiled_text_count"]
+        large_rotated_count = metrics["large_rotated_count"]
+        single_rotated_samples = metrics["single_rotated_samples"]
+        keyword_hits = metrics["keyword_hits"]
+        artifact_count = metrics["artifact_count"]
+        layer_count = metrics["layer_count"]
+        form_watermark_count = metrics["form_watermark_count"]
+        edge_vector_details = metrics["edge_vector_details"]
+        text_layer_count = metrics["text_layer_count"]
+        has_invisible_text = metrics["has_invisible_text"]
 
         fitz_blocks = fitz_page.get_text("blocks")
         if not text_layer_count and fitz_blocks:
@@ -4589,25 +6315,35 @@ def analyze_soft_watermark_targets(input_path: str, password: str, page_number: 
         text_list = [b[4].strip() for b in fitz_blocks if b[4].strip() and len(b[4].strip()) <= 40]
         text_counts = Counter(text_list)
         repeated_samples = [t for t, c in text_counts.items() if c >= 2]
-        sample_str = "、".join(repeated_samples[:2]) if repeated_samples else ""
+        sample_candidates = repeated_samples[:2] if repeated_samples else single_rotated_samples[:2]
+        sample_str = "、".join(sample_candidates) if sample_candidates else ""
 
-        raw_images = fitz_page.get_images()
+        page_area = max(fitz_page.rect.get_area(), 1e-9)
+        image_candidates: list[tuple[int, str, float]] = []
+        for img_info in fitz_page.get_image_info(xrefs=True):
+            xr = int(img_info.get("xref") or 0)
+            if xr <= 0:
+                continue
+            rect = fitz.Rect(img_info.get("bbox")) & fitz_page.rect
+            coverage = (rect.get_area() / page_area) if not rect.is_empty else 0.0
+            w = int(img_info.get("width") or 0)
+            h = int(img_info.get("height") or 0)
+            image_candidates.append((xr, f"xref{xr} ({w}×{h})", coverage))
+        primary_xref = None
+        if image_candidates:
+            best_xr, _best_label, best_cov = max(image_candidates, key=lambda item: item[2])
+            if best_cov >= 0.65:
+                primary_xref = best_xr
+        seen_non_primary: set[int] = set()
         image_items = []
-        for img in raw_images:
-            name = img[7] or f"xref{img[0]}"
-            w, h = img[2], img[3]
-            image_items.append(f"{name} ({w}×{h})")
-
-        watermark_annots_count = 0
-        for annot in list(fitz_page.annots() or []):
-            content_str = (annot.info or {}).get("content", "")
-            title_str = (annot.info or {}).get("title", "")
-            annot_type = str(annot.type[1] if annot.type else "")
-            if any(text_matches_hints(v, list(WATERMARK_HINTS)) for v in (content_str, title_str, annot_type)):
-                watermark_annots_count += 1
+        for xr, label, _cov in image_candidates:
+            if xr == primary_xref or xr in seen_non_primary:
+                continue
+            seen_non_primary.add(xr)
+            image_items.append(label)
 
         tiled_items = []
-        if repeated_samples:
+        if repeated_samples and (tiled_text_count > 0 or large_rotated_count > 0):
             for idx, s in enumerate(repeated_samples[:8]):
                 thumb = ""
                 for b in fitz_blocks:
@@ -4636,8 +6372,18 @@ def analyze_soft_watermark_targets(input_path: str, password: str, page_number: 
                 "id": "tiled_text_blocks",
                 "title": "半透明倾斜旋转文字水印",
                 "text": sample_str or "半透明倾斜文字",
-                "detail": f"检测到约 {cnt} 处半透明倾斜文本水印图元",
+                "detail": f"检测到约 {cnt} 处半透明或浅色倾斜文本水印图元",
                 "count": cnt,
+                "pages": [selected_page_idx + 1],
+            })
+
+        if keyword_hits > 0:
+            tiled_items.append({
+                "id": "keyword_text_blocks",
+                "title": "自定义关键词文本匹配",
+                "text": "、".join(custom_keywords[:3]),
+                "detail": f"命中自定义关键词 {keyword_hits} 处文本块，将在处理时同步清除",
+                "count": keyword_hits,
                 "pages": [selected_page_idx + 1],
             })
 
@@ -4722,35 +6468,46 @@ def analyze_soft_watermark_targets(input_path: str, password: str, page_number: 
                 "pages": list(range(1, doc.page_count + 1)),
             })
 
-        annot_items = []
+        MAX_ANNOT_THUMBNAILS = 12
+        annot_candidates: list[tuple[int, fitz.Page, fitz.Rect, dict]] = []
         for p_idx in range(doc.page_count):
             p = doc[p_idx]
             for annot_idx, annot in enumerate(list(p.annots() or [])):
-                content_str = (annot.info or {}).get("content", "")
-                title_str = (annot.info or {}).get("title", "")
-                annot_type = str(annot.type[1] if annot.type else "")
-                if any(text_matches_hints(v, list(WATERMARK_HINTS)) for v in (content_str, title_str, annot_type)):
-                    thumb = ""
-                    try:
-                        rect = annot.rect
-                        if not rect.is_empty and rect.width > 2 and rect.height > 2:
-                            clip = rect + (-4, -4, 4, 4) & p.rect
-                            pix = p.get_pixmap(clip=clip, dpi=120)
-                            if pix.width > 0 and pix.height > 0:
-                                thumb = "data:image/png;base64," + base64.b64encode(pix.tobytes("png")).decode("ascii")
-                    except Exception:
-                        pass
-                    annot_items.append({
+                if is_watermark_annotation(annot, extra_hints=custom_keywords):
+                    content_str = (annot.info or {}).get("content", "")
+                    title_str = (annot.info or {}).get("title", "")
+                    annot_type = str(annot.type[1] if annot.type else "")
+                    item = {
                         "id": f"annot_{p_idx}_{annot_idx}",
                         "title": title_str or f"{annot_type} 水印",
                         "type": annot_type,
                         "text": content_str,
                         "detail": f"类型: {annot_type}" + (f"，内容: {content_str[:30]}" if content_str else ""),
                         "pages": [p_idx + 1],
-                        "thumbnail": thumb,
-                    })
+                        "thumbnail": "",
+                    }
+                    annot_candidates.append((p_idx, p, annot.rect, item))
 
-        bg_page_xrefs, bg_info = collect_background_watermark_image_xrefs(doc)
+        annot_candidates_ordered = [
+            c for c in annot_candidates if c[0] == selected_page_idx
+        ] + [
+            c for c in annot_candidates if c[0] != selected_page_idx
+        ]
+        rendered_thumbs = 0
+        for _p_idx, p, rect, item in annot_candidates_ordered:
+            if rendered_thumbs >= MAX_ANNOT_THUMBNAILS:
+                break
+            try:
+                if not rect.is_empty and rect.width > 2 and rect.height > 2:
+                    clip = rect + (-4, -4, 4, 4) & p.rect
+                    pix = p.get_pixmap(clip=clip, dpi=120)
+                    if pix.width > 0 and pix.height > 0:
+                        item["thumbnail"] = "data:image/png;base64," + base64.b64encode(pix.tobytes("png")).decode("ascii")
+                        rendered_thumbs += 1
+            except Exception:
+                pass
+        annot_items = [item for _p_idx, _p, _rect, item in annot_candidates]
+
         bg_image_items = []
         for xref, info in sorted(bg_info.items()):
             pages = info.get("pages", [])
@@ -4864,7 +6621,7 @@ def analyze_soft_watermark_targets(input_path: str, password: str, page_number: 
         })
 
         img_count = len(image_items)
-        img_detail = f"包含 {img_count} 张非主体图片（{', '.join(image_items[:2])}），默认保留以防误删公文徽标/条码" if img_count > 0 else "无内嵌图片"
+        img_detail = f"包含 {img_count} 张非主体图片（{', '.join(image_items[:2])}），默认保留以防误删公文徽标/条码" if img_count > 0 else "无非主体图片"
         targets.append({
             "key": "removeNonPrimaryImages",
             "name": "清理非主体图片型水印",
@@ -4901,6 +6658,11 @@ def analyze_soft_watermark_targets(input_path: str, password: str, page_number: 
         }
     finally:
         doc.close()
+        if hasattr(reader, "stream") and hasattr(reader.stream, "close"):
+            try:
+                reader.stream.close()
+            except Exception:
+                pass
 
 
 def relative_difference(first: float, second: float) -> float:
@@ -5524,86 +7286,23 @@ def render_pdf_preview_effect_pipeline(input_path: str, password: str, page_numb
                 info_parts.append(f"权限：{lock_info['info']}")
 
         if "watermark" in active_modes:
-            remove_bg_images = options.get("removeBackgroundImages", True)
-            selected_bg_ids = options.get("selectedBackgroundImageIds")
-            bg_page_xrefs, _bg_info = collect_background_watermark_image_xrefs(document)
-            target_bg_xrefs: set[int] = set()
-            if selected_bg_ids is not None:
-                allowed_bg_set = {int(x) for x in selected_bg_ids if str(x).isdigit() and int(x) > 0}
-                target_bg_xrefs = {x for p, xrefs in bg_page_xrefs.items() for x in xrefs if x in allowed_bg_set}
-            elif remove_bg_images:
-                target_bg_xrefs = {x for p, xrefs in bg_page_xrefs.items() for x in xrefs}
-
-            if target_bg_xrefs:
-                clean_background_watermark_images_in_doc(document, target_bg_xrefs)
-                info_parts.append("软水印：已移除平铺底图/浅色背景水印")
-
-            buf = io.BytesIO()
-            document.save(buf, garbage=3, deflate=True)
-            buf.seek(0)
-            reader = open_reader(buf, "")
-            layer_names = collect_soft_watermark_properties(reader, [])
-            if options.get("selectedOcgLayers") is not None:
-                layer_names = {n for n in layer_names if n in set(options["selectedOcgLayers"])}
-
-            footer_image_xrefs = collect_repeated_footer_image_xrefs(input_path, password)
-            if options.get("selectedFooterImageXrefs") is not None:
-                allowed_footer_set = set(options["selectedFooterImageXrefs"])
-                footer_image_xrefs = {p: {x for x in xrefs if x in allowed_footer_set} for p, xrefs in footer_image_xrefs.items()}
-            elif not options.get("removeFooterImages", True):
-                footer_image_xrefs = {}
-
-            remove_non_primary_images = bool(options.get("removeNonPrimaryImages"))
-            selected_specific_xrefs = resolve_selected_image_xrefs(input_path, password, options)
-            has_specific_selection = (selected_specific_xrefs is not None)
-            primary_image_xrefs = collect_primary_page_image_xrefs(input_path, password) if (remove_non_primary_images and not has_specific_selection) else {}
-
-            writer = PdfWriter()
-            removed_content = 0
-            for p_idx, p in enumerate(reader.pages):
-                names_by_xref = page_xobject_names_by_xref(p)
-                footer_image_names = {names_by_xref[xref] for xref in footer_image_xrefs.get(p_idx, set()) if xref in names_by_xref}
-                removable_image_names = set()
-                if has_specific_selection:
-                    removable_image_names = {
-                        names_by_xref[xref]
-                        for xref in selected_specific_xrefs
-                        if xref in names_by_xref
-                    }
-                elif remove_non_primary_images:
-                    primary_xref = primary_image_xrefs.get(p_idx)
-                    if primary_xref is not None and primary_xref in names_by_xref:
-                        primary_name = names_by_xref[primary_xref]
-                        removable_image_names = page_image_xobject_names(p) - {primary_name}
-                if filter_content_watermarks(p, layer_names, footer_image_names, removable_image_names, options):
-                    removed_content += 1
-                writer.add_page(p)
-
-            if removed_content > 0:
-                buf_out = io.BytesIO()
-                writer.write(buf_out)
-                buf_out.seek(0)
+            wm_res = _apply_soft_watermark_cleanup(
+                document,
+                password,
+                options,
+                target_pages={selected_page},
+                single_page_output=False,
+                source_file_path=input_path,
+            )
+            if wm_res["modified"] and wm_res["pdf_bytes"]:
                 document.close()
-                document = fitz.open("pdf", buf_out.read())
-                info_parts.append(f"软水印：已移除 {removed_content} 页浮水印图层/对象")
-
-            if options.get("removeWatermarkAnnots", True):
-                selected_annot_ids = options.get("selectedWatermarkAnnotIds")
-                selected_annot_set = set(selected_annot_ids) if selected_annot_ids is not None else None
-                removed_wm_annots = 0
-                for p_idx, p in enumerate(document):
-                    for annot_idx, annot in enumerate(list(p.annots() or [])):
-                        annot_id = f"annot_{p_idx}_{annot_idx}"
-                        if selected_annot_set is not None and annot_id not in selected_annot_set:
-                            continue
-                        content = (annot.info or {}).get("content", "")
-                        title = (annot.info or {}).get("title", "")
-                        annot_type = str(annot.type[1] if annot.type else "")
-                        if any(text_matches_hints(value, list(WATERMARK_HINTS)) for value in (content, title, annot_type)):
-                            p.delete_annot(annot)
-                            removed_wm_annots += 1
-                if removed_wm_annots > 0:
-                    info_parts.append(f"软水印：已移除 {removed_wm_annots} 个水印注释对象")
+                document = fitz.open("pdf", wm_res["pdf_bytes"])
+                if wm_res["bg_cleaned_count"] > 0:
+                    info_parts.append("软水印：已移除平铺底图/浅色背景水印")
+                if wm_res["removed_content_pages"] > 0:
+                    info_parts.append(f"软水印：已移除 {wm_res['removed_content_pages']} 页浮水印图层/对象")
+                if wm_res["removed_annots"] > 0:
+                    info_parts.append(f"软水印：已移除 {wm_res['removed_annots']} 个水印注释对象")
 
         if "annotations" in active_modes:
             removed_annots = 0
@@ -5857,170 +7556,61 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
             document.close()
 
     elif mode == "watermark":
-        remove_bg_images = options.get("removeBackgroundImages", True)
-        selected_bg_ids = options.get("selectedBackgroundImageIds")
-        bg_page_xrefs, _bg_info = collect_background_watermark_image_xrefs(input_path, password)
-        target_bg_xrefs: set[int] = set()
-        if selected_bg_ids is not None:
-            allowed_bg_set = {int(x) for x in selected_bg_ids if str(x).isdigit() and int(x) > 0}
-            target_bg_xrefs = {x for p, xrefs in bg_page_xrefs.items() for x in xrefs if x in allowed_bg_set}
-        elif remove_bg_images:
-            target_bg_xrefs = {x for p, xrefs in bg_page_xrefs.items() for x in xrefs}
-
-        intermediate_bytes = None
-        if target_bg_xrefs:
-            doc_bg = fitz.open(input_path)
-            try:
-                if doc_bg.needs_pass and password:
-                    doc_bg.authenticate(password)
-                clean_background_watermark_images_in_doc(doc_bg, target_bg_xrefs)
-                buf = io.BytesIO()
-                doc_bg.save(buf, garbage=3, deflate=True)
-                intermediate_bytes = buf.getvalue()
-            finally:
-                doc_bg.close()
-
-        reader_source = io.BytesIO(intermediate_bytes) if intermediate_bytes else input_path
-        reader = open_reader(reader_source, password)
-        page_count = len(reader.pages)
-        if page_count == 0:
-            raise RuntimeError("PDF 没有可预览页面")
-        selected_page = max(0, min(int(page_number or 0), page_count - 1))
-
-        layer_names = collect_soft_watermark_properties(reader, [])
-        if options.get("selectedOcgLayers") is not None:
-            layer_names = {n for n in layer_names if n in set(options["selectedOcgLayers"])}
-
-        footer_image_xrefs = collect_repeated_footer_image_xrefs(input_path, password)
-        if options.get("selectedFooterImageXrefs") is not None:
-            allowed_footer_set = set(options["selectedFooterImageXrefs"])
-            footer_image_xrefs = {p: {x for x in xrefs if x in allowed_footer_set} for p, xrefs in footer_image_xrefs.items()}
-        elif not options.get("removeFooterImages", True):
-            footer_image_xrefs = {}
-
-        remove_non_primary_images = bool(options.get("removeNonPrimaryImages"))
-        selected_specific_xrefs = resolve_selected_image_xrefs(input_path, password, options)
-        has_specific_selection = (selected_specific_xrefs is not None)
-        primary_image_xrefs = collect_primary_page_image_xrefs(input_path, password) if (remove_non_primary_images and not has_specific_selection) else {}
-
-        writer = PdfWriter()
-        removed_content = 0
-        for p_idx, p in enumerate(reader.pages):
-            names_by_xref = page_xobject_names_by_xref(p)
-            footer_image_names = {names_by_xref[xref] for xref in footer_image_xrefs.get(p_idx, set()) if xref in names_by_xref}
-            removable_image_names = set()
-            if has_specific_selection:
-                removable_image_names = {
-                    names_by_xref[xref]
-                    for xref in selected_specific_xrefs
-                    if xref in names_by_xref
-                }
-            elif remove_non_primary_images:
-                primary_xref = primary_image_xrefs.get(p_idx)
-                if primary_xref is not None and primary_xref in names_by_xref:
-                    primary_name = names_by_xref[primary_xref]
-                    removable_image_names = page_image_xobject_names(p) - {primary_name}
-            if filter_content_watermarks(p, layer_names, footer_image_names, removable_image_names, options):
-                removed_content += 1
-            writer.add_page(p)
-
-        if removed_content > 0:
-            buf = io.BytesIO()
-            writer.write(buf)
-            buf.seek(0)
-            doc = fitz.open("pdf", buf.read())
-            try:
-                page = doc[selected_page]
-                page_pixels = page.rect.width * page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
-                render_scale = PDF_PREVIEW_DISPLAY_SCALE
-                if page_pixels > PDF_PREVIEW_DISPLAY_MAX_PIXELS:
-                    render_scale *= (PDF_PREVIEW_DISPLAY_MAX_PIXELS / page_pixels) ** 0.5
-                pixmap = page.get_pixmap(
-                    matrix=fitz.Matrix(render_scale, render_scale),
-                    alpha=False,
-                    colorspace=fitz.csRGB,
-                )
-                preview_image = pixmap.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
-                return {
-                    "ok": True,
-                    "page": selected_page,
-                    "pageCount": page_count,
-                    "width": pixmap.width,
-                    "height": pixmap.height,
-                    "renderScale": render_scale,
-                    "dataUrl": "data:image/jpeg;base64," + base64.b64encode(preview_image).decode("ascii"),
-                    "info": "已成功移除浮水印图层/对象",
-                }
-            finally:
-                doc.close()
-
-        if intermediate_bytes:
-            doc = fitz.open("pdf", intermediate_bytes)
-            try:
-                page = doc[selected_page]
-                page_pixels = page.rect.width * page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
-                render_scale = PDF_PREVIEW_DISPLAY_SCALE
-                if page_pixels > PDF_PREVIEW_DISPLAY_MAX_PIXELS:
-                    render_scale *= (PDF_PREVIEW_DISPLAY_MAX_PIXELS / page_pixels) ** 0.5
-                pixmap = page.get_pixmap(
-                    matrix=fitz.Matrix(render_scale, render_scale),
-                    alpha=False,
-                    colorspace=fitz.csRGB,
-                )
-                preview_image = pixmap.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
-                return {
-                    "ok": True,
-                    "page": selected_page,
-                    "pageCount": page_count,
-                    "width": pixmap.width,
-                    "height": pixmap.height,
-                    "renderScale": render_scale,
-                    "dataUrl": "data:image/jpeg;base64," + base64.b64encode(preview_image).decode("ascii"),
-                    "info": "已成功移除平铺背景底图/底纹水印",
-                }
-            finally:
-                doc.close()
-
-        doc = fitz.open(input_path)
+        document, _page, selected_page = open_pdf_preview_page(input_path, password, page_number)
         try:
-            if doc.needs_pass and not doc.authenticate(password or ""):
-                raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
-            removed_annots = 0
-            if options.get("removeWatermarkAnnots", True):
-                selected_annot_ids = options.get("selectedWatermarkAnnotIds")
-                selected_annot_set = set(selected_annot_ids) if selected_annot_ids is not None else None
-                for p_idx, p in enumerate(doc):
-                    for annot_idx, annot in enumerate(list(p.annots() or [])):
-                        annot_id = f"annot_{p_idx}_{annot_idx}"
-                        if selected_annot_set is not None and annot_id not in selected_annot_set:
-                            continue
-                        content = (annot.info or {}).get("content", "")
-                        title = (annot.info or {}).get("title", "")
-                        annot_type = str(annot.type[1] if annot.type else "")
-                        if any(text_matches_hints(value, list(WATERMARK_HINTS)) for value in (content, title, annot_type)):
-                            p.delete_annot(annot)
-                            removed_annots += 1
-            page = doc[selected_page]
-            page_pixels = page.rect.width * page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
-            render_scale = PDF_PREVIEW_DISPLAY_SCALE
-            if page_pixels > PDF_PREVIEW_DISPLAY_MAX_PIXELS:
-                render_scale *= (PDF_PREVIEW_DISPLAY_MAX_PIXELS / page_pixels) ** 0.5
-            pixmap = page.get_pixmap(
-                matrix=fitz.Matrix(render_scale, render_scale),
-                alpha=False,
-                colorspace=fitz.csRGB,
+            page_count = document.page_count
+            wm_res = _apply_soft_watermark_cleanup(
+                input_path,
+                password,
+                options,
+                target_pages={selected_page},
+                single_page_output=True,
+                source_file_path=input_path,
             )
-            preview_image = pixmap.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
-            if removed_annots > 0:
-                info = f"已移除 {removed_annots} 个水印注释对象"
+
+            def render_preview_target(target_page):
+                page_pixels = target_page.rect.width * target_page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
+                render_scale = PDF_PREVIEW_DISPLAY_SCALE
+                if page_pixels > PDF_PREVIEW_DISPLAY_MAX_PIXELS:
+                    render_scale *= (PDF_PREVIEW_DISPLAY_MAX_PIXELS / page_pixels) ** 0.5
+                pixmap = target_page.get_pixmap(
+                    matrix=fitz.Matrix(render_scale, render_scale),
+                    alpha=False,
+                    colorspace=fitz.csRGB,
+                )
+                preview_image = pixmap.tobytes("jpeg", jpg_quality=PDF_PREVIEW_DISPLAY_JPEG_QUALITY)
+                return pixmap, render_scale, preview_image
+
+            if wm_res["modified"] and wm_res["pdf_bytes"]:
+                preview_doc = fitz.open("pdf", wm_res["pdf_bytes"])
+                try:
+                    render_idx = 0 if wm_res["is_single_page_bytes"] else selected_page
+                    pixmap, render_scale, preview_image = render_preview_target(preview_doc[render_idx])
+                finally:
+                    preview_doc.close()
+
+                removed_parts = []
+                if wm_res["removed_content_pages"] > 0:
+                    removed_parts.append("浮水印图层/对象")
+                if wm_res["bg_cleaned_count"] > 0:
+                    removed_parts.append("平铺背景底图/底纹水印")
+                if wm_res["removed_annots"] > 0:
+                    removed_parts.append(f"{wm_res['removed_annots']} 个水印注释对象")
+                if removed_parts:
+                    sep = " " if removed_parts[0][0].isdigit() else ""
+                    info = "已成功移除" + sep + "、".join(removed_parts)
+                else:
+                    info = "已成功移除软水印"
                 warning = ""
             else:
+                pixmap, render_scale, preview_image = render_preview_target(document[selected_page])
                 info = "未发现可安全自动移除的软水印"
                 warning = "此页面未检测到可自动去除的软水印/浮水印图层。如果水印已与正文压平为图片，请切换至【去硬水印】功能。"
+
             return {
                 "ok": True,
                 "page": selected_page,
-                "pageCount": doc.page_count,
+                "pageCount": page_count,
                 "width": pixmap.width,
                 "height": pixmap.height,
                 "renderScale": render_scale,
@@ -6029,7 +7619,7 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
                 "warning": warning,
             }
         finally:
-            doc.close()
+            document.close()
     else:
         raise RuntimeError(f"不支持的效果预览模式：{mode}")
 
@@ -6082,7 +7672,12 @@ def run_pipeline_file_job(
             elif mode == "watermark":
                 try:
                     non_primary_image_pages = remove_soft_watermark(
-                        current_file, step_output, current_password, options, page_progress=page_progress
+                        current_file,
+                        step_output,
+                        current_password,
+                        options,
+                        page_progress=page_progress,
+                        source_file_path=file_path,
                     )
                     current_file = step_output
                     modified_by_any = True

@@ -634,6 +634,13 @@ function getConfigPath() {
 function sanitizeUserConfig(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const next = { ...raw };
+  // 软水印 5 类清理目标为单批任务筛选状态，不从历史配置恢复，避免上次预览/任务残留导致后续导入文件全部未勾选
+  delete next.removeTiledText;
+  delete next.removeBackgroundImages;
+  delete next.removeOcgLayers;
+  delete next.removeFooterImages;
+  delete next.removeWatermarkAnnots;
+  delete next.softWatermarkCustomTargets;
   if (typeof next.outputDir === "string" && next.outputDir) {
     try {
       if (!fs.existsSync(next.outputDir) || !fs.statSync(next.outputDir).isDirectory()) {
@@ -1071,6 +1078,7 @@ ipcMain.handle("pdf:analyze-soft-watermark-targets", async (_event, payload) => 
   page: payload?.page,
   options: {
     sourcePassword: payload?.sourcePassword || "",
+    softWatermarkKeywords: payload?.softWatermarkKeywords,
   },
 }, "pdf-analyze-soft-watermark-targets"));
 

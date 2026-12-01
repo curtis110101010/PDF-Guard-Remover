@@ -576,7 +576,7 @@ function createAppUpdater({
 
       const target = metadata.targets?.[targetKey];
       if (!target || (!target.chunks.length && !target.directUrl)) {
-        const message = "当前系统架构暂未配置自动更新包，请通过上方「更新下载」手动获取";
+        const message = "当前系统架构暂未配置自动更新包，请前往发行版页面手动获取";
         emit({ status: "error", message });
         return { ok: false, message };
       }
@@ -722,7 +722,7 @@ function createAppUpdater({
       }
       const message = error instanceof Error && /[\u4e00-\u9fa5]/.test(error.message)
         ? error.message
-        : "安装包下载失败，请检查网络连接后重试或使用「更新下载」手动获取";
+        : "安装包下载失败，请检查网络连接后重试";
       log("update:download-error", { message: error?.message || String(error) });
       emit({ status: "error", message });
       return { ok: false, message };
@@ -758,13 +758,13 @@ function createAppUpdater({
 
     try {
       if (platform === "win32") {
-        const child = spawnProcess(targetPath, [], {
+        const child = spawnProcess(targetPath, ["/S", "--updated", "--force-run"], {
           detached: true,
           stdio: "ignore",
-          windowsHide: false,
+          windowsHide: true,
         });
         if (typeof child?.unref === "function") child.unref();
-        log("update:install-launch-win", { targetPath });
+        log("update:install-launch-win", { targetPath, silent: true });
         setTimeout(() => {
           try { quitApp(); } catch {}
         }, 300);
@@ -772,7 +772,7 @@ function createAppUpdater({
           ok: true,
           action: "launched-installer",
           path: targetPath,
-          message: "正在启动安装程序并退出当前应用...",
+          message: "正在自动静默安装更新并重启应用...",
         };
       }
 

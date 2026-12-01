@@ -1039,6 +1039,40 @@ body {
   text-shadow: 0 0 2px #000;
 }
 
+.hard-watermark-swatch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hard-watermark-swatch-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.hard-watermark-swatch {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+}
+
+.hard-watermark-swatch.dark-warning {
+  border-color: #f59f00;
+  box-shadow: 0 0 0 1px rgba(245, 159, 0, 0.35);
+}
+
+.hard-watermark-meta-num {
+  font-variant-numeric: tabular-nums;
+}
+
 .segmented-option-tooltip {
   display: flex;
   width: 100%;
@@ -1051,17 +1085,28 @@ body {
   width: 100%;
 }
 
+.effect-preview-modal-body {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
 .effect-preview-layout {
-  height: min(78vh, 800px);
+  flex: 1 0 auto;
   display: flex;
   flex-direction: column;
 }
 
-.effect-preview-container {
+.effect-preview-layout > * {
+  flex-shrink: 0;
+}
+
+.effect-preview-container,
+.effect-preview-layout > .effect-preview-container {
   display: block;
   flex: 1 1 0;
   text-align: center;
-  min-height: 200px;
+  min-height: clamp(240px, 38vh, 420px);
   overflow: auto;
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: 8px;

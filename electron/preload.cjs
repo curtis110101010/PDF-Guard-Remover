@@ -69,10 +69,11 @@ contextBridge.exposeInMainWorld("pdfTool", {
     quality,
     excludeDarkText,
   }),
-  analyzeSoftWatermarkTargets: (file, sourcePassword, page = 0) => ipcRenderer.invoke("pdf:analyze-soft-watermark-targets", {
+  analyzeSoftWatermarkTargets: (file, sourcePassword, page = 0, softWatermarkKeywords = []) => ipcRenderer.invoke("pdf:analyze-soft-watermark-targets", {
     file,
     sourcePassword,
     page,
+    softWatermarkKeywords,
   }),
   extractNonPrimaryImages: (file, sourcePassword, page = 0) => ipcRenderer.invoke("pdf:extract-non-primary-images", {
     file,

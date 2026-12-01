@@ -4,6 +4,7 @@ type ProcessMode = "unlock" | "watermark" | "hardWatermark" | "annotations";
 type RecoverCharset = "digits" | "lower" | "upper" | "letters" | "alnum" | "custom";
 type RecoverBuiltinDictionary = "none" | "common-weak" | "digits6" | "birthday";
 type HardWatermarkPreset = "light" | "standard" | "strong";
+type HardWatermarkColorMode = "auto" | "manual";
 type HardWatermarkQuality = "balanced" | "high";
 type HardWatermarkAiMode = "auto" | "brush" | "both";
 type HardWatermarkOutputFormat = "auto" | "jpeg" | "png";
@@ -54,10 +55,32 @@ interface PickedWatermarkColor {
   isDark?: boolean;
 }
 
+interface SoftWatermarkFileSelection {
+  selectedFooterImageXrefs?: number[];
+  selectedEdgeVectorIds?: string[];
+  selectedOcgLayers?: string[];
+  selectedWatermarkAnnotIds?: string[];
+  selectedTiledTextIds?: string[];
+  selectedTiledTextSamples?: string[];
+  allTiledTextSamples?: string[];
+  selectedBackgroundImageIds?: string[];
+  removeArtifacts?: boolean;
+  removeImageXrefs?: number[];
+  removeImageHashes?: string[];
+}
+
 interface UserConfig {
   outputDir?: string;
   deleteAllSignatures?: boolean;
+  removeTiledText?: boolean;
+  removeBackgroundImages?: boolean;
+  removeOcgLayers?: boolean;
+  removeFooterImages?: boolean;
+  removeWatermarkAnnots?: boolean;
+  softWatermarkCustomTargets?: boolean;
+  softWatermarkKeywords?: string;
   hardWatermarkPreset?: HardWatermarkPreset;
+  hardWatermarkColorMode?: HardWatermarkColorMode;
   hardWatermarkQuality?: HardWatermarkQuality;
   hardWatermarkOutputFormat?: HardWatermarkOutputFormat;
   hardWatermarkBgFill?: HardWatermarkBgFill;
@@ -102,6 +125,7 @@ interface PdfProcessPayload {
     removeWatermarkAnnots?: boolean;
     removeWatermarkTextLayer?: boolean;
     removeTextLayer?: boolean;
+    softWatermarkKeywords?: string[];
     removeNonPrimaryImages?: boolean;
     removeImageXrefs?: number[];
     removeImageHashes?: string[];
@@ -110,7 +134,10 @@ interface PdfProcessPayload {
     selectedOcgLayers?: string[];
     selectedWatermarkAnnotIds?: string[];
     selectedTiledTextIds?: string[];
+    selectedTiledTextSamples?: string[];
+    allTiledTextSamples?: string[];
     selectedBackgroundImageIds?: string[];
+    softWatermarkSelectionsByFile?: Record<string, SoftWatermarkFileSelection>;
     hardWatermarkPreset?: HardWatermarkPreset;
     hardWatermarkQuality?: HardWatermarkQuality;
     hardWatermarkOutputFormat?: HardWatermarkOutputFormat;
@@ -490,6 +517,7 @@ interface Window {
       file: string,
       sourcePassword: string,
       page?: number,
+      softWatermarkKeywords?: string[],
     ) => Promise<SoftWatermarkAnalysisResponse>;
     extractNonPrimaryImages: (
       file: string,

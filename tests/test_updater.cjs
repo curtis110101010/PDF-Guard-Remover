@@ -160,12 +160,14 @@ async function runTests() {
       const remainingParts = fs.readdirSync(path.join(userDataDir, "updates")).filter((n) => n.includes(".part"));
       assert.strictEqual(remainingParts.length, 0, "Chunk temp files should be removed after assembly");
 
-      // 5. Launch installer on Windows
+      // 5. Launch silent auto-upgrade installer on Windows
       const installRes = await updater.installDownloadedUpdate();
       assert.strictEqual(installRes.ok, true);
       assert.strictEqual(installRes.action, "launched-installer");
       assert.strictEqual(spawnedArgs.cmd, downloadRes.path);
+      assert.deepStrictEqual(spawnedArgs.args, ["/S", "--updated", "--force-run"]);
       assert.strictEqual(spawnedArgs.opts.detached, true);
+      assert.strictEqual(spawnedArgs.opts.windowsHide, true);
       await new Promise((r) => setTimeout(r, 360));
       assert.strictEqual(quitCalled, true, "Windows update should quit app after launching NSIS installer");
 

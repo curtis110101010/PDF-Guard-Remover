@@ -88,7 +88,6 @@ import {
 import "@mantine/core/styles.css";
 import "@mantine/dropzone/styles.css";
 import "./styles.css";
-import { manualUpdateLinks } from "./update-links";
 import { StartupAnimation } from "./StartupAnimation";
 import { ShinyButton } from "@/components/ui/shiny-button";
 import { PasswordRecoveryModal } from "@/components/PasswordRecoveryModal";
@@ -236,6 +235,22 @@ function fileName(filePath: string) {
   return filePath.split(/[\\/]/).pop() || filePath;
 }
 
+function parseSoftWatermarkKeywords(raw: string): string[] {
+  const parts = (raw || "").split(/[,，;\n\r]+/);
+  const seen = new Set<string>();
+  const keywords: string[] = [];
+  for (const part of parts) {
+    const cleaned = part.trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      keywords.push(cleaned);
+    }
+  }
+  return keywords;
+}
+
 function segmentedTooltipLabel(label: string, description: string) {
   return (
     <Tooltip label={description} withArrow multiline w={300} openDelay={350}>
@@ -356,6 +371,8 @@ function App() {
     }
   };
   const [files, setFiles] = useState<string[]>([]);
+  const filesRef = useRef<string[]>([]);
+  filesRef.current = files;
   const [outputDir, setOutputDir] = useState("");
   const [preserveDirStructure, setPreserveDirStructure] = useState(false);
   const [replaceOriginal, setReplaceOriginal] = useState(false);
@@ -371,8 +388,9 @@ function App() {
   const [convertScreenAnnotations, setConvertScreenAnnotations] = useState(true);
   const [deleteAllSignatures, setDeleteAllSignatures] = useState(false);
   const [removeNonPrimaryImages, setRemoveNonPrimaryImages] = useState(false);
-  const [selectedNonPrimaryImageXrefs, setSelectedNonPrimaryImageXrefs] = useState<number[]>([]);
-  const [selectedNonPrimaryImageHashes, setSelectedNonPrimaryImageHashes] = useState<string[]>([]);
+  const [selectedNonPrimaryImagesByFile, setSelectedNonPrimaryImagesByFile] = useState<
+    Record<string, { xrefs: number[]; hashes: string[] }>
+  >({});
   const [nonPrimaryImagesModalOpened, setNonPrimaryImagesModalOpened] = useState(false);
   const [nonPrimaryImagesList, setNonPrimaryImagesList] = useState<NonPrimaryImageItem[]>([]);
   const [nonPrimaryImagesLoading, setNonPrimaryImagesLoading] = useState(false);
@@ -385,12 +403,19 @@ function App() {
   const [removeWatermarkAnnots, setRemoveWatermarkAnnots] = useState(true);
   const [removeWatermarkTextLayer, setRemoveWatermarkTextLayer] = useState(false);
   const [softWatermarkCustomTargets, setSoftWatermarkCustomTargets] = useState(false);
+  const [softWatermarkKeywords, setSoftWatermarkKeywords] = useState("");
   const [softWatermarkAnalysisTargets, setSoftWatermarkAnalysisTargets] = useState<SoftWatermarkTargetItem[]>([]);
   const [softWatermarkAnalysisLoading, setSoftWatermarkAnalysisLoading] = useState(false);
   const [activeTargetModalKey, setActiveTargetModalKey] = useState<string | null>(null);
   const [tempSelectedTargetItemIds, setTempSelectedTargetItemIds] = useState<string[]>([]);
-  const [selectedTargetItemIds, setSelectedTargetItemIds] = useState<Record<string, string[]>>({});
+  const [selectedTargetItemIdsByFile, setSelectedTargetItemIdsByFile] = useState<
+    Record<string, Record<string, string[]>>
+  >({});
+  const [tiledTextSamplesByFile, setTiledTextSamplesByFile] = useState<
+    Record<string, Record<string, string>>
+  >({});
   const [hardWatermarkPreset, setHardWatermarkPreset] = useState<HardWatermarkPreset>("standard");
+  const [hardWatermarkColorMode, setHardWatermarkColorMode] = useState<HardWatermarkColorMode>("auto");
   const [hardWatermarkQuality, setHardWatermarkQuality] = useState<HardWatermarkQuality>("balanced");
   const [hardWatermarkOutputFormat, setHardWatermarkOutputFormat] = useState<HardWatermarkOutputFormat>("auto");
   const [hardWatermarkBgFill, setHardWatermarkBgFill] = useState<HardWatermarkBgFill>("adaptive");
@@ -578,6 +603,10 @@ function App() {
   const rangeStartRef = useRef<{ x: number; y: number } | null>(null);
   const sourcePasswordsRef = useRef<Record<string, string>>({});
   const startupGuideShownRef = useRef(false);
+  const effectPreviewReqIdRef = useRef(0);
+  const softWatermarkAnalysisReqIdRef = useRef(0);
+  const lastAnalyzedSoftWatermarkKeyRef = useRef("");
+  const nonPrimaryTargetFileRef = useRef("");
   const [importFeedback, setImportFeedback] = useState<{ message: string; type: "success" | "info" | "warning" } | null>(null);
   const importFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [exportingSingleFile, setExportingSingleFile] = useState(false);
@@ -678,7 +707,15 @@ function App() {
           ? "已开启仅 AI 修复模式，请先打开手动涂抹画板涂抹水印区域，或开启「与色阶差去除模式并用」"
           : ""
     : "";
-  const canRun = files.length > 0 && selectedModes.length > 0 && (replaceOriginal || outputDir.length > 0) && licenseAllowsRun && !aiGuardError;
+  const isHardWatermarkLevelsActive = !hardWatermarkAiEnabled || hardWatermarkLevelsEnabled;
+  const manualColorGuardError =
+    selectedModes.includes("hardWatermark") &&
+    isHardWatermarkLevelsActive &&
+    hardWatermarkColorMode === "manual" &&
+    pickedWatermarkColors.length === 0
+      ? "已选择「手动框选」模式，请先点击「框选水印并分析色阶」提取水印颜色，或切换为「自动（浅灰水印）」"
+      : "";
+  const canRun = files.length > 0 && selectedModes.length > 0 && (replaceOriginal || outputDir.length > 0) && licenseAllowsRun && !aiGuardError && !manualColorGuardError;
   const currentPageColorSelections = colorAnalysisSelections.filter(
     (selection) => selection.file === previewFile && selection.page === previewPage,
   );
@@ -692,7 +729,9 @@ function App() {
       ? "还差一步：请选择输出目录"
       : aiGuardError
         ? aiGuardError
-        : !licenseAllowsRun
+        : manualColorGuardError
+          ? manualColorGuardError
+          : !licenseAllowsRun
           ? trialRemaining > 0
             ? `未激活版本支持试用导出 ${trialRemaining} 个文件，当前任务包含 ${files.length} 个文件，请减少文件数量或先激活软件`
             : "未激活版本的试用导出额度已用完（支持试用导出 1 次），导出保存文件需先激活软件"
@@ -730,8 +769,14 @@ function App() {
       if (typeof cfg.deleteAllSignatures === "boolean") {
         setDeleteAllSignatures(cfg.deleteAllSignatures);
       }
+      if (typeof cfg.softWatermarkKeywords === "string") {
+        setSoftWatermarkKeywords(cfg.softWatermarkKeywords);
+      }
       if (cfg.hardWatermarkPreset && ["light", "standard", "strong"].includes(cfg.hardWatermarkPreset)) {
         setHardWatermarkPreset(cfg.hardWatermarkPreset);
+      }
+      if (cfg.hardWatermarkColorMode && ["auto", "manual"].includes(cfg.hardWatermarkColorMode)) {
+        setHardWatermarkColorMode(cfg.hardWatermarkColorMode);
       }
       if (cfg.hardWatermarkQuality && ["balanced", "high"].includes(cfg.hardWatermarkQuality)) {
         setHardWatermarkQuality(cfg.hardWatermarkQuality);
@@ -788,7 +833,9 @@ function App() {
       void pdfTool.saveConfig?.({
         outputDir,
         deleteAllSignatures,
+        softWatermarkKeywords,
         hardWatermarkPreset,
+        hardWatermarkColorMode,
         hardWatermarkQuality,
         hardWatermarkOutputFormat,
         hardWatermarkBgFill,
@@ -807,7 +854,9 @@ function App() {
     configLoaded,
     outputDir,
     deleteAllSignatures,
+    softWatermarkKeywords,
     hardWatermarkPreset,
+    hardWatermarkColorMode,
     hardWatermarkQuality,
     hardWatermarkOutputFormat,
     hardWatermarkBgFill,
@@ -921,6 +970,10 @@ function App() {
     };
   }, []);
   const checkUpdateMetadata = async () => {
+    if (updateDownloadState.status === "downloading" || updateDownloadState.status === "checking" || installingUpdate) {
+      setChangelogOpened(true);
+      return;
+    }
     if (checkingUpdate) return;
     setCheckingUpdate(true);
     const response: UpdateMetadataResponse = await pdfTool
@@ -938,12 +991,27 @@ function App() {
           speedMBs: 0,
           downloadedPath: response.downloadedPath,
         });
+      } else {
+        setUpdateDownloadState({
+          status: "idle",
+          percent: 0,
+          downloadedBytes: 0,
+          totalBytes: response.packageInfo?.size || 0,
+          speedMBs: 0,
+        });
       }
-      setUpdateCheckResult({
-        color: "teal",
-        message: response.updateAvailable ? `发现新版本 v${response.version}` : `已是最新版本 v${appInfo.version || response.version}`,
-      });
-      setChangelogOpened(true);
+      if (response.updateAvailable) {
+        setUpdateCheckResult({
+          color: "teal",
+          message: `发现新版本 v${response.version}`,
+        });
+        setChangelogOpened(true);
+      } else {
+        setUpdateCheckResult({
+          color: "teal",
+          message: `已是最新版本 v${appInfo.version || response.version}`,
+        });
+      }
     } else {
       setUpdateCheckResult({ color: "red", message: response.message || "暂时无法获取更新信息" });
     }
@@ -955,8 +1023,50 @@ function App() {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   };
 
-  const startUpdateDownload = async () => {
-    if (updateDownloadState.status === "downloading" || updateDownloadState.status === "checking") return;
+  const installDownloadedUpdate = async () => {
+    if (installingUpdate) return;
+    setInstallingUpdate(true);
+    const result: Awaited<ReturnType<Window["pdfTool"]["installUpdate"]>> = await pdfTool
+      .installUpdate()
+      .catch(() => ({ ok: false, message: "启动自动升级失败，请定位安装包手动安装" }));
+    if (!result.ok) {
+      setInstallingUpdate(false);
+      setUpdateDownloadState((prev) => ({
+        ...prev,
+        status: "error",
+        message: result.message || "启动自动升级失败",
+      }));
+      setChangelogOpened(true);
+      return;
+    }
+    if (result.action === "launched-installer") {
+      setUpdateDownloadState((prev) => ({
+        ...prev,
+        status: "downloaded",
+        message: result.message || "正在自动静默安装更新并重启应用...",
+      }));
+      return;
+    }
+    setInstallingUpdate(false);
+    if (result.action === "opened-dmg" || result.action === "revealed-file") {
+      setUpdateDownloadState((prev) => ({
+        ...prev,
+        message: result.message || "",
+      }));
+      setChangelogOpened(true);
+    }
+  };
+
+  const startUpdateDownload = async (autoInstall = true) => {
+    if (updateDownloadState.status === "downloading" || updateDownloadState.status === "checking" || installingUpdate) {
+      setChangelogOpened(true);
+      return;
+    }
+    if (updateDownloadState.status === "downloaded" && autoInstall) {
+      setChangelogOpened(true);
+      await installDownloadedUpdate();
+      return;
+    }
     setChangelogOpened(true);
     setUpdateBannerDismissed(false);
     setUpdateDownloadState({
@@ -975,9 +1085,13 @@ function App() {
         ...prev,
         status: "downloaded",
         percent: 100,
+        downloadedBytes: prev.totalBytes || updateInfo?.packageInfo?.size || prev.downloadedBytes,
         downloadedPath: result.path || prev.downloadedPath || "",
-        message: "",
+        message: autoInstall ? "安装包下载并校验完成，正在自动安装升级..." : "",
       }));
+      if (autoInstall) {
+        await installDownloadedUpdate();
+      }
     } else if (result.canceled) {
       setUpdateDownloadState((prev) => ({
         ...prev,
@@ -990,38 +1104,13 @@ function App() {
         ...prev,
         status: "error",
         speedMBs: 0,
-        message: result.message || "安装包下载失败，请检查网络或使用手动下载",
+        message: result.message || "安装包下载失败，请检查网络后重试",
       }));
     }
   };
 
   const cancelUpdateDownload = async () => {
     await pdfTool.cancelUpdateDownload?.().catch(() => undefined);
-  };
-
-  const installDownloadedUpdate = async () => {
-    if (installingUpdate) return;
-    setInstallingUpdate(true);
-    const result: Awaited<ReturnType<Window["pdfTool"]["installUpdate"]>> = await pdfTool
-      .installUpdate()
-      .catch(() => ({ ok: false, message: "启动安装程序失败，请定位安装包手动安装" }));
-    setInstallingUpdate(false);
-    if (!result.ok) {
-      setUpdateDownloadState((prev) => ({
-        ...prev,
-        status: "error",
-        message: result.message || "启动安装程序失败",
-      }));
-      setChangelogOpened(true);
-      return;
-    }
-    if (result.action === "opened-dmg" || result.action === "revealed-file") {
-      setUpdateDownloadState((prev) => ({
-        ...prev,
-        message: result.message || "",
-      }));
-      setChangelogOpened(true);
-    }
   };
 
   const openAnnouncement = async () => {
@@ -1119,8 +1208,20 @@ function App() {
     setActivating(false);
   };
 
+  const resetSoftWatermarkTargetsToDefault = useCallback(() => {
+    setRemoveTiledText(true);
+    setRemoveBackgroundImages(true);
+    setRemoveOcgLayers(true);
+    setRemoveFooterImages(true);
+    setRemoveWatermarkAnnots(true);
+    setRemoveWatermarkTextLayer(false);
+    setSoftWatermarkCustomTargets(false);
+  }, []);
+
   const appendFiles = (paths: string[]) => {
-    setFiles((current) => Array.from(new Set([...current, ...paths])));
+    const nextFiles = Array.from(new Set([...filesRef.current, ...paths]));
+    filesRef.current = nextFiles;
+    setFiles(nextFiles);
   };
 
   const addFiles = async (paths: string[], isFolderImport = false) => {
@@ -1135,18 +1236,24 @@ function App() {
       );
       return;
     }
-    const currentSet = new Set(files);
+    const wasEmpty = filesRef.current.length === 0;
+    const currentSet = new Set(filesRef.current);
     const newItems = expanded.filter((item) => !currentSet.has(item));
     if (!newItems.length) {
       showImportFeedback("所选的 PDF 文件已全部存在于任务列表中", "info");
       return;
     }
-    setFiles((current) => Array.from(new Set([...current, ...newItems])));
+    const nextFiles = Array.from(new Set([...filesRef.current, ...newItems]));
+    filesRef.current = nextFiles;
+    setFiles(nextFiles);
+    if (wasEmpty) {
+      resetSoftWatermarkTargetsToDefault();
+    }
     const count = newItems.length;
     showImportFeedback(
       isFolderImport
         ? `成功从文件夹导入 ${count} 个 PDF 文件`
-        : `已添加 ${count} 个 PDF 文件（任务列表共 ${files.length + count} 个）`,
+        : `已添加 ${count} 个 PDF 文件（任务列表共 ${nextFiles.length} 个）`,
       "success",
     );
   };
@@ -1224,10 +1331,16 @@ function App() {
   };
 
   const clearTasks = () => {
+    filesRef.current = [];
     setFiles([]);
+    resetSoftWatermarkTargetsToDefault();
     sourcePasswordsRef.current = {};
     setSourcePasswords({});
     setHardWatermarkSkipPagesByFile({});
+    setSelectedNonPrimaryImagesByFile({});
+    setSelectedTargetItemIdsByFile({});
+    setTiledTextSamplesByFile({});
+    lastAnalyzedSoftWatermarkKeyRef.current = "";
     setHardWatermarkBrushStrokes([]);
     setColorAnalysisSelections([]);
     setPickedWatermarkColors([]);
@@ -1241,7 +1354,12 @@ function App() {
 
   const removeTask = (file: string) => {
     if (busy) return;
-    setFiles((current) => current.filter((item) => item !== file));
+    const nextFiles = filesRef.current.filter((item) => item !== file);
+    filesRef.current = nextFiles;
+    setFiles(nextFiles);
+    if (nextFiles.length === 0) {
+      resetSoftWatermarkTargetsToDefault();
+    }
     setResults((current) => current.filter((item) => item.file !== file));
     setTaskProgress((current) => {
       const next = { ...current };
@@ -1258,6 +1376,27 @@ function App() {
       delete next[file];
       return next;
     });
+    setSelectedNonPrimaryImagesByFile((current) => {
+      if (!(file in current)) return current;
+      const next = { ...current };
+      delete next[file];
+      return next;
+    });
+    setSelectedTargetItemIdsByFile((current) => {
+      if (!(file in current)) return current;
+      const next = { ...current };
+      delete next[file];
+      return next;
+    });
+    setTiledTextSamplesByFile((current) => {
+      if (!(file in current)) return current;
+      const next = { ...current };
+      delete next[file];
+      return next;
+    });
+    if (effectPreviewFile === file) {
+      lastAnalyzedSoftWatermarkKeyRef.current = "";
+    }
     setHardWatermarkBrushStrokes((current) => current.filter((s) => s.file !== file || s.applyAllFiles));
     setColorAnalysisSelections((current) => {
       const next = current.filter((sel) => sel.file !== file);
@@ -2070,6 +2209,93 @@ function App() {
     });
   };
 
+  const activeSoftWatermarkFile = effectPreviewFile || files[0] || "";
+  const currentTargetItemIds = activeSoftWatermarkFile ? (selectedTargetItemIdsByFile[activeSoftWatermarkFile] || {}) : {};
+  const currentNonPrimarySelection = activeSoftWatermarkFile
+    ? (selectedNonPrimaryImagesByFile[activeSoftWatermarkFile] || { xrefs: [], hashes: [] })
+    : { xrefs: [], hashes: [] };
+
+  const buildSoftWatermarkFileSelection = (
+    fileKey: string,
+    isCustom: boolean,
+    ocgEnabled: boolean,
+    nonPrimaryEnabled: boolean,
+  ): SoftWatermarkFileSelection => {
+    const selection: SoftWatermarkFileSelection = {};
+    const targetMap = fileKey ? (selectedTargetItemIdsByFile[fileKey] || {}) : {};
+    const nonPrimary = fileKey ? selectedNonPrimaryImagesByFile[fileKey] : undefined;
+
+    if (nonPrimaryEnabled && nonPrimary) {
+      if (nonPrimary.xrefs && nonPrimary.xrefs.length > 0) {
+        selection.removeImageXrefs = nonPrimary.xrefs;
+      }
+      if (nonPrimary.hashes && nonPrimary.hashes.length > 0) {
+        selection.removeImageHashes = nonPrimary.hashes;
+      }
+    }
+
+    if (!isCustom) {
+      selection.removeArtifacts = true;
+      return selection;
+    }
+
+    if (targetMap["removeFooterImages"]) {
+      const ids = targetMap["removeFooterImages"];
+      if (!ids.includes("removeFooterImages")) {
+        selection.selectedFooterImageXrefs = ids.map(Number).filter((n) => !isNaN(n) && n > 0);
+        selection.selectedEdgeVectorIds = ids.filter((id) => id.startsWith("edge_vector_"));
+      }
+    }
+
+    if (targetMap["removeOcgLayers"]) {
+      const ids = targetMap["removeOcgLayers"];
+      if (!ids.includes("removeOcgLayers")) {
+        selection.selectedOcgLayers = ids.filter((id) => id.startsWith("ocg_")).map((id) => id.slice(4));
+        selection.removeArtifacts = ocgEnabled && ids.includes("artifact_blocks");
+      } else {
+        selection.removeArtifacts = ocgEnabled;
+      }
+    } else {
+      selection.removeArtifacts = ocgEnabled;
+    }
+
+    if (targetMap["removeWatermarkAnnots"]) {
+      const ids = targetMap["removeWatermarkAnnots"];
+      if (!ids.includes("removeWatermarkAnnots")) {
+        selection.selectedWatermarkAnnotIds = ids;
+      }
+    }
+
+    if (targetMap["removeTiledText"]) {
+      const ids = targetMap["removeTiledText"];
+      if (!ids.includes("removeTiledText")) {
+        selection.selectedTiledTextIds = ids;
+        const samplesMap = fileKey ? (tiledTextSamplesByFile[fileKey] || {}) : {};
+        const allSamples = Object.values(samplesMap).filter(Boolean);
+        const hasGenericTextBlock = ids.includes("tiled_text_blocks");
+        const selectedSamples = ids
+          .filter((id) => id.startsWith("tiled_") && id !== "tiled_text_blocks")
+          .map((id) => samplesMap[id])
+          .filter(Boolean);
+        if (!hasGenericTextBlock && selectedSamples.length > 0) {
+          selection.selectedTiledTextSamples = selectedSamples;
+          if (allSamples.length > 0) {
+            selection.allTiledTextSamples = allSamples;
+          }
+        }
+      }
+    }
+
+    if (targetMap["removeBackgroundImages"]) {
+      const ids = targetMap["removeBackgroundImages"];
+      if (!ids.includes("removeBackgroundImages")) {
+        selection.selectedBackgroundImageIds = ids;
+      }
+    }
+
+    return selection;
+  };
+
   const loadEffectPreview = async (
     file: string,
     page: number,
@@ -2081,6 +2307,7 @@ function App() {
       removeFooterImages?: boolean;
       removeWatermarkAnnots?: boolean;
       removeWatermarkTextLayer?: boolean;
+      softWatermarkKeywords?: string[];
       removeNonPrimaryImages?: boolean;
       removeImageXrefs?: number[];
       removeImageHashes?: string[];
@@ -2089,15 +2316,19 @@ function App() {
       selectedOcgLayers?: string[];
       selectedWatermarkAnnotIds?: string[];
       selectedTiledTextIds?: string[];
+      selectedTiledTextSamples?: string[];
+      allTiledTextSamples?: string[];
       selectedBackgroundImageIds?: string[];
       removeArtifacts?: boolean;
       softWatermarkCustomTargets?: boolean;
+      forceReanalyze?: boolean;
       hardWatermarkSkipPagesByFile?: Record<string, number[]>;
       hardWatermarkPreset?: HardWatermarkPreset;
       hardWatermarkBgFill?: HardWatermarkBgFill;
     },
   ) => {
     if (!file) return;
+    const reqId = ++effectPreviewReqIdRef.current;
     setEffectPreviewLoading(true);
     setEffectPreviewError("");
     setEffectPreviewResult(null);
@@ -2109,73 +2340,56 @@ function App() {
       canvas.width = 0;
       canvas.height = 0;
     }
+
+    const pickOverride = <K extends keyof NonNullable<typeof optionsOverride>>(
+      key: K,
+      fallback: NonNullable<typeof optionsOverride>[K],
+    ): NonNullable<typeof optionsOverride>[K] => (
+      optionsOverride && key in optionsOverride ? optionsOverride[key] : fallback
+    );
+
     const isCustom = optionsOverride?.softWatermarkCustomTargets ?? softWatermarkCustomTargets;
+    const effectiveRemoveOcg = optionsOverride?.removeOcgLayers ?? (isCustom ? removeOcgLayers : true);
+    const effectiveRemoveNonPrimary = optionsOverride?.removeNonPrimaryImages ?? removeNonPrimaryImages;
+    const effectiveKeywords = optionsOverride && "softWatermarkKeywords" in optionsOverride
+      ? (optionsOverride.softWatermarkKeywords || [])
+      : parseSoftWatermarkKeywords(softWatermarkKeywords);
+    const fileSelection = buildSoftWatermarkFileSelection(
+      file,
+      isCustom,
+      effectiveRemoveOcg,
+      effectiveRemoveNonPrimary,
+    );
+
     const options = {
       sourcePassword: sourcePasswordForFile(file),
       convertScreenAnnotations,
       deleteAllSignatures: optionsOverride?.deleteAllSignatures ?? deleteAllSignatures,
-      removeNonPrimaryImages: optionsOverride?.removeNonPrimaryImages ?? removeNonPrimaryImages,
-      removeImageXrefs: optionsOverride?.removeImageXrefs ?? (selectedNonPrimaryImageXrefs.length > 0 ? selectedNonPrimaryImageXrefs : undefined),
-      removeImageHashes: optionsOverride?.removeImageHashes ?? (selectedNonPrimaryImageHashes.length > 0 ? selectedNonPrimaryImageHashes : undefined),
+      removeNonPrimaryImages: effectiveRemoveNonPrimary,
+      removeImageXrefs: pickOverride("removeImageXrefs", fileSelection.removeImageXrefs),
+      removeImageHashes: pickOverride("removeImageHashes", fileSelection.removeImageHashes),
       removeTiledText: optionsOverride?.removeTiledText ?? (isCustom ? removeTiledText : true),
       removeBackgroundImages: optionsOverride?.removeBackgroundImages ?? (isCustom ? removeBackgroundImages : true),
-      removeOcgLayers: optionsOverride?.removeOcgLayers ?? (isCustom ? removeOcgLayers : true),
+      removeOcgLayers: effectiveRemoveOcg,
       removeFooterImages: optionsOverride?.removeFooterImages ?? (isCustom ? removeFooterImages : true),
       removeWatermarkAnnots: optionsOverride?.removeWatermarkAnnots ?? (isCustom ? removeWatermarkAnnots : true),
       removeWatermarkTextLayer: optionsOverride?.removeWatermarkTextLayer ?? removeWatermarkTextLayer,
-      selectedFooterImageXrefs: optionsOverride?.selectedFooterImageXrefs ?? (
-        selectedTargetItemIds["removeFooterImages"]
-          ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
-              ? undefined
-              : selectedTargetItemIds["removeFooterImages"].map(Number).filter((n) => !isNaN(n) && n > 0))
-          : undefined
-      ),
-      selectedEdgeVectorIds: optionsOverride?.selectedEdgeVectorIds ?? (
-        selectedTargetItemIds["removeFooterImages"]
-          ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
-              ? undefined
-              : selectedTargetItemIds["removeFooterImages"].filter((id) => id.startsWith("edge_vector_")))
-          : undefined
-      ),
-      selectedOcgLayers: optionsOverride?.selectedOcgLayers ?? (
-        selectedTargetItemIds["removeOcgLayers"]
-          ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers")
-              ? undefined
-              : selectedTargetItemIds["removeOcgLayers"].filter((id) => id.startsWith("ocg_")).map((id) => id.slice(4)))
-          : undefined
-      ),
-      selectedWatermarkAnnotIds: optionsOverride?.selectedWatermarkAnnotIds ?? (
-        selectedTargetItemIds["removeWatermarkAnnots"]
-          ? (selectedTargetItemIds["removeWatermarkAnnots"].includes("removeWatermarkAnnots")
-              ? undefined
-              : selectedTargetItemIds["removeWatermarkAnnots"])
-          : undefined
-      ),
-      selectedTiledTextIds: optionsOverride?.selectedTiledTextIds ?? (
-        selectedTargetItemIds["removeTiledText"]
-          ? (selectedTargetItemIds["removeTiledText"].includes("removeTiledText")
-              ? undefined
-              : selectedTargetItemIds["removeTiledText"])
-          : undefined
-      ),
-      selectedBackgroundImageIds: optionsOverride?.selectedBackgroundImageIds ?? (
-        selectedTargetItemIds["removeBackgroundImages"]
-          ? (selectedTargetItemIds["removeBackgroundImages"].includes("removeBackgroundImages")
-              ? undefined
-              : selectedTargetItemIds["removeBackgroundImages"])
-          : undefined
-      ),
-      removeArtifacts: optionsOverride?.removeArtifacts ?? (
-        selectedTargetItemIds["removeOcgLayers"]
-          ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers") || selectedTargetItemIds["removeOcgLayers"].includes("artifact_blocks"))
-          : true
-      ),
+      softWatermarkKeywords: effectiveKeywords.length > 0 ? effectiveKeywords : undefined,
+      selectedFooterImageXrefs: pickOverride("selectedFooterImageXrefs", fileSelection.selectedFooterImageXrefs),
+      selectedEdgeVectorIds: pickOverride("selectedEdgeVectorIds", fileSelection.selectedEdgeVectorIds),
+      selectedOcgLayers: pickOverride("selectedOcgLayers", fileSelection.selectedOcgLayers),
+      selectedWatermarkAnnotIds: pickOverride("selectedWatermarkAnnotIds", fileSelection.selectedWatermarkAnnotIds),
+      selectedTiledTextIds: pickOverride("selectedTiledTextIds", fileSelection.selectedTiledTextIds),
+      selectedTiledTextSamples: pickOverride("selectedTiledTextSamples", fileSelection.selectedTiledTextSamples),
+      allTiledTextSamples: pickOverride("allTiledTextSamples", fileSelection.allTiledTextSamples),
+      selectedBackgroundImageIds: pickOverride("selectedBackgroundImageIds", fileSelection.selectedBackgroundImageIds),
+      removeArtifacts: pickOverride("removeArtifacts", fileSelection.removeArtifacts ?? effectiveRemoveOcg),
       hardWatermarkPreset: optionsOverride?.hardWatermarkPreset ?? hardWatermarkPreset,
       hardWatermarkQuality,
       hardWatermarkOutputFormat,
       hardWatermarkBgFill: optionsOverride?.hardWatermarkBgFill ?? hardWatermarkBgFill,
       hardWatermarkProtectDarkText,
-      hardWatermarkColors: pickedWatermarkColors,
+      hardWatermarkColors: hardWatermarkColorMode === "manual" ? pickedWatermarkColors : [],
       hardWatermarkColorTolerance: pickedColorTolerance,
       hardWatermarkAiEnabled,
       hardWatermarkAiMode,
@@ -2190,18 +2404,40 @@ function App() {
       footerRange: footerRange || undefined,
     };
 
-    if (selectedModes.includes("watermark")) {
+    const analysisCacheKey = `${file}::${page}::${effectiveKeywords.join("|")}`;
+    if (selectedModes.includes("watermark") && (optionsOverride?.forceReanalyze || lastAnalyzedSoftWatermarkKeyRef.current !== analysisCacheKey)) {
+      const analysisReqId = ++softWatermarkAnalysisReqIdRef.current;
       setSoftWatermarkAnalysisLoading(true);
-      void pdfTool.analyzeSoftWatermarkTargets(file, sourcePasswordForFile(file), page)
+      void pdfTool.analyzeSoftWatermarkTargets(file, sourcePasswordForFile(file), page, effectiveKeywords)
         .then((res) => {
+          if (analysisReqId !== softWatermarkAnalysisReqIdRef.current) return;
           if (res.ok && res.targets) {
+            lastAnalyzedSoftWatermarkKeyRef.current = analysisCacheKey;
             setSoftWatermarkAnalysisTargets(res.targets);
+            const tiledTarget = res.targets.find((t) => t.key === "removeTiledText");
+            const samplesForFile: Record<string, string> = {};
+            for (const item of tiledTarget?.items || []) {
+              if (item.id && item.id.startsWith("tiled_") && item.id !== "tiled_text_blocks" && item.text) {
+                samplesForFile[item.id] = item.text;
+              }
+            }
+            setTiledTextSamplesByFile((prev) => ({
+              ...prev,
+              [file]: samplesForFile,
+            }));
           } else {
             setSoftWatermarkAnalysisTargets([]);
           }
         })
-        .catch(() => setSoftWatermarkAnalysisTargets([]))
-        .finally(() => setSoftWatermarkAnalysisLoading(false));
+        .catch(() => {
+          if (analysisReqId !== softWatermarkAnalysisReqIdRef.current) return;
+          setSoftWatermarkAnalysisTargets([]);
+        })
+        .finally(() => {
+          if (analysisReqId === softWatermarkAnalysisReqIdRef.current) {
+            setSoftWatermarkAnalysisLoading(false);
+          }
+        });
     }
 
     try {
@@ -2219,6 +2455,8 @@ function App() {
           (): PdfPreviewEffectResponse => ({ ok: false, error: "无法生成效果预览" }),
         ),
       ]);
+
+      if (reqId !== effectPreviewReqIdRef.current) return;
 
       if (origRes.ok) {
         setEffectPreviewOriginal(origRes);
@@ -2238,15 +2476,19 @@ function App() {
         setEffectPreviewError(effectRes.error || "无法生成效果预览");
       }
     } catch (err: any) {
+      if (reqId !== effectPreviewReqIdRef.current) return;
       setEffectPreviewError(err?.message || "无法生成效果预览");
     } finally {
-      setEffectPreviewLoading(false);
+      if (reqId === effectPreviewReqIdRef.current) {
+        setEffectPreviewLoading(false);
+      }
     }
   };
 
   const openEffectPreview = () => {
     const file = effectPreviewFile && files.includes(effectPreviewFile) ? effectPreviewFile : files[0];
     if (!file) return;
+    lastAnalyzedSoftWatermarkKeyRef.current = "";
     setEffectPreviewFile(file);
     setEffectPreviewTab("effect");
     setEffectPreviewResult(null);
@@ -2260,11 +2502,12 @@ function App() {
       canvas.height = 0;
     }
     setEffectPreviewOpened(true);
-    void loadEffectPreview(file, 0);
+    void loadEffectPreview(file, 0, { forceReanalyze: true });
   };
 
   const openEffectPreviewForFile = (file: string) => {
     if (!file) return;
+    lastAnalyzedSoftWatermarkKeyRef.current = "";
     setEffectPreviewFile(file);
     setEffectPreviewTab("effect");
     setEffectPreviewResult(null);
@@ -2278,11 +2521,12 @@ function App() {
       canvas.height = 0;
     }
     setEffectPreviewOpened(true);
-    void loadEffectPreview(file, 0);
+    void loadEffectPreview(file, 0, { forceReanalyze: true });
   };
 
   const changeEffectPreviewFile = (file: string | null) => {
     if (!file) return;
+    lastAnalyzedSoftWatermarkKeyRef.current = "";
     setEffectPreviewFile(file);
     setEffectPreviewPage(0);
     setEffectPreviewPageInput("1");
@@ -2297,7 +2541,7 @@ function App() {
       canvas.width = 0;
       canvas.height = 0;
     }
-    void loadEffectPreview(file, 0);
+    void loadEffectPreview(file, 0, { forceReanalyze: true });
   };
 
   useEffect(() => {
@@ -2367,6 +2611,7 @@ function App() {
   const openNonPrimaryImagesModal = async (fileToUse?: string, pageToUse?: number) => {
     const targetFile = fileToUse || effectPreviewFile || files[0];
     if (!targetFile) return;
+    nonPrimaryTargetFileRef.current = targetFile;
     const targetPage = pageToUse ?? effectPreviewPage ?? 0;
     setNonPrimaryImagesModalOpened(true);
     setNonPrimaryImagesLoading(true);
@@ -2380,8 +2625,9 @@ function App() {
       );
       if (res.ok && res.images) {
         setNonPrimaryImagesList(res.images);
-        if (selectedNonPrimaryImageXrefs.length > 0) {
-          const validXrefs = selectedNonPrimaryImageXrefs.filter((x) =>
+        const existingXrefs = selectedNonPrimaryImagesByFile[targetFile]?.xrefs || [];
+        if (existingXrefs.length > 0) {
+          const validXrefs = existingXrefs.filter((x) =>
             res.images!.some((img) => img.xref === x),
           );
           setTempSelectedXrefs(validXrefs.length > 0 ? validXrefs : res.images.map((i) => i.xref));
@@ -2410,12 +2656,17 @@ function App() {
   };
 
   const applyNonPrimaryImagesSelection = () => {
-    setSelectedNonPrimaryImageXrefs(tempSelectedXrefs);
+    const targetFile = nonPrimaryTargetFileRef.current || effectPreviewFile || files[0] || "";
     const hashes = nonPrimaryImagesList
       .filter((i) => tempSelectedXrefs.includes(i.xref))
       .map((i) => i.hash)
       .filter(Boolean);
-    setSelectedNonPrimaryImageHashes(hashes);
+    if (targetFile) {
+      setSelectedNonPrimaryImagesByFile((prev) => ({
+        ...prev,
+        [targetFile]: { xrefs: tempSelectedXrefs, hashes },
+      }));
+    }
     const willRemove = tempSelectedXrefs.length > 0;
     setRemoveNonPrimaryImages(willRemove);
     setNonPrimaryImagesModalOpened(false);
@@ -2456,11 +2707,12 @@ function App() {
 
   const openTargetModal = (key: string) => {
     if (!isTargetDetected(key)) return;
+    const targetFile = effectPreviewFile || files[0] || "";
     const target = getTargetItem(key);
     if (!target) return;
     const items = getTargetItems(target);
     if (items.length === 0) return;
-    const existing = selectedTargetItemIds[key];
+    const existing = targetFile ? selectedTargetItemIdsByFile[targetFile]?.[key] : undefined;
     if (existing && existing.length > 0) {
       const validIds = existing.filter((id) => items.some((it) => it.id === id));
       setTempSelectedTargetItemIds(validIds.length > 0 ? validIds : items.map((it) => it.id));
@@ -2473,15 +2725,21 @@ function App() {
   const applyTargetModalSelection = () => {
     if (!activeTargetModalKey) return;
     const key = activeTargetModalKey;
+    const targetFile = effectPreviewFile || files[0] || "";
     const target = getTargetItem(key);
     const items = getTargetItems(target);
     const selectedIds = tempSelectedTargetItemIds;
     const isEnabled = selectedIds.length > 0;
 
-    setSelectedTargetItemIds((prev) => ({
-      ...prev,
-      [key]: selectedIds,
-    }));
+    if (targetFile) {
+      setSelectedTargetItemIdsByFile((prev) => ({
+        ...prev,
+        [targetFile]: {
+          ...(prev[targetFile] || {}),
+          [key]: selectedIds,
+        },
+      }));
+    }
 
     if (key === "removeTiledText") {
       setRemoveTiledText(isEnabled);
@@ -2501,6 +2759,27 @@ function App() {
     if (key === "removeTiledText") {
       override.removeTiledText = isEnabled;
       override.selectedTiledTextIds = selectedIds.includes(key) ? undefined : selectedIds;
+      if (!selectedIds.includes(key)) {
+        const samplesMap = targetFile ? (tiledTextSamplesByFile[targetFile] || {}) : {};
+        const allSamples = items
+          .filter((i) => i.id.startsWith("tiled_") && i.id !== "tiled_text_blocks" && i.text)
+          .map((i) => i.text!);
+        const hasGenericTextBlock = selectedIds.includes("tiled_text_blocks");
+        const selectedSamples = selectedIds
+          .filter((id) => id.startsWith("tiled_") && id !== "tiled_text_blocks")
+          .map((id) => samplesMap[id] || items.find((it) => it.id === id)?.text || "")
+          .filter(Boolean);
+        if (!hasGenericTextBlock && selectedSamples.length > 0) {
+          override.selectedTiledTextSamples = selectedSamples;
+          override.allTiledTextSamples = allSamples.length > 0 ? allSamples : selectedSamples;
+        } else {
+          override.selectedTiledTextSamples = undefined;
+          override.allTiledTextSamples = undefined;
+        }
+      } else {
+        override.selectedTiledTextSamples = undefined;
+        override.allTiledTextSamples = undefined;
+      }
     } else if (key === "removeBackgroundImages") {
       override.removeBackgroundImages = isEnabled;
       override.selectedBackgroundImageIds = selectedIds.includes(key) ? undefined : selectedIds;
@@ -2509,16 +2788,16 @@ function App() {
       const ocgNames = items
         .filter((i) => selectedIds.includes(i.id) && i.name && i.type === "OCG 隐藏图层")
         .map((i) => i.name!);
-      override.selectedOcgLayers = ocgNames.length > 0 ? ocgNames : undefined;
-      override.removeArtifacts = selectedIds.includes("artifact_blocks") || selectedIds.includes(key);
+      override.selectedOcgLayers = selectedIds.includes(key) ? undefined : ocgNames;
+      override.removeArtifacts = isEnabled && (selectedIds.includes("artifact_blocks") || selectedIds.includes(key));
     } else if (key === "removeFooterImages") {
       override.removeFooterImages = isEnabled;
       const xrefs = items
         .filter((i) => selectedIds.includes(i.id) && i.xref != null && i.xref > 0)
         .map((i) => i.xref!);
-      override.selectedFooterImageXrefs = xrefs.length > 0 ? xrefs : undefined;
+      override.selectedFooterImageXrefs = selectedIds.includes(key) ? undefined : xrefs;
       const edgeVectorIds = selectedIds.filter((id) => id.startsWith("edge_vector_"));
-      override.selectedEdgeVectorIds = edgeVectorIds;
+      override.selectedEdgeVectorIds = selectedIds.includes(key) ? undefined : edgeVectorIds;
     } else if (key === "removeWatermarkAnnots") {
       override.removeWatermarkAnnots = isEnabled;
       override.selectedWatermarkAnnotIds = selectedIds.includes(key) ? undefined : selectedIds;
@@ -2863,79 +3142,73 @@ function App() {
     setColorAnalysisStats(null);
   };
 
-  const getProcessOptions = (targetOutputFile?: string) => ({
-    modes: selectedModes,
-    targetOutputFile,
-    sourcePasswords,
-    preserveDirStructure: targetOutputFile ? false : preserveDirStructure,
-    replaceOriginal: targetOutputFile ? false : replaceOriginal,
-    appendSuffix: targetOutputFile ? false : appendSuffix,
-    convertScreenAnnotations,
-    deleteAllSignatures,
-    removeNonPrimaryImages,
-    removeImageXrefs: selectedNonPrimaryImageXrefs.length > 0 ? selectedNonPrimaryImageXrefs : undefined,
-    removeImageHashes: selectedNonPrimaryImageHashes.length > 0 ? selectedNonPrimaryImageHashes : undefined,
-    removeTiledText: softWatermarkCustomTargets ? removeTiledText : true,
-    removeBackgroundImages: softWatermarkCustomTargets ? removeBackgroundImages : true,
-    removeOcgLayers: softWatermarkCustomTargets ? removeOcgLayers : true,
-    removeFooterImages: softWatermarkCustomTargets ? removeFooterImages : true,
-    removeWatermarkAnnots: softWatermarkCustomTargets ? removeWatermarkAnnots : true,
-    removeWatermarkTextLayer,
-    selectedFooterImageXrefs: selectedTargetItemIds["removeFooterImages"]
-      ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
-          ? undefined
-          : selectedTargetItemIds["removeFooterImages"].map(Number).filter((n) => !isNaN(n) && n > 0))
-      : undefined,
-    selectedEdgeVectorIds: selectedTargetItemIds["removeFooterImages"]
-      ? (selectedTargetItemIds["removeFooterImages"].includes("removeFooterImages")
-          ? undefined
-          : selectedTargetItemIds["removeFooterImages"].filter((id) => id.startsWith("edge_vector_")))
-      : undefined,
-    selectedOcgLayers: selectedTargetItemIds["removeOcgLayers"]
-      ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers")
-          ? undefined
-          : selectedTargetItemIds["removeOcgLayers"].filter((id) => id.startsWith("ocg_")).map((id) => id.slice(4)))
-      : undefined,
-    selectedWatermarkAnnotIds: selectedTargetItemIds["removeWatermarkAnnots"]
-      ? (selectedTargetItemIds["removeWatermarkAnnots"].includes("removeWatermarkAnnots")
-          ? undefined
-          : selectedTargetItemIds["removeWatermarkAnnots"])
-      : undefined,
-    selectedTiledTextIds: selectedTargetItemIds["removeTiledText"]
-      ? (selectedTargetItemIds["removeTiledText"].includes("removeTiledText")
-          ? undefined
-          : selectedTargetItemIds["removeTiledText"])
-      : undefined,
-    selectedBackgroundImageIds: selectedTargetItemIds["removeBackgroundImages"]
-      ? (selectedTargetItemIds["removeBackgroundImages"].includes("removeBackgroundImages")
-          ? undefined
-          : selectedTargetItemIds["removeBackgroundImages"])
-      : undefined,
-    removeArtifacts: selectedTargetItemIds["removeOcgLayers"]
-      ? (selectedTargetItemIds["removeOcgLayers"].includes("removeOcgLayers") || selectedTargetItemIds["removeOcgLayers"].includes("artifact_blocks"))
-      : true,
-    hardWatermarkPreset,
-    hardWatermarkQuality,
-    hardWatermarkOutputFormat,
-    hardWatermarkBgFill,
-    hardWatermarkProtectDarkText,
-    hardWatermarkColors: pickedWatermarkColors,
-    hardWatermarkColorTolerance: pickedColorTolerance,
-    hardWatermarkAiEnabled,
-    hardWatermarkAiMode,
-    hardWatermarkLevelsEnabled: hardWatermarkAiEnabled ? hardWatermarkLevelsEnabled : true,
-    hardWatermarkSkipPagesByFile,
-    hardWatermarkBrushStrokes,
-    hardWatermarkBrushScope,
-    lamaModelPath: lamaModelInfo?.path || undefined,
-    clearHeaderText,
-    clearFooterText,
-    headerRange: headerRange || undefined,
-    footerRange: footerRange || undefined,
-  });
+  const getProcessOptions = (targetOutputFile?: string) => {
+    const softWatermarkSelectionsByFile: Record<string, SoftWatermarkFileSelection> = {};
+    if (softWatermarkCustomTargets || removeNonPrimaryImages) {
+      const fileKeys = new Set<string>([
+        ...Object.keys(selectedTargetItemIdsByFile),
+        ...Object.keys(selectedNonPrimaryImagesByFile),
+      ]);
+      for (const fileKey of fileKeys) {
+        if (!fileKey) continue;
+        softWatermarkSelectionsByFile[fileKey] = buildSoftWatermarkFileSelection(
+          fileKey,
+          softWatermarkCustomTargets,
+          removeOcgLayers,
+          removeNonPrimaryImages,
+        );
+      }
+    }
+
+    return {
+      modes: selectedModes,
+      targetOutputFile,
+      sourcePasswords,
+      preserveDirStructure: targetOutputFile ? false : preserveDirStructure,
+      replaceOriginal: targetOutputFile ? false : replaceOriginal,
+      appendSuffix: targetOutputFile ? false : appendSuffix,
+      convertScreenAnnotations,
+      deleteAllSignatures,
+      removeNonPrimaryImages,
+      removeTiledText: softWatermarkCustomTargets ? removeTiledText : true,
+      removeBackgroundImages: softWatermarkCustomTargets ? removeBackgroundImages : true,
+      removeOcgLayers: softWatermarkCustomTargets ? removeOcgLayers : true,
+      removeFooterImages: softWatermarkCustomTargets ? removeFooterImages : true,
+      removeWatermarkAnnots: softWatermarkCustomTargets ? removeWatermarkAnnots : true,
+      removeWatermarkTextLayer,
+      softWatermarkKeywords: (() => {
+        const kws = parseSoftWatermarkKeywords(softWatermarkKeywords);
+        return kws.length > 0 ? kws : undefined;
+      })(),
+      removeArtifacts: softWatermarkCustomTargets ? removeOcgLayers : true,
+      softWatermarkSelectionsByFile: Object.keys(softWatermarkSelectionsByFile).length > 0 ? softWatermarkSelectionsByFile : undefined,
+      hardWatermarkPreset,
+      hardWatermarkQuality,
+      hardWatermarkOutputFormat,
+      hardWatermarkBgFill,
+      hardWatermarkProtectDarkText,
+      hardWatermarkColors: hardWatermarkColorMode === "manual" ? pickedWatermarkColors : [],
+      hardWatermarkColorTolerance: pickedColorTolerance,
+      hardWatermarkAiEnabled,
+      hardWatermarkAiMode,
+      hardWatermarkLevelsEnabled: hardWatermarkAiEnabled ? hardWatermarkLevelsEnabled : true,
+      hardWatermarkSkipPagesByFile,
+      hardWatermarkBrushStrokes,
+      hardWatermarkBrushScope,
+      lamaModelPath: lamaModelInfo?.path || undefined,
+      clearHeaderText,
+      clearFooterText,
+      headerRange: headerRange || undefined,
+      footerRange: footerRange || undefined,
+    };
+  };
 
   const exportSinglePdf = async (file: string) => {
     if (!file || exportingSingleFile || busy) return;
+    if (aiGuardError || manualColorGuardError) {
+      showImportFeedback(aiGuardError || manualColorGuardError, "warning");
+      return;
+    }
     if (!isActivated && trialRemaining <= 0) {
       setActivationOpened(true);
       return;
@@ -3571,7 +3844,19 @@ function App() {
                 if (colorAnalysisSelections.length) void reanalyzeColorSelections(value);
               }}
             />
-            <Text size="xs" c="dimmed" mt={4}>容差越高，抗锯齿边缘清理越完整，但更容易影响相近颜色内容。</Text>
+            <Group justify="space-between" align="center" gap="sm" mt={6} wrap="wrap">
+              <Text size="xs" c="dimmed">容差越高，抗锯齿边缘清理越完整，但更容易影响相近颜色内容。</Text>
+              <Button
+                size="xs"
+                color="teal"
+                onClick={() => {
+                  setColorPickerGuideOpened(false);
+                  setColorPickerOpened(false);
+                }}
+              >
+                完成框选并关闭
+              </Button>
+            </Group>
           </div>
         </Stack>
       </Modal>
@@ -3595,11 +3880,15 @@ function App() {
       </Modal>
       <Modal
         opened={changelogOpened}
-        onClose={() => setChangelogOpened(false)}
+        onClose={() => {
+          if (!installingUpdate) setChangelogOpened(false);
+        }}
+        closeOnClickOutside={updateDownloadState.status !== "downloading" && updateDownloadState.status !== "checking" && !installingUpdate}
+        withCloseButton={!installingUpdate}
         title={
           updateInfo?.updateAvailable
             ? `发现新版本 v${updateInfo.version}`
-            : `更新日志 v${updateInfo?.version || appInfo.version || "0.2.9"}`
+            : `更新日志 v${updateInfo?.version || appInfo.version || "0.3.0"}`
         }
         centered
         size="md"
@@ -3607,7 +3896,7 @@ function App() {
         <Stack gap="sm">
           <Group gap="xs" align="center">
             <Badge size="sm" variant="light" color="gray">
-              当前版本 v{appInfo.version || "0.2.9"}
+              当前版本 v{appInfo.version || "0.3.0"}
             </Badge>
             {updateInfo?.version && (
               <Badge size="sm" variant="light" color={updateInfo.updateAvailable ? "teal" : "gray"}>
@@ -3618,6 +3907,19 @@ function App() {
               <Text size="xs" c="dimmed">发布时间：{updateInfo.publishedAt}</Text>
             )}
           </Group>
+
+          {updateInfo?.updateAvailable
+            && updateDownloadState.status !== "downloading"
+            && updateDownloadState.status !== "checking"
+            && !installingUpdate && (
+              <Alert color="teal" variant="light">
+                <Text size="sm" fw={500}>
+                  {updateDownloadState.status === "downloaded"
+                    ? `新版本 v${updateInfo.version} 安装包已就绪，是否立即升级并重启应用？`
+                    : `检测到新版本 v${updateInfo.version}，是否立即自动下载并升级？`}
+                </Text>
+              </Alert>
+            )}
 
           {updateInfo?.packageInfo && (
             <Paper withBorder p="xs" radius="md">
@@ -3648,8 +3950,8 @@ function App() {
                     {updateDownloadState.status === "checking"
                       ? "正在获取最新安装包信息..."
                       : updateDownloadState.verifying
-                        ? "正在合并并校验安装包完整性..."
-                        : "正在从 GitCode 仓库下载安装包"}
+                        ? "正在合并并校验安装包，校验完成后将自动升级..."
+                        : "正在自动下载更新包，完成后将自动安装升级..."}
                   </Text>
                   <Text size="xs" fw={600} style={{ fontVariantNumeric: "tabular-nums" }}>
                     {updateDownloadState.percent}%
@@ -3674,7 +3976,7 @@ function App() {
           )}
 
           {updateDownloadState.status === "downloaded" && (
-            <Alert color="teal" variant="light" title="新版本安装包已就绪">
+            <Alert color="teal" variant="light" title={installingUpdate ? "正在自动升级" : "新版本安装包已就绪"}>
               <Text size="xs">
                 {updateDownloadState.message || "安装包已下载并通过 SHA-256 完整性校验，点击下方按钮即可安装更新。"}
               </Text>
@@ -3688,16 +3990,23 @@ function App() {
           )}
 
           <Group justify="flex-end" gap="xs" mt="xs">
-            <Button variant="subtle" color="gray" size="sm" onClick={() => setChangelogOpened(false)}>
-              关闭
-            </Button>
             {updateDownloadState.status === "downloading" || updateDownloadState.status === "checking" ? (
-              <Button variant="light" color="red" size="sm" onClick={() => void cancelUpdateDownload()}>
-                取消下载
-              </Button>
+              <>
+                <Button variant="subtle" color="gray" size="sm" onClick={() => setChangelogOpened(false)}>
+                  后台下载
+                </Button>
+                <Button variant="light" color="red" size="sm" onClick={() => void cancelUpdateDownload()}>
+                  取消下载
+                </Button>
+              </>
             ) : updateDownloadState.status === "downloaded" ? (
               <>
-                {updateDownloadState.downloadedPath && (
+                {!installingUpdate && (
+                  <Button variant="subtle" color="gray" size="sm" onClick={() => setChangelogOpened(false)}>
+                    否，暂不升级
+                  </Button>
+                )}
+                {!installingUpdate && updateDownloadState.downloadedPath && (
                   <Button
                     variant="light"
                     color="gray"
@@ -3715,31 +4024,44 @@ function App() {
                   leftSection={<Download size={14} />}
                   onClick={() => void installDownloadedUpdate()}
                 >
-                  {updateInfo?.targetKey?.startsWith("darwin") ? "打开安装包镜像" : "立即安装并重启"}
+                  {installingUpdate
+                    ? "正在自动升级..."
+                    : updateInfo?.targetKey?.startsWith("darwin")
+                      ? "打开安装包镜像"
+                      : "是，立即升级"}
                 </Button>
               </>
             ) : updateInfo?.updateAvailable ? (
-              updateInfo.downloadSupported ? (
-                <Button
-                  color="teal"
-                  size="sm"
-                  leftSection={<DownloadCloud size={14} />}
-                  onClick={() => void startUpdateDownload()}
-                >
-                  {updateDownloadState.status === "error" ? "重试下载更新" : `立即更新 v${updateInfo.version}`}
+              <>
+                <Button variant="subtle" color="gray" size="sm" onClick={() => setChangelogOpened(false)}>
+                  否，暂不升级
                 </Button>
-              ) : (
-                <Button
-                  color="teal"
-                  variant="light"
-                  size="sm"
-                  leftSection={<ExternalLink size={14} />}
-                  onClick={() => void openManualUpdateLink("https://gitcode.com/curtis110101010/pdf-guard-remover-released/releases")}
-                >
-                  前往发行版页面下载
-                </Button>
-              )
-            ) : null}
+                {updateInfo.downloadSupported ? (
+                  <Button
+                    color="teal"
+                    size="sm"
+                    leftSection={<DownloadCloud size={14} />}
+                    onClick={() => void startUpdateDownload(true)}
+                  >
+                    {updateDownloadState.status === "error" ? "重试自动升级" : "是，立即升级"}
+                  </Button>
+                ) : (
+                  <Button
+                    color="teal"
+                    variant="light"
+                    size="sm"
+                    leftSection={<ExternalLink size={14} />}
+                    onClick={() => void openManualUpdateLink("https://gitcode.com/curtis110101010/pdf-guard-remover-released/releases")}
+                  >
+                    前往发行版页面下载
+                  </Button>
+                )}
+              </>
+            ) : (
+              <Button variant="subtle" color="gray" size="sm" onClick={() => setChangelogOpened(false)}>
+                关闭
+              </Button>
+            )}
           </Group>
         </Stack>
       </Modal>
@@ -3834,7 +4156,7 @@ function App() {
         centered
         classNames={{
           content: "watermark-color-picker-modal",
-          body: "watermark-color-picker-modal-body",
+          body: "watermark-color-picker-modal-body effect-preview-modal-body",
         }}
       >
         <Stack gap="sm" className="effect-preview-layout">
@@ -4005,7 +4327,9 @@ function App() {
             </Alert>
           )}
 
-          {selectedModes.includes("watermark") && (
+          {selectedModes.includes("watermark") && (() => {
+            const detectedTargetsCount = softWatermarkAnalysisTargets.filter((t) => t.detected).length;
+            return (
             <Paper withBorder p="xs" radius="md" style={{ background: "rgba(255, 255, 255, 0.03)" }}>
               <Stack gap={6}>
                 <Group justify="space-between" align="center" wrap="wrap">
@@ -4016,9 +4340,9 @@ function App() {
                         <Loader size={12} />
                         <Text size="xs" c="dimmed">正在分析本页水印目标...</Text>
                       </Group>
-                    ) : softWatermarkAnalysisTargets.length > 0 ? (
+                    ) : detectedTargetsCount > 0 ? (
                       <Badge size="xs" color="teal" variant="light">
-                        已检测到 {softWatermarkAnalysisTargets.length} 项疑似目标
+                        已检测到 {detectedTargetsCount} 项疑似目标
                       </Badge>
                     ) : (
                       <Badge size="xs" color="gray" variant="light">
@@ -4034,18 +4358,31 @@ function App() {
                         const isCustom = val === "custom";
                         setSoftWatermarkCustomTargets(isCustom);
                         if (isCustom) {
-                          const hasTiled = isTargetDetected("removeTiledText");
-                          const hasBg = isTargetDetected("removeBackgroundImages");
-                          const hasOcg = isTargetDetected("removeOcgLayers");
-                          const hasFooter = isTargetDetected("removeFooterImages");
-                          const hasAnnots = isTargetDetected("removeWatermarkAnnots");
-                          setRemoveTiledText(hasTiled);
-                          setRemoveBackgroundImages(hasBg);
-                          setRemoveOcgLayers(hasOcg);
-                          setRemoveFooterImages(hasFooter);
-                          setRemoveWatermarkAnnots(hasAnnots);
+                          void loadEffectPreview(effectPreviewFile, effectPreviewPage, {
+                            softWatermarkCustomTargets: true,
+                            removeTiledText,
+                            removeBackgroundImages,
+                            removeOcgLayers,
+                            removeFooterImages,
+                            removeWatermarkAnnots,
+                            removeArtifacts: removeOcgLayers,
+                          });
+                        } else {
+                          setRemoveTiledText(true);
+                          setRemoveBackgroundImages(true);
+                          setRemoveOcgLayers(true);
+                          setRemoveFooterImages(true);
+                          setRemoveWatermarkAnnots(true);
+                          void loadEffectPreview(effectPreviewFile, effectPreviewPage, {
+                            softWatermarkCustomTargets: false,
+                            removeTiledText: true,
+                            removeBackgroundImages: true,
+                            removeOcgLayers: true,
+                            removeFooterImages: true,
+                            removeWatermarkAnnots: true,
+                            removeArtifacts: true,
+                          });
                         }
-                        void loadEffectPreview(effectPreviewFile, effectPreviewPage, { softWatermarkCustomTargets: isCustom });
                       }}
                       data={[
                         { label: "智能全自动", value: "auto" },
@@ -4079,7 +4416,7 @@ function App() {
                     const target = getTargetItem(key);
                     const items = getTargetItems(target);
                     const totalCount = items.length || target?.count || 0;
-                    const currentSelected = selectedTargetItemIds[key] ?? items.map((i) => i.id);
+                    const currentSelected = currentTargetItemIds[key] ?? items.map((i) => i.id);
                     const selectedCount = currentSelected.length;
                     const checked = softWatermarkCustomTargets ? (detected && removeTiledText) : true;
 
@@ -4128,7 +4465,7 @@ function App() {
                     const target = getTargetItem(key);
                     const items = getTargetItems(target);
                     const totalCount = items.length || target?.count || 0;
-                    const currentSelected = selectedTargetItemIds[key] ?? items.map((i) => i.id);
+                    const currentSelected = currentTargetItemIds[key] ?? items.map((i) => i.id);
                     const selectedCount = currentSelected.length;
                     const checked = softWatermarkCustomTargets ? (detected && removeBackgroundImages) : true;
 
@@ -4177,7 +4514,7 @@ function App() {
                     const target = getTargetItem(key);
                     const items = getTargetItems(target);
                     const totalCount = items.length || target?.count || 0;
-                    const currentSelected = selectedTargetItemIds[key] ?? items.map((i) => i.id);
+                    const currentSelected = currentTargetItemIds[key] ?? items.map((i) => i.id);
                     const selectedCount = currentSelected.length;
                     const checked = softWatermarkCustomTargets ? (detected && removeOcgLayers) : true;
 
@@ -4195,7 +4532,10 @@ function App() {
                             if (nextChecked) {
                               openTargetModal(key);
                             } else {
-                              void loadEffectPreview(effectPreviewFile, effectPreviewPage, { removeOcgLayers: false });
+                              void loadEffectPreview(effectPreviewFile, effectPreviewPage, {
+                                removeOcgLayers: false,
+                                removeArtifacts: false,
+                              });
                             }
                           }}
                         />
@@ -4226,7 +4566,7 @@ function App() {
                     const target = getTargetItem(key);
                     const items = getTargetItems(target);
                     const totalCount = items.length || target?.count || 0;
-                    const currentSelected = selectedTargetItemIds[key] ?? items.map((i) => i.id);
+                    const currentSelected = currentTargetItemIds[key] ?? items.map((i) => i.id);
                     const selectedCount = currentSelected.length;
                     const checked = softWatermarkCustomTargets ? (detected && removeFooterImages) : true;
 
@@ -4275,7 +4615,7 @@ function App() {
                     const target = getTargetItem(key);
                     const items = getTargetItems(target);
                     const totalCount = items.length || target?.count || 0;
-                    const currentSelected = selectedTargetItemIds[key] ?? items.map((i) => i.id);
+                    const currentSelected = currentTargetItemIds[key] ?? items.map((i) => i.id);
                     const selectedCount = currentSelected.length;
                     const checked = softWatermarkCustomTargets ? (detected && removeWatermarkAnnots) : true;
 
@@ -4402,8 +4742,8 @@ function App() {
                             leftSection={<Images size={12} />}
                             onClick={() => void openNonPrimaryImagesModal()}
                           >
-                            {selectedNonPrimaryImageXrefs.length > 0
-                              ? `已选去除 ${selectedNonPrimaryImageXrefs.length} 张 [点击修改]`
+                            {currentNonPrimarySelection.xrefs.length > 0
+                              ? `已选去除 ${currentNonPrimarySelection.xrefs.length} 张 [点击修改]`
                               : "点击选择图片"}
                           </Button>
                         ) : null}
@@ -4411,15 +4751,51 @@ function App() {
                     );
                   })()}
                 </Group>
+
+                <Group gap={6} align="flex-end" mt={4}>
+                  <TextInput
+                    size="xs"
+                    style={{ flex: 1 }}
+                    label="自定义水印关键词（可选）"
+                    placeholder="多个词用逗号分隔，输入后按回车或点击应用刷新预览"
+                    value={softWatermarkKeywords}
+                    onChange={(e) => setSoftWatermarkKeywords(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        const kws = parseSoftWatermarkKeywords(e.currentTarget.value);
+                        void loadEffectPreview(effectPreviewFile, effectPreviewPage, {
+                          softWatermarkKeywords: kws,
+                          forceReanalyze: true,
+                        });
+                      }
+                    }}
+                  />
+                  <Button
+                    size="xs"
+                    variant="light"
+                    color="cyan"
+                    onClick={() => {
+                      const kws = parseSoftWatermarkKeywords(softWatermarkKeywords);
+                      void loadEffectPreview(effectPreviewFile, effectPreviewPage, {
+                        softWatermarkKeywords: kws,
+                        forceReanalyze: true,
+                      });
+                    }}
+                  >
+                    应用关键词
+                  </Button>
+                </Group>
               </Stack>
             </Paper>
-          )}
+            );
+          })()}
 
           {selectedModes.includes("hardWatermark") && (() => {
             const currentSkipPages = effectPreviewFile ? (hardWatermarkSkipPagesByFile[effectPreviewFile] || []) : [];
             const currentOneBased = effectPreviewPage + 1;
             const isCurrentSkipped = currentSkipPages.includes(currentOneBased);
-            const levelsDisabledInPreview = pickedWatermarkColors.length > 0 || (hardWatermarkAiEnabled && !hardWatermarkLevelsEnabled);
+            const levelsDisabledInPreview = hardWatermarkColorMode === "manual" || (hardWatermarkAiEnabled && !hardWatermarkLevelsEnabled);
             return (
               <Paper withBorder p="xs" radius="md" style={{ background: "rgba(253, 126, 20, 0.06)", borderColor: "rgba(253, 126, 20, 0.25)" }}>
                 <Stack gap={6}>
@@ -5600,30 +5976,17 @@ function App() {
                 {updateInfo?.updateAvailable ? `发现 v${updateInfo.version}` : "检查更新"}
               </Button>
               {updateCheckResult && (
-                <Badge size="sm" variant="light" color={updateCheckResult.color}>
+                <Badge
+                  size="sm"
+                  variant="light"
+                  color={updateCheckResult.color}
+                  style={updateCheckResult.color === "teal" ? { cursor: "pointer" } : undefined}
+                  title={updateCheckResult.color === "teal" ? "点击查看更新详情" : undefined}
+                  onClick={updateCheckResult.color === "teal" ? () => setChangelogOpened(true) : undefined}
+                >
                   {updateCheckResult.message}
                 </Badge>
               )}
-              <Menu shadow="md" width={150} position="bottom-end">
-                <Menu.Target>
-                  <Button
-                    size="xs"
-                    variant="subtle"
-                    color="gray"
-                    leftSection={<DownloadCloud size={14} />}
-                    rightSection={<ChevronDown size={13} />}
-                  >
-                    更新下载
-                  </Button>
-                </Menu.Target>
-                <Menu.Dropdown>
-                  {manualUpdateLinks.map((link) => (
-                    <Menu.Item key={link.id} leftSection={<DownloadCloud size={14} />} onClick={() => openManualUpdateLink(link.url)}>
-                      {link.label}
-                    </Menu.Item>
-                  ))}
-                </Menu.Dropdown>
-              </Menu>
               <Button
                 size="xs"
                 variant="subtle"
@@ -5708,14 +6071,14 @@ function App() {
                 <Group justify="space-between" align="center" gap="sm" wrap="wrap">
                   <div>
                     <Text size="sm" fw={600}>
-                      发现新版本 v{updateInfo.version}（当前 v{appInfo.version || "0.2.9"}）
+                      发现新版本 v{updateInfo.version}（当前 v{appInfo.version || "0.3.0"}）
                     </Text>
                     <Text size="xs" c="dimmed" style={{ fontVariantNumeric: "tabular-nums" }}>
                       {updateDownloadState.status === "downloading"
                         ? `正在下载更新：${updateDownloadState.percent}%（${formatMegabytes(updateDownloadState.downloadedBytes)} / ${formatMegabytes(updateDownloadState.totalBytes)}）`
                         : updateDownloadState.status === "downloaded"
                           ? "安装包已下载并校验完成，可直接安装更新。"
-                          : updateInfo.releaseNotes?.[0] || "点击「立即更新」从 GitCode 仓库自动下载最新安装包。"}
+                          : updateInfo.releaseNotes?.[0] || "点击「立即升级」自动下载并完成安装更新。"}
                     </Text>
                   </div>
                   <Group gap="xs">
@@ -5729,12 +6092,16 @@ function App() {
                         loading={installingUpdate}
                         onClick={() => void installDownloadedUpdate()}
                       >
-                        {updateInfo.targetKey?.startsWith("darwin") ? "打开安装包镜像" : "立即安装并重启"}
+                        {installingUpdate
+                          ? "正在自动升级..."
+                          : updateInfo.targetKey?.startsWith("darwin")
+                            ? "打开安装包镜像"
+                            : "立即升级并重启"}
                       </Button>
                     ) : updateDownloadState.status !== "downloading" && updateDownloadState.status !== "checking" ? (
                       updateInfo.downloadSupported ? (
-                        <Button size="xs" color="teal" onClick={() => void startUpdateDownload()}>
-                          立即更新
+                        <Button size="xs" color="teal" onClick={() => void startUpdateDownload(true)}>
+                          立即升级
                         </Button>
                       ) : (
                         <Button
@@ -6202,10 +6569,18 @@ function App() {
                               checked={removeWatermarkTextLayer}
                               onChange={(e) => {
                                 setRemoveWatermarkTextLayer(e.currentTarget.checked);
-                                setSoftWatermarkCustomTargets(true);
                               }}
                             />
                           </SimpleGrid>
+
+                          <TextInput
+                            size="xs"
+                            label="自定义水印关键词（可选）"
+                            description="按指定文字精准移除文本水印、OCR 残留、图章批注与对应图层，多个词用逗号分隔"
+                            placeholder="例如：内部资料, 仅供审阅, CONFIDENTIAL"
+                            value={softWatermarkKeywords}
+                            onChange={(e) => setSoftWatermarkKeywords(e.currentTarget.value)}
+                          />
 
                           <Text size="xs" c="dimmed" mt={2}>
                             采用原生无损矢量结构过滤。可在右侧任务列表点击【效果预览】查看与精细筛选。
@@ -6275,7 +6650,10 @@ function App() {
                       </Paper>
                     )}
 
-                    {selectedModes.includes("hardWatermark") && (
+                    {selectedModes.includes("hardWatermark") && (() => {
+                      const isLevelsDisabledByAiOnly = hardWatermarkAiEnabled && !hardWatermarkLevelsEnabled;
+                      const configuredEntries = Object.entries(hardWatermarkSkipPagesByFile).filter(([, pages]) => pages.length > 0);
+                      return (
                       <Paper className="feature-setting-card">
                         <Stack gap={10}>
                           <Group justify="space-between" align="center">
@@ -6291,156 +6669,232 @@ function App() {
                               光栅化擦除
                             </Badge>
                           </Group>
-                          <Stack gap={6}>
-                            <Text size="sm" fw={600}>清晰度选择</Text>
-                            <SegmentedControl
-                              value={hardWatermarkQuality}
-                              onChange={(value) => setHardWatermarkQuality(value as HardWatermarkQuality)}
-                              data={[
-                                {
-                                  label: segmentedTooltipLabel("标准 216 DPI", "适合日常阅读和普通打印，兼顾清晰度、处理速度和输出文件体积。"),
-                                  value: "balanced",
-                                },
-                                {
-                                  label: segmentedTooltipLabel("高清 300 DPI", "适合细小文字和高质量打印，处理时间更长，输出文件体积也更大。"),
-                                  value: "high",
-                                },
-                              ]}
-                            />
-                          </Stack>
-                          {(() => {
-                            const configuredEntries = Object.entries(hardWatermarkSkipPagesByFile).filter(([, pages]) => pages.length > 0);
-                            if (configuredEntries.length === 0) return null;
-                            return (
-                              <Paper p="xs" radius="xs" withBorder style={{ background: "rgba(253, 126, 20, 0.06)", borderColor: "rgba(253, 126, 20, 0.28)" }}>
-                                <Group justify="space-between" align="center" gap="xs">
-                                  <Stack gap={2}>
-                                    <Text size="xs" fw={600} c="orange.3">
-                                      已设置跳过处理页码（{configuredEntries.length} 个文件）
-                                    </Text>
-                                    <Text size="xs" c="dimmed">
-                                      {configuredEntries.slice(0, 2).map(([f, pages]) => `${fileName(f)}: 第 ${formatSkipPagesList(pages)} 页`).join("；")}
-                                      {configuredEntries.length > 2 ? ` 等 ${configuredEntries.length} 个文件` : ""}
-                                    </Text>
-                                  </Stack>
-                                  <Group gap={4}>
-                                    <Button
-                                      size="compact-xs"
-                                      variant="light"
-                                      color="orange"
-                                      onClick={openEffectPreview}
-                                      disabled={!files.length}
-                                    >
-                                      预览修改
-                                    </Button>
-                                    <Button
-                                      size="compact-xs"
-                                      variant="subtle"
-                                      color="red"
-                                      onClick={() => setHardWatermarkSkipPagesByFile({})}
-                                    >
-                                      清空
-                                    </Button>
-                                  </Group>
+
+                          {configuredEntries.length > 0 && (
+                            <Paper p="xs" radius="xs" withBorder style={{ background: "rgba(253, 126, 20, 0.06)", borderColor: "rgba(253, 126, 20, 0.28)" }}>
+                              <Group justify="space-between" align="center" gap="xs">
+                                <Stack gap={2}>
+                                  <Text size="xs" fw={600} c="orange.3">
+                                    已设置跳过处理页码（{configuredEntries.length} 个文件）
+                                  </Text>
+                                  <Text size="xs" c="dimmed">
+                                    {configuredEntries.slice(0, 2).map(([f, pages]) => `${fileName(f)}: 第 ${formatSkipPagesList(pages)} 页`).join("；")}
+                                    {configuredEntries.length > 2 ? ` 等 ${configuredEntries.length} 个文件` : ""}
+                                  </Text>
+                                </Stack>
+                                <Group gap={4}>
+                                  <Button
+                                    size="compact-xs"
+                                    variant="light"
+                                    color="orange"
+                                    onClick={openEffectPreview}
+                                    disabled={!files.length}
+                                  >
+                                    预览修改
+                                  </Button>
+                                  <Button
+                                    size="compact-xs"
+                                    variant="subtle"
+                                    color="red"
+                                    onClick={() => setHardWatermarkSkipPagesByFile({})}
+                                  >
+                                    清空
+                                  </Button>
                                 </Group>
-                              </Paper>
-                            );
-                          })()}
-                          <Stack gap={6}>
+                              </Group>
+                            </Paper>
+                          )}
+
+                          {/* 水印识别方式 */}
+                          <Stack gap={8}>
                             <Group justify="space-between" align="center">
-                              <Text size="sm" fw={600}>色阶差自动选择</Text>
+                              <Text size="sm" fw={600}>水印识别方式</Text>
                               {hardWatermarkAiEnabled && (
                                 <Badge size="xs" color={hardWatermarkLevelsEnabled ? "teal" : "gray"} variant="light">
-                                  {hardWatermarkLevelsEnabled ? "色阶差已开启" : "仅使用 AI 修复"}
+                                  {hardWatermarkLevelsEnabled ? "与 AI 并用中" : "仅使用 AI 修复"}
                                 </Badge>
                               )}
                             </Group>
                             <SegmentedControl
-                              value={hardWatermarkPreset}
-                              onChange={(value) => setHardWatermarkPreset(value as HardWatermarkPreset)}
-                              disabled={pickedWatermarkColors.length > 0 || (hardWatermarkAiEnabled && !hardWatermarkLevelsEnabled)}
+                              fullWidth
+                              value={hardWatermarkColorMode}
+                              onChange={(value) => setHardWatermarkColorMode(value as HardWatermarkColorMode)}
+                              disabled={isLevelsDisabledByAiOnly}
                               data={[
                                 {
-                                  label: segmentedTooltipLabel("保守", "只清理更浅、更接近中性的灰色像素，误伤风险较低，适合包含浅灰正文或底纹的文档。"),
-                                  value: "light",
-                                },
-                                {
-                                  label: segmentedTooltipLabel("标准", "扩大浅灰色识别范围，适合大多数普通浅灰硬水印。"),
-                                  value: "standard",
-                                },
-                                {
-                                  label: segmentedTooltipLabel("强力", "进一步扩大偏深灰色识别范围，适合较深的灰色水印（注意预览检查正文）。"),
-                                  value: "strong",
-                                },
-                              ]}
-                            />
-                          </Stack>
-                          <Stack gap={6}>
-                            <Text size="sm" fw={600}>纸张底色填充</Text>
-                            <SegmentedControl
-                              value={hardWatermarkBgFill}
-                              onChange={(value) => setHardWatermarkBgFill(value as HardWatermarkBgFill)}
-                              disabled={hardWatermarkAiEnabled && !hardWatermarkLevelsEnabled}
-                              data={[
-                                {
-                                  label: segmentedTooltipLabel("自适应纸底", "自动采样当前页真实纸张底色填充，避免泛黄或灰底扫描件出现纯白补丁。"),
-                                  value: "adaptive",
-                                },
-                                {
-                                  label: segmentedTooltipLabel("纯白填充", "统一使用纯白 RGB(255,255,255) 擦除水印，适合纯白底电子文档。"),
-                                  value: "white",
-                                },
-                              ]}
-                            />
-                          </Stack>
-                          <Stack gap={6}>
-                            <Text size="sm" fw={600}>导出体积压缩</Text>
-                            <SegmentedControl
-                              value={hardWatermarkOutputFormat}
-                              onChange={(value) => setHardWatermarkOutputFormat(value as HardWatermarkOutputFormat)}
-                              data={[
-                                {
-                                  label: segmentedTooltipLabel("智能压缩", "扫描图片页使用高质量 JPEG 控体积，纯黑白锐利文字页自动使用无损 PNG。"),
+                                  label: segmentedTooltipLabel("自动（浅灰水印）", "自动识别白底黑字文档中的浅灰色水印，无需手动框选。"),
                                   value: "auto",
                                 },
                                 {
-                                  label: segmentedTooltipLabel("高清紧凑", "统一采用高质量 JPEG 90 压缩，显著减小多页扫描件输出体积。"),
-                                  value: "jpeg",
-                                },
-                                {
-                                  label: segmentedTooltipLabel("无损原图", "全部页面使用无损 PNG 封装，清晰度最高但输出文件体积较大。"),
-                                  value: "png",
+                                  label: segmentedTooltipLabel("手动框选（彩色/通用）", "在页面中框选水印区域提取精确色阶，适合彩色水印、非标准底色或自动去灰不彻底的文档。"),
+                                  value: "manual",
                                 },
                               ]}
                             />
-                          </Stack>
-                          <Stack gap={6}>
-                            <Text size="sm" fw={600}>手动选择水印色阶功能（推荐使用）</Text>
-                            <Tooltip
-                              label="彩色水印及自动清理无法去除的水印，请框选水印区域分析色阶后再处理。启用手动选择水印色阶功能后，自动选择功能将暂时禁用。"
-                              withArrow
-                              multiline
-                              w={320}
-                              openDelay={350}
-                            >
-                              <span className="advanced-feature-tooltip-target">
+                            {isLevelsDisabledByAiOnly && (
+                              <Text size="xs" c="dimmed">
+                                当前为仅 AI 修复模式，色阶识别与纸张底色填充已暂停；如需联合生效，请在下方开启「与色阶差去除模式并用」。
+                              </Text>
+                            )}
+
+                            {hardWatermarkColorMode === "auto" ? (
+                              <Stack gap={6}>
+                                <Text size="xs" c="dimmed">
+                                  仅适用于白底黑字、灰色水印文档；若为彩色水印或清理不净，请切换右侧「手动框选」。
+                                </Text>
+                                <Stack gap={4}>
+                                  <Text size="xs" fw={600} c="dimmed">去灰强度</Text>
+                                  <SegmentedControl
+                                    fullWidth
+                                    value={hardWatermarkPreset}
+                                    onChange={(value) => setHardWatermarkPreset(value as HardWatermarkPreset)}
+                                    disabled={isLevelsDisabledByAiOnly}
+                                    data={[
+                                      {
+                                        label: segmentedTooltipLabel("保守", "只清理更浅、更接近中性的灰色像素，误伤风险较低，适合包含浅灰正文或底纹的文档。"),
+                                        value: "light",
+                                      },
+                                      {
+                                        label: segmentedTooltipLabel("标准", "扩大浅灰色识别范围，适合大多数普通浅灰硬水印。"),
+                                        value: "standard",
+                                      },
+                                      {
+                                        label: segmentedTooltipLabel("强力", "进一步扩大偏深灰色识别范围，适合较深的灰色水印（注意预览检查正文）。"),
+                                        value: "strong",
+                                      },
+                                    ]}
+                                  />
+                                </Stack>
+                                {pickedWatermarkColors.length > 0 && (
+                                  <Text size="xs" c="dimmed">
+                                    已保留 <span className="hard-watermark-meta-num">{pickedWatermarkColors.length}</span> 个手动分析色阶缓存，切回「手动框选」即可继续使用。
+                                  </Text>
+                                )}
+                              </Stack>
+                            ) : (
+                              <Stack gap={6}>
+                                <Text size="xs" c="dimmed">
+                                  适用于彩色水印、任意单色水印，或自动去灰效果不理想的文档。
+                                </Text>
                                 <Button
                                   variant="light"
+                                  color="teal"
                                   leftSection={<Pipette size={16} />}
                                   onClick={openColorPicker}
-                                  disabled={!files.length || (hardWatermarkAiEnabled && !hardWatermarkLevelsEnabled)}
+                                  disabled={!files.length || isLevelsDisabledByAiOnly}
                                   fullWidth
                                 >
-                                  {pickedWatermarkColors.length ? `已分析 ${pickedWatermarkColors.length} 个色阶` : "框选彩色水印并分析色阶"}
+                                  {pickedWatermarkColors.length ? `调整框选色阶（已提取 ${pickedWatermarkColors.length} 个）` : "框选水印并分析色阶"}
                                 </Button>
-                              </span>
-                            </Tooltip>
+                                {pickedWatermarkColors.length > 0 ? (
+                                  <div className="hard-watermark-swatch-row">
+                                    <div className="hard-watermark-swatch-list">
+                                      {pickedWatermarkColors.map((color, index) => (
+                                        <Tooltip
+                                          key={`${color.hex}-${index}`}
+                                          label={`${color.hex} · RGB(${color.r}, ${color.g}, ${color.b})${color.isDark ? " · 偏深黑，注意检查是否为正文" : ""}`}
+                                          withArrow
+                                        >
+                                          <span
+                                            className={`hard-watermark-swatch${color.isDark ? " dark-warning" : ""}`}
+                                            style={{ backgroundColor: color.hex }}
+                                            aria-label={`色阶 ${color.hex}`}
+                                          />
+                                        </Tooltip>
+                                      ))}
+                                      <Text size="xs" c="dimmed" className="hard-watermark-meta-num">
+                                        容差 {pickedColorTolerance}
+                                      </Text>
+                                    </div>
+                                    <Button
+                                      variant="subtle"
+                                      size="compact-xs"
+                                      color="red"
+                                      onClick={clearAnalyzedColors}
+                                      disabled={isLevelsDisabledByAiOnly}
+                                    >
+                                      清空色阶
+                                    </Button>
+                                  </div>
+                                ) : !isLevelsDisabledByAiOnly && (
+                                  files.length > 0 ? (
+                                    <Text size="xs" c="orange.3">
+                                      尚未提取水印色阶，请点击上方按钮在页面中框选水印区域。
+                                    </Text>
+                                  ) : (
+                                    <Text size="xs" c="dimmed">
+                                      请先导入 PDF 文件，再框选水印区域分析色阶。
+                                    </Text>
+                                  )
+                                )}
+                              </Stack>
+                            )}
                           </Stack>
-                          {pickedWatermarkColors.length > 0 && (
-                            <Text size="xs" c="dimmed">
-                              已启用手动选择水印色阶功能，只擦除与分析色阶相近的水印像素；自动选择功能已禁用。
-                            </Text>
-                          )}
+
+                          <Divider my={2} />
+
+                          {/* 通用与输出设置 */}
+                          <Stack gap={8}>
+                            <Stack gap={6}>
+                              <Text size="sm" fw={600}>纸张底色填充</Text>
+                              <SegmentedControl
+                                fullWidth
+                                value={hardWatermarkBgFill}
+                                onChange={(value) => setHardWatermarkBgFill(value as HardWatermarkBgFill)}
+                                disabled={isLevelsDisabledByAiOnly}
+                                data={[
+                                  {
+                                    label: segmentedTooltipLabel("自适应纸底", "自动采样当前页真实纸张底色填充，避免泛黄或灰底扫描件出现纯白补丁。"),
+                                    value: "adaptive",
+                                  },
+                                  {
+                                    label: segmentedTooltipLabel("纯白填充", "统一使用纯白 RGB(255,255,255) 擦除水印，适合纯白底电子文档。"),
+                                    value: "white",
+                                  },
+                                ]}
+                              />
+                            </Stack>
+                            <Stack gap={6}>
+                              <Text size="sm" fw={600}>清晰度选择</Text>
+                              <SegmentedControl
+                                fullWidth
+                                value={hardWatermarkQuality}
+                                onChange={(value) => setHardWatermarkQuality(value as HardWatermarkQuality)}
+                                data={[
+                                  {
+                                    label: segmentedTooltipLabel("标准 216 DPI", "适合日常阅读和普通打印，兼顾清晰度、处理速度和输出文件体积。"),
+                                    value: "balanced",
+                                  },
+                                  {
+                                    label: segmentedTooltipLabel("高清 300 DPI", "适合细小文字和高质量打印，处理时间更长，输出文件体积也更大。"),
+                                    value: "high",
+                                  },
+                                ]}
+                              />
+                            </Stack>
+                            <Stack gap={6}>
+                              <Text size="sm" fw={600}>导出体积压缩</Text>
+                              <SegmentedControl
+                                fullWidth
+                                value={hardWatermarkOutputFormat}
+                                onChange={(value) => setHardWatermarkOutputFormat(value as HardWatermarkOutputFormat)}
+                                data={[
+                                  {
+                                    label: segmentedTooltipLabel("智能压缩", "扫描图片页使用高质量 JPEG 控体积，纯黑白锐利文字页自动使用无损 PNG。"),
+                                    value: "auto",
+                                  },
+                                  {
+                                    label: segmentedTooltipLabel("高清紧凑", "统一采用高质量 JPEG 90 压缩，显著减小多页扫描件输出体积。"),
+                                    value: "jpeg",
+                                  },
+                                  {
+                                    label: segmentedTooltipLabel("无损原图", "全部页面使用无损 PNG 封装，清晰度最高但输出文件体积较大。"),
+                                    value: "png",
+                                  },
+                                ]}
+                              />
+                            </Stack>
+                          </Stack>
 
                           <Divider my={2} />
 
@@ -6671,7 +7125,8 @@ function App() {
                           </Stack>
                         </Stack>
                       </Paper>
-                    )}
+                      );
+                    })()}
 
                   </Stack>
 
