@@ -56,6 +56,7 @@ interface PickedWatermarkColor {
 
 interface UserConfig {
   outputDir?: string;
+  deleteAllSignatures?: boolean;
   hardWatermarkPreset?: HardWatermarkPreset;
   hardWatermarkQuality?: HardWatermarkQuality;
   hardWatermarkOutputFormat?: HardWatermarkOutputFormat;
@@ -91,6 +92,7 @@ interface PdfProcessPayload {
     replaceOriginal?: boolean;
     appendSuffix?: boolean;
     convertScreenAnnotations?: boolean;
+    deleteAllSignatures?: boolean;
     removeTiledText?: boolean;
     removeBackgroundImages?: boolean;
     removeLargeRotatedText?: boolean;
@@ -358,14 +360,22 @@ interface ExtractNonPrimaryImagesResponse {
 }
 
 interface UpdateStatusPayload {
-  status: "checking" | "available" | "not-available" | "downloading" | "downloaded" | "error";
+  status: "checking" | "available" | "not-available" | "downloading" | "downloaded" | "canceled" | "error";
   message?: string;
   progress?: {
     percent?: number;
+    downloadedBytes?: number;
+    totalBytes?: number;
+    speedMBs?: number;
+    chunkIndex?: number;
+    chunkCount?: number;
   };
   info?: {
     version?: string;
     releaseName?: string;
+    filename?: string;
+    downloadedPath?: string;
+    verifying?: boolean;
   };
 }
 
@@ -384,14 +394,30 @@ interface AnnouncementDismissalResponse {
   message?: string;
 }
 
+interface UpdatePackageInfo {
+  filename: string;
+  size: number;
+  sha256?: string;
+  chunkCount?: number;
+  hasChunks?: boolean;
+  directUrl?: string;
+  releaseDownloadUrl?: string;
+  downloadSupported?: boolean;
+}
+
 interface UpdateMetadataResponse {
   ok: boolean;
   source?: "network" | "cache" | "stale-cache";
   updateAvailable?: boolean;
   version?: string;
+  tag?: string;
   publishedAt?: string;
   releaseNotes?: string[];
   checkedAt?: number;
+  targetKey?: string;
+  packageInfo?: UpdatePackageInfo | null;
+  downloadSupported?: boolean;
+  downloadedPath?: string;
   message?: string;
 }
 
@@ -475,9 +501,10 @@ interface Window {
     respondProcessPassword: (token: string, password?: string, skip?: boolean) => Promise<{ ok: boolean; error?: string }>;
     onProcessProgress: (callback: (payload: PdfProcessProgress) => void) => () => void;
     onProcessPasswordRequired: (callback: (payload: PdfProcessPasswordRequest) => void) => () => void;
-    checkForUpdates: () => Promise<{ ok: boolean; message?: string }>;
-    downloadUpdate: () => Promise<{ ok: boolean; message?: string }>;
-    installUpdate: () => Promise<void>;
+    checkForUpdates: () => Promise<UpdateMetadataResponse>;
+    downloadUpdate: () => Promise<{ ok: boolean; version?: string; filename?: string; path?: string; canceled?: boolean; message?: string }>;
+    cancelUpdateDownload?: () => Promise<{ ok: boolean; message?: string }>;
+    installUpdate: () => Promise<{ ok: boolean; action?: string; path?: string; message?: string }>;
     onUpdateStatus: (callback: (payload: UpdateStatusPayload) => void) => () => void;
     getLamaModelInfo: (customPath?: string) => Promise<LamaModelInfo>;
     selectLamaModelFile: () => Promise<string | null>;

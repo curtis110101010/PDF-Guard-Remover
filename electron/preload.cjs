@@ -110,6 +110,7 @@ contextBridge.exposeInMainWorld("pdfTool", {
   },
   checkForUpdates: () => ipcRenderer.invoke("update:check"),
   downloadUpdate: () => ipcRenderer.invoke("update:download"),
+  cancelUpdateDownload: () => ipcRenderer.invoke("update:cancel"),
   installUpdate: () => ipcRenderer.invoke("update:install"),
   onUpdateStatus: (callback) => {
     const listener = (_event, payload) => callback(payload);

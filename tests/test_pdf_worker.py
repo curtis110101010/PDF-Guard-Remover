@@ -467,6 +467,323 @@ Q
         doc_out.close()
         self.assertFalse(out_lock_info.get("hasLock"))
 
+    def test_delete_all_signatures_option_unlock_and_preview(self):
+        import io
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import (
+            ArrayObject,
+            DecodedStreamObject,
+            DictionaryObject,
+            NameObject,
+            NumberObject,
+            TextStringObject,
+        )
+
+        input_pdf = os.path.join(self.temp_dir.name, "signed_visible_red.pdf")
+        doc = fitz.open()
+        page = doc.new_page(width=400, height=400)
+        page.insert_text((40, 60), "Normal Document Text", fontsize=16, color=(0, 0, 0))
+        buf = io.BytesIO(doc.tobytes())
+        doc.close()
+
+        reader = PdfReader(buf)
+        writer = PdfWriter()
+        writer.clone_document_from_reader(reader)
+        p0 = writer.pages[0]
+
+        red_ap = DecodedStreamObject()
+        red_ap.set_data(b"1 0 0 rg 0 0 100 50 re f")
+        red_ap[NameObject("/Type")] = NameObject("/XObject")
+        red_ap[NameObject("/Subtype")] = NameObject("/Form")
+        red_ap[NameObject("/BBox")] = ArrayObject(
+            [NumberObject(0), NumberObject(0), NumberObject(100), NumberObject(50)]
+        )
+        red_ap_ref = writer._add_object(red_ap)
+
+        green_ap = DecodedStreamObject()
+        green_ap.set_data(b"0 1 0 rg 0 0 60 60 re f")
+        green_ap[NameObject("/Type")] = NameObject("/XObject")
+        green_ap[NameObject("/Subtype")] = NameObject("/Form")
+        green_ap[NameObject("/BBox")] = ArrayObject(
+            [NumberObject(0), NumberObject(0), NumberObject(60), NumberObject(60)]
+        )
+        green_ap_ref = writer._add_object(green_ap)
+
+        sig_val_ref = writer._add_object(DictionaryObject({NameObject("/Type"): NameObject("/Sig")}))
+        sig_widget = DictionaryObject({
+            NameObject("/Type"): NameObject("/Annot"),
+            NameObject("/Subtype"): NameObject("/Widget"),
+            NameObject("/FT"): NameObject("/Sig"),
+            NameObject("/T"): TextStringObject("Sig1"),
+            NameObject("/Rect"): ArrayObject(
+                [NumberObject(100), NumberObject(100), NumberObject(200), NumberObject(150)]
+            ),
+            NameObject("/V"): sig_val_ref,
+            NameObject("/AP"): DictionaryObject({NameObject("/N"): red_ap_ref}),
+        })
+        sig_ref = writer._add_object(sig_widget)
+
+        text_widget = DictionaryObject({
+            NameObject("/Type"): NameObject("/Annot"),
+            NameObject("/Subtype"): NameObject("/Widget"),
+            NameObject("/FT"): NameObject("/Tx"),
+            NameObject("/T"): TextStringObject("TextField1"),
+            NameObject("/Rect"): ArrayObject(
+                [NumberObject(40), NumberObject(200), NumberObject(180), NumberObject(220)]
+            ),
+        })
+        text_ref = writer._add_object(text_widget)
+
+        stamp_annot = DictionaryObject({
+            NameObject("/Type"): NameObject("/Annot"),
+            NameObject("/Subtype"): NameObject("/Stamp"),
+            NameObject("/Rect"): ArrayObject(
+                [NumberObject(280), NumberObject(280), NumberObject(340), NumberObject(340)]
+            ),
+            NameObject("/AP"): DictionaryObject({NameObject("/N"): green_ap_ref}),
+        })
+        stamp_ref = writer._add_object(stamp_annot)
+
+        p0[NameObject("/Annots")] = ArrayObject([sig_ref, text_ref, stamp_ref])
+        writer._root_object[NameObject("/AcroForm")] = writer._add_object(DictionaryObject({
+            NameObject("/SigFlags"): NumberObject(3),
+            NameObject("/Fields"): ArrayObject([sig_ref, text_ref]),
+        }))
+        writer._root_object[NameObject("/Perms")] = DictionaryObject({
+            NameObject("/DocMDP"): sig_val_ref,
+        })
+        writer._root_object[NameObject("/DSS")] = DictionaryObject()
+
+        with open(input_pdf, "wb") as f:
+            writer.write(f)
+
+        def count_red_pixels(pixmap: fitz.Pixmap) -> int:
+            arr = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(-1, pixmap.n)
+            return int(np.sum((arr[:, 0] > 180) & (arr[:, 1] < 70) & (arr[:, 2] < 70)))
+
+        # 1. 默认不勾选（deleteAllSignatures=False）：保留签章外观并移除锁定
+        keep_pdf = os.path.join(self.temp_dir.name, "unlocked_keep_sig.pdf")
+        res_keep = worker.remove_edit_lock_job(
+            input_pdf,
+            keep_pdf,
+            "",
+            {"deleteAllSignatures": False, "convertScreenAnnotations": False},
+        )
+        self.assertTrue(res_keep["ok"])
+        self.assertIn("已保留签章外观并移除数字签名验证", res_keep["message"])
+        doc_keep = fitz.open(keep_pdf)
+        try:
+            self.assertGreater(count_red_pixels(doc_keep[0].get_pixmap(alpha=False)), 500)
+            self.assertEqual(doc_keep.get_sigflags(), -1)
+            keep_lock = worker.inspect_pdf_edit_lock(doc_keep, input_path=keep_pdf)
+            self.assertFalse(
+                any(
+                    "签名" in r or "SigFlags" in r or "Perms" in r or "DocMDP" in r
+                    for r in keep_lock["restrictions"]
+                )
+            )
+        finally:
+            doc_keep.close()
+
+        # 2. 勾选（deleteAllSignatures=True）：彻底删除签名及外观，同时保留正文、普通表单和普通图章
+        del_pdf = os.path.join(self.temp_dir.name, "unlocked_delete_sig.pdf")
+        res_del = worker.remove_edit_lock_job(
+            input_pdf,
+            del_pdf,
+            "",
+            {"deleteAllSignatures": True, "convertScreenAnnotations": False},
+        )
+        self.assertTrue(res_del["ok"])
+        self.assertIn("已自动删除", res_del["message"])
+        self.assertIn("数字签名", res_del["message"])
+        doc_del = fitz.open(del_pdf)
+        try:
+            self.assertEqual(count_red_pixels(doc_del[0].get_pixmap(alpha=False)), 0)
+            self.assertEqual(doc_del.get_sigflags(), -1)
+            self.assertIn("Normal Document Text", doc_del[0].get_text())
+            widgets = list(doc_del[0].widgets() or [])
+            self.assertEqual(len(widgets), 1)
+            self.assertEqual(widgets[0].field_name, "TextField1")
+            annots = list(doc_del[0].annots() or [])
+            self.assertEqual(len(annots), 1)
+            self.assertTrue(worker.is_stamp_annotation(doc_del, annots[0]))
+            del_lock = worker.inspect_pdf_edit_lock(doc_del, input_path=del_pdf)
+            self.assertFalse(
+                any(
+                    "签名" in r or "SigFlags" in r or "Perms" in r or "DocMDP" in r
+                    for r in del_lock["restrictions"]
+                )
+            )
+        finally:
+            doc_del.close()
+
+        # 2b. 默认同时开启 convertScreenAnnotations=True 时，图章转为普通图片且文档完全无锁定
+        del_full_pdf = os.path.join(self.temp_dir.name, "unlocked_delete_sig_full.pdf")
+        res_del_full = worker.remove_edit_lock_job(
+            input_pdf,
+            del_full_pdf,
+            "",
+            {"deleteAllSignatures": True, "convertScreenAnnotations": True},
+        )
+        self.assertTrue(res_del_full["ok"])
+        doc_del_full = fitz.open(del_full_pdf)
+        try:
+            self.assertEqual(count_red_pixels(doc_del_full[0].get_pixmap(alpha=False)), 0)
+            self.assertGreaterEqual(len(doc_del_full[0].get_images()), 1)
+            self.assertFalse(worker.inspect_pdf_edit_lock(doc_del_full, input_path=del_full_pdf)["hasLock"])
+        finally:
+            doc_del_full.close()
+
+        # 3. 效果预览：False 保留红色外观，True 彻底清除红色外观
+        prev_keep = worker.render_pdf_preview_effect(
+            input_pdf, "", 0, "unlock", {"deleteAllSignatures": False, "convertScreenAnnotations": False}
+        )
+        self.assertTrue(prev_keep["ok"])
+        self.assertIn("保留签章外观", prev_keep["info"])
+        prev_keep_img = fitz.open("jpeg", base64.b64decode(prev_keep["dataUrl"].split(",", 1)[1]))
+        try:
+            self.assertGreater(count_red_pixels(prev_keep_img[0].get_pixmap(alpha=False)), 500)
+        finally:
+            prev_keep_img.close()
+
+        prev_del = worker.render_pdf_preview_effect(
+            input_pdf, "", 0, "unlock", {"deleteAllSignatures": True, "convertScreenAnnotations": False}
+        )
+        self.assertTrue(prev_del["ok"])
+        self.assertIn("自动删除所有数字签名", prev_del["info"])
+        prev_del_img = fitz.open("jpeg", base64.b64decode(prev_del["dataUrl"].split(",", 1)[1]))
+        try:
+            self.assertEqual(count_red_pixels(prev_del_img[0].get_pixmap(alpha=False)), 0)
+        finally:
+            prev_del_img.close()
+
+    def test_delete_all_signatures_sm2_parent_kid_and_pipeline(self):
+        import io
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import (
+            ArrayObject,
+            DecodedStreamObject,
+            DictionaryObject,
+            NameObject,
+            NumberObject,
+            TextStringObject,
+        )
+
+        input_pdf = os.path.join(self.temp_dir.name, "signed_sm2_parent_kid.pdf")
+        doc = fitz.open()
+        page = doc.new_page(width=400, height=400)
+        page.insert_text((40, 60), "Contract Body", fontsize=16, color=(0, 0, 0))
+        buf = io.BytesIO(doc.tobytes())
+        doc.close()
+
+        reader = PdfReader(buf)
+        writer = PdfWriter()
+        writer.clone_document_from_reader(reader)
+        p0 = writer.pages[0]
+
+        blue_ap = DecodedStreamObject()
+        blue_ap.set_data(b"0 0 1 rg 0 0 80 40 re f")
+        blue_ap[NameObject("/Type")] = NameObject("/XObject")
+        blue_ap[NameObject("/Subtype")] = NameObject("/Form")
+        blue_ap[NameObject("/BBox")] = ArrayObject(
+            [NumberObject(0), NumberObject(0), NumberObject(80), NumberObject(40)]
+        )
+        blue_ap_ref = writer._add_object(blue_ap)
+
+        sig_val_ref = writer._add_object(DictionaryObject({NameObject("/Type"): NameObject("/Sig")}))
+        sm2_annot = DictionaryObject({
+            NameObject("/Type"): NameObject("/Annot"),
+            NameObject("/Subtype"): NameObject("/SM2:Annot"),
+            NameObject("/V"): sig_val_ref,
+            NameObject("/Rect"): ArrayObject(
+                [NumberObject(50), NumberObject(100), NumberObject(130), NumberObject(140)]
+            ),
+            NameObject("/AP"): DictionaryObject({NameObject("/N"): blue_ap_ref}),
+        })
+        sm2_ref = writer._add_object(sm2_annot)
+
+        parent_field = DictionaryObject({
+            NameObject("/FT"): NameObject("/Sig"),
+            NameObject("/T"): TextStringObject("ParentSig"),
+            NameObject("/V"): sig_val_ref,
+        })
+        parent_ref = writer._add_object(parent_field)
+        kid_widget = DictionaryObject({
+            NameObject("/Type"): NameObject("/Annot"),
+            NameObject("/Subtype"): NameObject("/Widget"),
+            NameObject("/Parent"): parent_ref,
+            NameObject("/Rect"): ArrayObject(
+                [NumberObject(200), NumberObject(100), NumberObject(280), NumberObject(140)]
+            ),
+            NameObject("/AP"): DictionaryObject({NameObject("/N"): blue_ap_ref}),
+        })
+        kid_ref = writer._add_object(kid_widget)
+        parent_field[NameObject("/Kids")] = ArrayObject([kid_ref])
+
+        p0[NameObject("/Annots")] = ArrayObject([sm2_ref, kid_ref])
+        writer._root_object[NameObject("/AcroForm")] = writer._add_object(DictionaryObject({
+            NameObject("/SigFlags"): NumberObject(3),
+            NameObject("/Fields"): ArrayObject([parent_ref]),
+        }))
+
+        with open(input_pdf, "wb") as f:
+            writer.write(f)
+
+        def count_blue_pixels(pixmap: fitz.Pixmap) -> int:
+            arr = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(-1, pixmap.n)
+            return int(np.sum((arr[:, 0] < 70) & (arr[:, 1] < 70) & (arr[:, 2] > 180)))
+
+        # 效果预览（单模式与组合流水线）均应彻底清除 SM2 与 Parent/Kid 签名外观
+        prev_keep = worker.render_pdf_preview_effect(
+            input_pdf, "", 0, "unlock", {"deleteAllSignatures": False, "convertScreenAnnotations": False}
+        )
+        prev_keep_img = fitz.open("jpeg", base64.b64decode(prev_keep["dataUrl"].split(",", 1)[1]))
+        try:
+            self.assertGreater(count_blue_pixels(prev_keep_img[0].get_pixmap(alpha=False)), 500)
+        finally:
+            prev_keep_img.close()
+
+        prev_del_pipe = worker.render_pdf_preview_effect_pipeline(
+            input_pdf,
+            "",
+            0,
+            ["unlock", "watermark"],
+            {"deleteAllSignatures": True, "convertScreenAnnotations": False},
+        )
+        self.assertTrue(prev_del_pipe["ok"])
+        prev_del_img = fitz.open("jpeg", base64.b64decode(prev_del_pipe["dataUrl"].split(",", 1)[1]))
+        try:
+            self.assertEqual(count_blue_pixels(prev_del_img[0].get_pixmap(alpha=False)), 0)
+        finally:
+            prev_del_img.close()
+
+        # 通过 worker.run 组合流水线执行，验证两类签名及外观均被彻底删除
+        out_dir = os.path.join(self.temp_dir.name, "pipe_out")
+        os.makedirs(out_dir, exist_ok=True)
+        run_res = worker.run({
+            "mode": "pipeline",
+            "modes": ["unlock", "watermark"],
+            "files": [input_pdf],
+            "outputDir": out_dir,
+            "options": {"deleteAllSignatures": True, "convertScreenAnnotations": False},
+        })
+        self.assertTrue(run_res["ok"])
+        items = run_res["items"]
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0]["ok"])
+        out_pdf = items[0]["output"]
+        self.assertTrue(os.path.isfile(out_pdf))
+
+        doc_out = fitz.open(out_pdf)
+        try:
+            self.assertEqual(count_blue_pixels(doc_out[0].get_pixmap(alpha=False)), 0)
+            self.assertEqual(doc_out.get_sigflags(), -1)
+            self.assertEqual(len(list(doc_out[0].widgets() or [])), 0)
+            self.assertIn("Contract Body", doc_out[0].get_text())
+            self.assertFalse(worker.inspect_pdf_edit_lock(doc_out, input_path=out_pdf)["hasLock"])
+        finally:
+            doc_out.close()
+
     def test_sanitize_content_operations(self):
         # 1. Stray Q underflow when depth == 0 should be discarded
         ops = [

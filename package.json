@@ -1,6 +1,6 @@
 {
   "name": "pdf-guard-remover",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "private": true,
   "description": "Batch PDF guard removal and cleanup utility",
   "author": "大希软件服务",
@@ -21,7 +21,8 @@
     "lint": "tsc --noEmit",
     "test:worker": "node scripts/test-worker.cjs",
     "test:activation": "node tests/test_activation.cjs",
-    "test": "npm run test:worker && npm run test:activation && npm run lint"
+    "test:updater": "node tests/test_updater.cjs",
+    "test": "npm run test:worker && npm run test:activation && npm run test:updater && npm run lint"
   },
   "devDependencies": {
     "@mantine/core": "^9.4.1",

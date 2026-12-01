@@ -220,7 +220,8 @@ const pdfTool =
     onProcessPasswordRequired: () => () => undefined,
     checkForUpdates: async () => ({ ok: false }),
     downloadUpdate: async () => ({ ok: false }),
-    installUpdate: async () => undefined,
+    cancelUpdateDownload: async () => ({ ok: false }),
+    installUpdate: async () => ({ ok: false }),
     onUpdateStatus: () => () => undefined,
     onFilesDropped: () => () => undefined,
     getLamaModelInfo: async () => ({ exists: false, path: "", size: 0, filename: "lama_fp32.onnx", supported: true }),
@@ -368,6 +369,7 @@ function App() {
   const [passwordChecking, setPasswordChecking] = useState(false);
   const [processPasswordRequest, setProcessPasswordRequest] = useState<PdfProcessPasswordRequest | null>(null);
   const [convertScreenAnnotations, setConvertScreenAnnotations] = useState(true);
+  const [deleteAllSignatures, setDeleteAllSignatures] = useState(false);
   const [removeNonPrimaryImages, setRemoveNonPrimaryImages] = useState(false);
   const [selectedNonPrimaryImageXrefs, setSelectedNonPrimaryImageXrefs] = useState<number[]>([]);
   const [selectedNonPrimaryImageHashes, setSelectedNonPrimaryImageHashes] = useState<string[]>([]);
@@ -510,6 +512,26 @@ function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateMetadataResponse | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateCheckResult, setUpdateCheckResult] = useState<{ message: string; color: "teal" | "red" } | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateDownloadState, setUpdateDownloadState] = useState<{
+    status: "idle" | "checking" | "downloading" | "downloaded" | "canceled" | "error";
+    percent: number;
+    downloadedBytes: number;
+    totalBytes: number;
+    speedMBs: number;
+    chunkIndex?: number;
+    chunkCount?: number;
+    verifying?: boolean;
+    downloadedPath?: string;
+    message?: string;
+  }>({
+    status: "idle",
+    percent: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    speedMBs: 0,
+  });
   const [activationState, setActivationState] = useState<ActivationState | null>(null);
   const [activationOpened, setActivationOpened] = useState(false);
   const [activationKey, setActivationKey] = useState("");
@@ -705,6 +727,9 @@ function App() {
       }
       const cfg = cfgRes?.ok && cfgRes.config ? cfgRes.config : {};
       if (typeof cfg.outputDir === "string" && cfg.outputDir) setOutputDir(cfg.outputDir);
+      if (typeof cfg.deleteAllSignatures === "boolean") {
+        setDeleteAllSignatures(cfg.deleteAllSignatures);
+      }
       if (cfg.hardWatermarkPreset && ["light", "standard", "strong"].includes(cfg.hardWatermarkPreset)) {
         setHardWatermarkPreset(cfg.hardWatermarkPreset);
       }
@@ -762,6 +787,7 @@ function App() {
     const timer = window.setTimeout(() => {
       void pdfTool.saveConfig?.({
         outputDir,
+        deleteAllSignatures,
         hardWatermarkPreset,
         hardWatermarkQuality,
         hardWatermarkOutputFormat,
@@ -780,6 +806,7 @@ function App() {
   }, [
     configLoaded,
     outputDir,
+    deleteAllSignatures,
     hardWatermarkPreset,
     hardWatermarkQuality,
     hardWatermarkOutputFormat,
@@ -806,8 +833,73 @@ function App() {
   }, [startupVisible, activationState]);
   useEffect(() => {
     pdfTool.getUpdateMetadata().then((response) => {
-      if (response.ok) setUpdateInfo(response);
+      if (response.ok) {
+        setUpdateInfo(response);
+        if (response.downloadedPath) {
+          setUpdateDownloadState({
+            status: "downloaded",
+            percent: 100,
+            downloadedBytes: response.packageInfo?.size || 0,
+            totalBytes: response.packageInfo?.size || 0,
+            speedMBs: 0,
+            downloadedPath: response.downloadedPath,
+          });
+        }
+      }
     }).catch(() => undefined);
+
+    const unsubscribe = pdfTool.onUpdateStatus((payload) => {
+      if (!payload || !payload.status) return;
+      if (payload.status === "checking") {
+        setUpdateDownloadState((prev) => ({
+          ...prev,
+          status: "checking",
+          message: "",
+        }));
+      } else if (payload.status === "downloading") {
+        setUpdateDownloadState((prev) => ({
+          ...prev,
+          status: "downloading",
+          percent: payload.progress?.percent ?? prev.percent,
+          downloadedBytes: payload.progress?.downloadedBytes ?? prev.downloadedBytes,
+          totalBytes: payload.progress?.totalBytes ?? prev.totalBytes,
+          speedMBs: payload.progress?.speedMBs ?? 0,
+          chunkIndex: payload.progress?.chunkIndex,
+          chunkCount: payload.progress?.chunkCount,
+          verifying: Boolean(payload.info?.verifying),
+          message: "",
+        }));
+      } else if (payload.status === "downloaded") {
+        setUpdateDownloadState({
+          status: "downloaded",
+          percent: 100,
+          downloadedBytes: payload.progress?.downloadedBytes ?? 0,
+          totalBytes: payload.progress?.totalBytes ?? 0,
+          speedMBs: 0,
+          downloadedPath: payload.info?.downloadedPath || "",
+          message: "",
+        });
+      } else if (payload.status === "canceled") {
+        setUpdateDownloadState((prev) => ({
+          ...prev,
+          status: "canceled",
+          speedMBs: 0,
+          verifying: false,
+          message: payload.message || "已取消更新下载",
+        }));
+      } else if (payload.status === "error") {
+        setUpdateDownloadState((prev) => ({
+          ...prev,
+          status: "error",
+          speedMBs: 0,
+          verifying: false,
+          message: payload.message || "更新下载失败",
+        }));
+      }
+    });
+    return () => {
+      unsubscribe();
+    };
   }, []);
   useEffect(() => {
     let cancelled = false;
@@ -836,6 +928,17 @@ function App() {
       .catch((): UpdateMetadataResponse => ({ ok: false, message: "暂时无法获取更新信息" }));
     if (response.ok) {
       setUpdateInfo(response);
+      setUpdateBannerDismissed(false);
+      if (response.downloadedPath) {
+        setUpdateDownloadState({
+          status: "downloaded",
+          percent: 100,
+          downloadedBytes: response.packageInfo?.size || 0,
+          totalBytes: response.packageInfo?.size || 0,
+          speedMBs: 0,
+          downloadedPath: response.downloadedPath,
+        });
+      }
       setUpdateCheckResult({
         color: "teal",
         message: response.updateAvailable ? `发现新版本 v${response.version}` : `已是最新版本 v${appInfo.version || response.version}`,
@@ -845,6 +948,80 @@ function App() {
       setUpdateCheckResult({ color: "red", message: response.message || "暂时无法获取更新信息" });
     }
     setCheckingUpdate(false);
+  };
+
+  const formatMegabytes = (bytes: number) => {
+    if (!bytes || bytes <= 0) return "0.0 MB";
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  const startUpdateDownload = async () => {
+    if (updateDownloadState.status === "downloading" || updateDownloadState.status === "checking") return;
+    setChangelogOpened(true);
+    setUpdateBannerDismissed(false);
+    setUpdateDownloadState({
+      status: "checking",
+      percent: 0,
+      downloadedBytes: 0,
+      totalBytes: updateInfo?.packageInfo?.size || 0,
+      speedMBs: 0,
+      message: "",
+    });
+    const result: Awaited<ReturnType<Window["pdfTool"]["downloadUpdate"]>> = await pdfTool
+      .downloadUpdate()
+      .catch(() => ({ ok: false, message: "安装包下载失败，请稍后重试" }));
+    if (result.ok) {
+      setUpdateDownloadState((prev) => ({
+        ...prev,
+        status: "downloaded",
+        percent: 100,
+        downloadedPath: result.path || prev.downloadedPath || "",
+        message: "",
+      }));
+    } else if (result.canceled) {
+      setUpdateDownloadState((prev) => ({
+        ...prev,
+        status: "canceled",
+        speedMBs: 0,
+        message: result.message || "已取消更新下载",
+      }));
+    } else {
+      setUpdateDownloadState((prev) => ({
+        ...prev,
+        status: "error",
+        speedMBs: 0,
+        message: result.message || "安装包下载失败，请检查网络或使用手动下载",
+      }));
+    }
+  };
+
+  const cancelUpdateDownload = async () => {
+    await pdfTool.cancelUpdateDownload?.().catch(() => undefined);
+  };
+
+  const installDownloadedUpdate = async () => {
+    if (installingUpdate) return;
+    setInstallingUpdate(true);
+    const result: Awaited<ReturnType<Window["pdfTool"]["installUpdate"]>> = await pdfTool
+      .installUpdate()
+      .catch(() => ({ ok: false, message: "启动安装程序失败，请定位安装包手动安装" }));
+    setInstallingUpdate(false);
+    if (!result.ok) {
+      setUpdateDownloadState((prev) => ({
+        ...prev,
+        status: "error",
+        message: result.message || "启动安装程序失败",
+      }));
+      setChangelogOpened(true);
+      return;
+    }
+    if (result.action === "opened-dmg" || result.action === "revealed-file") {
+      setUpdateDownloadState((prev) => ({
+        ...prev,
+        message: result.message || "",
+      }));
+      setChangelogOpened(true);
+    }
   };
 
   const openAnnouncement = async () => {
@@ -874,10 +1051,9 @@ function App() {
   const displayedChangelog = updateInfo?.releaseNotes?.length
     ? updateInfo.releaseNotes
     : [
-      "硬水印AI修复清除：支持LaMa深度学习AI涂抹修复，复杂彩色或图片背景无痕清除。",
-      "手动涂抹画板支持高倍放大（最高3000%）、空格拖拽平移漫游与动态笔触光标。",
-      "模型全生命周期管理：支持国内高速镜像下载、加载本地模型与一键卸载释放空间。",
-      "效果预览全新即时刷新与居中高光加载动效，任务列表完成后常驻效果预览按钮。",
+      "新增软件内置自动更新：发现新版本后可直接从 GitCode 发布仓库下载、校验并安装对应系统安装包。",
+      "去硬水印全链路优化：LaMa AI 修复画质与体积升级，增强涂抹画板细节并兼容 32 位打包。",
+      "优化公告、黑名单与更新元数据拉取链路，提升国内网络访问稳定性。",
     ];
 
   const openManualUpdateLink = async (url: string) => {
@@ -1898,6 +2074,7 @@ function App() {
     file: string,
     page: number,
     optionsOverride?: {
+      deleteAllSignatures?: boolean;
       removeTiledText?: boolean;
       removeBackgroundImages?: boolean;
       removeOcgLayers?: boolean;
@@ -1936,6 +2113,7 @@ function App() {
     const options = {
       sourcePassword: sourcePasswordForFile(file),
       convertScreenAnnotations,
+      deleteAllSignatures: optionsOverride?.deleteAllSignatures ?? deleteAllSignatures,
       removeNonPrimaryImages: optionsOverride?.removeNonPrimaryImages ?? removeNonPrimaryImages,
       removeImageXrefs: optionsOverride?.removeImageXrefs ?? (selectedNonPrimaryImageXrefs.length > 0 ? selectedNonPrimaryImageXrefs : undefined),
       removeImageHashes: optionsOverride?.removeImageHashes ?? (selectedNonPrimaryImageHashes.length > 0 ? selectedNonPrimaryImageHashes : undefined),
@@ -2693,6 +2871,7 @@ function App() {
     replaceOriginal: targetOutputFile ? false : replaceOriginal,
     appendSuffix: targetOutputFile ? false : appendSuffix,
     convertScreenAnnotations,
+    deleteAllSignatures,
     removeNonPrimaryImages,
     removeImageXrefs: selectedNonPrimaryImageXrefs.length > 0 ? selectedNonPrimaryImageXrefs : undefined,
     removeImageHashes: selectedNonPrimaryImageHashes.length > 0 ? selectedNonPrimaryImageHashes : undefined,
@@ -3414,10 +3593,154 @@ function App() {
           </Group>
         </Stack>
       </Modal>
-      <Modal opened={changelogOpened} onClose={() => setChangelogOpened(false)} title={`更新日志 v${updateInfo?.version || appInfo.version || "0.2.8"}`} centered>
-        <Stack gap="xs">
-          {displayedChangelog.map((item, index) => <Text key={`${index}-${item}`}>{index + 1}. {item}</Text>)}
-          {updateInfo?.publishedAt && <Text size="xs" c="dimmed">发布时间：{updateInfo.publishedAt}</Text>}
+      <Modal
+        opened={changelogOpened}
+        onClose={() => setChangelogOpened(false)}
+        title={
+          updateInfo?.updateAvailable
+            ? `发现新版本 v${updateInfo.version}`
+            : `更新日志 v${updateInfo?.version || appInfo.version || "0.2.9"}`
+        }
+        centered
+        size="md"
+      >
+        <Stack gap="sm">
+          <Group gap="xs" align="center">
+            <Badge size="sm" variant="light" color="gray">
+              当前版本 v{appInfo.version || "0.2.9"}
+            </Badge>
+            {updateInfo?.version && (
+              <Badge size="sm" variant="light" color={updateInfo.updateAvailable ? "teal" : "gray"}>
+                最新版本 v{updateInfo.version}
+              </Badge>
+            )}
+            {updateInfo?.publishedAt && (
+              <Text size="xs" c="dimmed">发布时间：{updateInfo.publishedAt}</Text>
+            )}
+          </Group>
+
+          {updateInfo?.packageInfo && (
+            <Paper withBorder p="xs" radius="md">
+              <Group justify="space-between" align="center" gap="xs">
+                <Text size="xs" fw={500} style={{ wordBreak: "break-all" }}>
+                  安装包：{updateInfo.packageInfo.filename}
+                </Text>
+                {updateInfo.packageInfo.size > 0 && (
+                  <Text size="xs" c="dimmed" style={{ fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>
+                    {formatMegabytes(updateInfo.packageInfo.size)}
+                  </Text>
+                )}
+              </Group>
+            </Paper>
+          )}
+
+          <Stack gap={6}>
+            {displayedChangelog.map((item, index) => (
+              <Text key={`${index}-${item}`} size="sm">{index + 1}. {item}</Text>
+            ))}
+          </Stack>
+
+          {(updateDownloadState.status === "checking" || updateDownloadState.status === "downloading") && (
+            <Paper withBorder p="sm" radius="md">
+              <Stack gap="xs">
+                <Group justify="space-between" align="center">
+                  <Text size="xs" fw={600} c="teal">
+                    {updateDownloadState.status === "checking"
+                      ? "正在获取最新安装包信息..."
+                      : updateDownloadState.verifying
+                        ? "正在合并并校验安装包完整性..."
+                        : "正在从 GitCode 仓库下载安装包"}
+                  </Text>
+                  <Text size="xs" fw={600} style={{ fontVariantNumeric: "tabular-nums" }}>
+                    {updateDownloadState.percent}%
+                  </Text>
+                </Group>
+                <Progress value={updateDownloadState.percent} color="teal" size="md" radius="xl" animated striped />
+                <Group justify="space-between" align="center">
+                  <Text size="xs" c="dimmed" style={{ fontVariantNumeric: "tabular-nums" }}>
+                    {formatMegabytes(updateDownloadState.downloadedBytes)} / {formatMegabytes(updateDownloadState.totalBytes)}
+                    {updateDownloadState.chunkCount && updateDownloadState.chunkCount > 1
+                      ? `（分片 ${updateDownloadState.chunkIndex || 1}/${updateDownloadState.chunkCount}）`
+                      : ""}
+                  </Text>
+                  {updateDownloadState.speedMBs > 0 && (
+                    <Text size="xs" c="dimmed" style={{ fontVariantNumeric: "tabular-nums" }}>
+                      {updateDownloadState.speedMBs.toFixed(2)} MB/s
+                    </Text>
+                  )}
+                </Group>
+              </Stack>
+            </Paper>
+          )}
+
+          {updateDownloadState.status === "downloaded" && (
+            <Alert color="teal" variant="light" title="新版本安装包已就绪">
+              <Text size="xs">
+                {updateDownloadState.message || "安装包已下载并通过 SHA-256 完整性校验，点击下方按钮即可安装更新。"}
+              </Text>
+            </Alert>
+          )}
+
+          {(updateDownloadState.status === "error" || updateDownloadState.status === "canceled") && updateDownloadState.message && (
+            <Alert color={updateDownloadState.status === "error" ? "red" : "yellow"} variant="light">
+              <Text size="xs">{updateDownloadState.message}</Text>
+            </Alert>
+          )}
+
+          <Group justify="flex-end" gap="xs" mt="xs">
+            <Button variant="subtle" color="gray" size="sm" onClick={() => setChangelogOpened(false)}>
+              关闭
+            </Button>
+            {updateDownloadState.status === "downloading" || updateDownloadState.status === "checking" ? (
+              <Button variant="light" color="red" size="sm" onClick={() => void cancelUpdateDownload()}>
+                取消下载
+              </Button>
+            ) : updateDownloadState.status === "downloaded" ? (
+              <>
+                {updateDownloadState.downloadedPath && (
+                  <Button
+                    variant="light"
+                    color="gray"
+                    size="sm"
+                    leftSection={<FolderSearch size={14} />}
+                    onClick={() => void pdfTool.showItemInFolder(updateDownloadState.downloadedPath!)}
+                  >
+                    定位安装包
+                  </Button>
+                )}
+                <Button
+                  color="teal"
+                  size="sm"
+                  loading={installingUpdate}
+                  leftSection={<Download size={14} />}
+                  onClick={() => void installDownloadedUpdate()}
+                >
+                  {updateInfo?.targetKey?.startsWith("darwin") ? "打开安装包镜像" : "立即安装并重启"}
+                </Button>
+              </>
+            ) : updateInfo?.updateAvailable ? (
+              updateInfo.downloadSupported ? (
+                <Button
+                  color="teal"
+                  size="sm"
+                  leftSection={<DownloadCloud size={14} />}
+                  onClick={() => void startUpdateDownload()}
+                >
+                  {updateDownloadState.status === "error" ? "重试下载更新" : `立即更新 v${updateInfo.version}`}
+                </Button>
+              ) : (
+                <Button
+                  color="teal"
+                  variant="light"
+                  size="sm"
+                  leftSection={<ExternalLink size={14} />}
+                  onClick={() => void openManualUpdateLink("https://gitcode.com/curtis110101010/pdf-guard-remover-released/releases")}
+                >
+                  前往发行版页面下载
+                </Button>
+              )
+            ) : null}
+          </Group>
         </Stack>
       </Modal>
       <Menu
@@ -3648,6 +3971,28 @@ function App() {
                 )}
               </Stack>
             </Alert>
+          )}
+          {selectedModes.includes("unlock") && (
+            <Paper withBorder p="xs" radius="md" style={{ background: "rgba(255, 255, 255, 0.03)" }}>
+              <Group justify="space-between" align="center" wrap="wrap" gap="xs">
+                <Checkbox
+                  size="xs"
+                  label="自动删除所有签名（不勾选则仅解锁）"
+                  checked={deleteAllSignatures}
+                  disabled={effectPreviewLoading}
+                  onChange={(event) => {
+                    const nextChecked = event.currentTarget.checked;
+                    setDeleteAllSignatures(nextChecked);
+                    if (effectPreviewFile) {
+                      void loadEffectPreview(effectPreviewFile, effectPreviewPage, { deleteAllSignatures: nextChecked });
+                    }
+                  }}
+                />
+                <Text size="xs" c="dimmed">
+                  {deleteAllSignatures ? "已开启：将彻底删除数字签名及其可见外观" : "当前仅解锁：保留签章外观并解除签名锁定"}
+                </Text>
+              </Group>
+            </Paper>
           )}
           {(!selectedModes.includes("unlock") || selectedModes.length > 1) && effectPreviewResult?.info && (
             <Alert color="teal" variant="light" icon={<Info size={16} />} py={6}>
@@ -5351,6 +5696,60 @@ function App() {
 
         <AppShell.Main>
           <Container size="xl" py="md">
+            {updateInfo?.updateAvailable && !updateBannerDismissed && (
+              <Alert
+                color="teal"
+                variant="light"
+                mb="md"
+                withCloseButton={updateDownloadState.status !== "downloading" && updateDownloadState.status !== "checking"}
+                onClose={() => setUpdateBannerDismissed(true)}
+                icon={<DownloadCloud size={18} />}
+              >
+                <Group justify="space-between" align="center" gap="sm" wrap="wrap">
+                  <div>
+                    <Text size="sm" fw={600}>
+                      发现新版本 v{updateInfo.version}（当前 v{appInfo.version || "0.2.9"}）
+                    </Text>
+                    <Text size="xs" c="dimmed" style={{ fontVariantNumeric: "tabular-nums" }}>
+                      {updateDownloadState.status === "downloading"
+                        ? `正在下载更新：${updateDownloadState.percent}%（${formatMegabytes(updateDownloadState.downloadedBytes)} / ${formatMegabytes(updateDownloadState.totalBytes)}）`
+                        : updateDownloadState.status === "downloaded"
+                          ? "安装包已下载并校验完成，可直接安装更新。"
+                          : updateInfo.releaseNotes?.[0] || "点击「立即更新」从 GitCode 仓库自动下载最新安装包。"}
+                    </Text>
+                  </div>
+                  <Group gap="xs">
+                    <Button size="xs" variant="subtle" color="teal" onClick={() => setChangelogOpened(true)}>
+                      {updateDownloadState.status === "downloading" ? "查看下载进度" : "查看更新内容"}
+                    </Button>
+                    {updateDownloadState.status === "downloaded" ? (
+                      <Button
+                        size="xs"
+                        color="teal"
+                        loading={installingUpdate}
+                        onClick={() => void installDownloadedUpdate()}
+                      >
+                        {updateInfo.targetKey?.startsWith("darwin") ? "打开安装包镜像" : "立即安装并重启"}
+                      </Button>
+                    ) : updateDownloadState.status !== "downloading" && updateDownloadState.status !== "checking" ? (
+                      updateInfo.downloadSupported ? (
+                        <Button size="xs" color="teal" onClick={() => void startUpdateDownload()}>
+                          立即更新
+                        </Button>
+                      ) : (
+                        <Button
+                          size="xs"
+                          color="teal"
+                          onClick={() => void openManualUpdateLink("https://gitcode.com/curtis110101010/pdf-guard-remover-released/releases")}
+                        >
+                          前往下载
+                        </Button>
+                      )
+                    ) : null}
+                  </Group>
+                </Group>
+              </Alert>
+            )}
             <div className="workspace">
               <section className="control-panel">
                 <Stack gap="md">
@@ -5693,13 +6092,19 @@ function App() {
                             </Badge>
                           </Group>
                           <Text size="xs" c="dimmed">
-                            支持无损移除文档编辑与打印限制、数字签名签章及图章锁定，保留签章外观并恢复完整编辑权限。
+                            支持无损移除文档编辑与打印限制、数字签名签章及图章锁定，默认保留签章外观并恢复完整编辑权限。
                           </Text>
                           <Checkbox
                             label="自动将 Screen 注释及电子图章转换为普通图片"
                             description="自动识别文档中的 Screen 多媒体注释以及 Stamp 电子印章/图章注释，将其以印刷级高清带透明通道图像直接嵌入页面底层，彻底解除注释锁定，以便在 Adobe Acrobat 等编辑模式下直接点选、拖动、缩放与另存导出。"
                             checked={convertScreenAnnotations}
                             onChange={(event) => setConvertScreenAnnotations(event.currentTarget.checked)}
+                          />
+                          <Checkbox
+                            label="自动删除所有签名（不勾选则仅解锁）"
+                            description="勾选后将彻底删除文档中的所有数字签名及可见签章外观；不勾选时仅解除权限与数字签名锁定，保留原有签章外观。"
+                            checked={deleteAllSignatures}
+                            onChange={(event) => setDeleteAllSignatures(event.currentTarget.checked)}
                           />
                         </Stack>
                       </Paper>

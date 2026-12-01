@@ -7,17 +7,24 @@ const { spawn } = require("child_process");
 const fs = require("fs");
 const vm = require("vm");
 const { createActivationManager, normalizeMachineCode } = require("./activation.cjs");
+const { createAppUpdater } = require("./updater.cjs");
 
 const isDev = !app.isPackaged;
 let mainWindow;
 let logPath;
+const GITCODE_RAW_DIRECT_BASE = "https://raw.gitcode.com/curtis110101010/pdf-guard-remover/raw/main";
 const GITCODE_RAW_API_BASE = "https://api.gitcode.com/api/v5/repos/curtis110101010/pdf-guard-remover/raw";
-const UPDATE_METADATA_URL = `${GITCODE_RAW_API_BASE}/update.json?ref=main`;
-const UPDATE_METADATA_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-const ANNOUNCEMENT_URL = `${GITCODE_RAW_API_BASE}/announcement.json5?ref=main`;
-const MACHINE_BLACKLIST_URL = process.env.PDF_GUARD_MACHINE_BLACKLIST_URL
-  || `${GITCODE_RAW_API_BASE}/machine-codes.txt?ref=main`;
+const ANNOUNCEMENT_URLS = [
+  `${GITCODE_RAW_DIRECT_BASE}/announcement.json5`,
+  `${GITCODE_RAW_API_BASE}/announcement.json5?ref=main`,
+];
+const MACHINE_BLACKLIST_URLS = process.env.PDF_GUARD_MACHINE_BLACKLIST_URL
+  ? [process.env.PDF_GUARD_MACHINE_BLACKLIST_URL]
+  : [
+      `${GITCODE_RAW_DIRECT_BASE}/machine-codes.txt`,
+      `${GITCODE_RAW_API_BASE}/machine-codes.txt?ref=main`,
+    ];
 
 function cacheBustedUrl(url, timestamp = Date.now()) {
   return `${url}${url.includes("?") ? "&" : "?"}t=${timestamp}`;
@@ -173,16 +180,34 @@ function normalizeBlacklistMachineCodes(value) {
   return new Set(codes);
 }
 
+async function fetchTextWithFallback(urls, headers) {
+  const now = Date.now();
+  let lastError = null;
+  for (const url of urls) {
+    try {
+      const response = await net.fetch(cacheBustedUrl(url, now), {
+        headers,
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!response.ok) throw new Error(`服务返回 ${response.status}`);
+      return {
+        contentType: response.headers.get("content-type") || "",
+        body: await response.text(),
+      };
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new Error("网络请求失败");
+}
+
 async function fetchMachineBlacklist(machineCode) {
   const now = Date.now();
   try {
-    const response = await net.fetch(cacheBustedUrl(MACHINE_BLACKLIST_URL, now), {
-      headers: { Accept: "text/plain, application/json", "Cache-Control": "no-cache" },
-      signal: AbortSignal.timeout(8000),
+    const { contentType, body } = await fetchTextWithFallback(MACHINE_BLACKLIST_URLS, {
+      Accept: "text/plain, application/json",
+      "Cache-Control": "no-cache",
     });
-    if (!response.ok) throw new Error(`黑名单服务返回 ${response.status}`);
-    const contentType = response.headers.get("content-type") || "";
-    const body = await response.text();
     let parsed = body;
     if (contentType.includes("json") || body.trim().startsWith("{") || body.trim().startsWith("[")) {
       parsed = JSON.parse(body);
@@ -250,98 +275,18 @@ function refreshMachineBlacklist() {
   return blacklistRefreshPromise;
 }
 
-function getUpdateMetadataCachePath() {
-  return path.join(app.getPath("userData"), "update-metadata-cache.json");
-}
+const appUpdater = createAppUpdater({
+  getUserDataPath: () => app.getPath("userData"),
+  getCurrentVersion: () => app.getVersion(),
+  openPath: (targetPath) => shell.openPath(targetPath),
+  showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
+  quitApp: () => app.quit(),
+  log: appendLog,
+});
 
-function compareVersions(left, right) {
-  const parse = (value) => String(value || "")
-    .replace(/^v/i, "")
-    .split("-")[0]
-    .split(".")
-    .map((part) => Number.parseInt(part, 10) || 0);
-  const leftParts = parse(left);
-  const rightParts = parse(right);
-  for (let index = 0; index < Math.max(leftParts.length, rightParts.length, 3); index += 1) {
-    const difference = (leftParts[index] || 0) - (rightParts[index] || 0);
-    if (difference !== 0) return difference;
-  }
-  return 0;
-}
-
-function normalizeUpdateMetadata(value) {
-  if (!value || typeof value !== "object" || typeof value.version !== "string" || !value.version.trim()) {
-    throw new Error("版本信息格式无效");
-  }
-  return {
-    version: value.version.trim().replace(/^v/i, ""),
-    publishedAt: typeof value.publishedAt === "string" ? value.publishedAt : "",
-    releaseNotes: Array.isArray(value.releaseNotes)
-      ? value.releaseNotes.filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean).slice(0, 30)
-      : [],
-  };
-}
-
-function readUpdateMetadataCache() {
-  try {
-    const cache = JSON.parse(fs.readFileSync(getUpdateMetadataCachePath(), "utf8"));
-    if (!cache || typeof cache.checkedAt !== "number") return null;
-    return { ...normalizeUpdateMetadata(cache), checkedAt: cache.checkedAt };
-  } catch {
-    return null;
-  }
-}
-
-
-function writeUpdateMetadataCache(metadata) {
-  fs.writeFileSync(getUpdateMetadataCachePath(), JSON.stringify(metadata), "utf8");
-}
-
-async function getUpdateMetadata(force = false) {
-  const cached = readUpdateMetadataCache();
-  const now = Date.now();
-  if (!force && cached && now - cached.checkedAt < UPDATE_METADATA_MAX_AGE_MS) {
-    return {
-      ok: true,
-      source: "cache",
-      updateAvailable: compareVersions(cached.version, app.getVersion()) > 0,
-      ...cached,
-    };
-  }
-
-  try {
-    const response = await net.fetch(cacheBustedUrl(UPDATE_METADATA_URL, now), {
-      headers: { Accept: "application/json", "Cache-Control": "no-cache" },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!response.ok) {
-      if (response.status === 401 || response.status === 403) {
-        throw new Error(`更新服务未公开访问（${response.status}），请检查更新地址的访问权限`);
-      }
-      throw new Error(`更新服务器返回 ${response.status}`);
-    }
-    const metadata = normalizeUpdateMetadata(await response.json());
-    const result = { ...metadata, checkedAt: now };
-    writeUpdateMetadataCache(result);
-    appendLog("update:metadata", { source: "network", version: metadata.version });
-    return {
-      ok: true,
-      source: "network",
-      updateAvailable: compareVersions(metadata.version, app.getVersion()) > 0,
-      ...result,
-    };
-  } catch (error) {
-    appendLog("update:metadata-error", { message: error.message });
-    if (cached) {
-      return {
-        ok: true,
-        source: "stale-cache",
-        updateAvailable: compareVersions(cached.version, app.getVersion()) > 0,
-        ...cached,
-        message: "网络请求失败，已显示上次获取的更新信息",
-      };
-    }
-    return { ok: false, message: error instanceof Error ? error.message : "暂时无法获取更新信息" };
+function notifyUpdateStatus(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("update:status", payload);
   }
 }
 
@@ -371,12 +316,10 @@ function normalizeAnnouncement(value) {
 
 async function getAnnouncement() {
   try {
-    const response = await net.fetch(cacheBustedUrl(ANNOUNCEMENT_URL), {
-      headers: { Accept: "text/plain, application/json, */*", "Cache-Control": "no-cache" },
-      signal: AbortSignal.timeout(8000),
+    const { body: rawText } = await fetchTextWithFallback(ANNOUNCEMENT_URLS, {
+      Accept: "text/plain, application/json, */*",
+      "Cache-Control": "no-cache",
     });
-    if (!response.ok) throw new Error(`公告服务返回 ${response.status}`);
-    const rawText = await response.text();
     const announcement = normalizeAnnouncement(parseAnnouncementData(rawText));
     appendLog("announcement:fetch", { title: announcement.title });
     return { ok: true, ...announcement };
@@ -477,6 +420,7 @@ app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
   createWindow();
   void refreshMachineBlacklist();
+  appUpdater.cleanupOldUpdates();
 });
 
 app.on("window-all-closed", () => {
@@ -774,7 +718,7 @@ ipcMain.handle("activation:activate", async (_event, licenseKey) => {
   };
 });
 
-ipcMain.handle("update:metadata", async (_event, force) => getUpdateMetadata(Boolean(force)));
+ipcMain.handle("update:metadata", async (_event, force) => appUpdater.getUpdateMetadata(Boolean(force)));
 
 
 ipcMain.handle("announcement:get", getAnnouncement);
@@ -1258,15 +1202,19 @@ ipcMain.handle("pdf:process", async (_event, payload) => {
 });
 
 ipcMain.handle("update:check", async () => {
-  return { ok: false, message: "已关闭在线更新，请使用更新下载" };
+  return appUpdater.getUpdateMetadata(true);
 });
 
 ipcMain.handle("update:download", async () => {
-  return { ok: false, message: "已关闭在线下载更新，请使用更新下载" };
+  return appUpdater.downloadUpdate(notifyUpdateStatus);
 });
 
-ipcMain.handle("update:install", () => {
-  return { ok: false, message: "已关闭在线安装更新，请使用更新下载" };
+ipcMain.handle("update:cancel", async () => {
+  return appUpdater.cancelDownload();
+});
+
+ipcMain.handle("update:install", async () => {
+  return appUpdater.installDownloadedUpdate();
 });
 
 let activeLamaDownload = null;

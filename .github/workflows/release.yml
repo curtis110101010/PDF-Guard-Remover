@@ -52,6 +52,14 @@ jobs:
             release/latest.yml
           generate_release_notes: true
 
+      - name: Upload Windows x64 artifact for GitCode sync
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-win-x64
+          path: release/*-x64.exe
+          if-no-files-found: error
+          retention-days: 1
+
   build-windows-x86:
     runs-on: windows-latest
 
@@ -98,6 +106,14 @@ jobs:
             release/*-ia32.exe
             release/*-ia32.exe.blockmap
           generate_release_notes: true
+
+      - name: Upload Windows ia32 artifact for GitCode sync
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-win-ia32
+          path: release/*-ia32.exe
+          if-no-files-found: error
+          retention-days: 1
 
   build-macos:
     runs-on: macos-15
@@ -151,6 +167,16 @@ jobs:
             release/*.blockmap
             release/latest-mac.yml
           generate_release_notes: true
+
+      - name: Upload macOS arm64 artifacts for GitCode sync
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-mac-arm64
+          path: |
+            release/*-arm64.dmg
+            release/*-arm64.zip
+          if-no-files-found: error
+          retention-days: 1
 
   build-macos-intel:
     runs-on: macos-15-intel
@@ -209,3 +235,42 @@ jobs:
             release/*-x64.dmg.blockmap
             release/*-x64.zip.blockmap
           generate_release_notes: true
+
+      - name: Upload macOS x64 artifacts for GitCode sync
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-mac-x64
+          path: |
+            release/*-x64.dmg
+            release/*-x64.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  sync-gitcode:
+    needs: [build-windows, build-windows-x86, build-macos, build-macos-intel]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Download packaged installers
+        uses: actions/download-artifact@v4
+        with:
+          path: gitcode-artifacts
+
+      - name: Sync installers and release to GitCode
+        env:
+          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+          GITCODE_OWNER: curtis110101010
+          GITCODE_REPO: pdf-guard-remover-released
+          RELEASE_TAG: ${{ github.ref_name }}
+          ARTIFACTS_DIR: gitcode-artifacts
+        run: node scripts/sync-gitcode-release.mjs

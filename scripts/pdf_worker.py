@@ -206,7 +206,7 @@ def is_signature_field(annotation) -> bool:
     field_type = inherited_field_value(annotation, "/FT")
     value = inherited_field_value(annotation, "/V")
     value = value.get_object() if hasattr(value, "get_object") else value
-    if field_type == "/Sig" or (hasattr(value, "get") and value.get("/Type") == "/Sig"):
+    if field_type == "/Sig" or (hasattr(value, "get") and value.get("/Type") in ("/Sig", "/DocTimeStamp")):
         return True
     if annotation.get("/Subtype") == "/Sig":
         return True
@@ -224,7 +224,7 @@ def convert_signature_to_stamp(annotation):
         annotation.pop(NameObject(key), None)
 
 
-def remove_signature_certification(writer: PdfWriter) -> tuple[int, bool]:
+def remove_signature_certification(writer: PdfWriter, delete_signatures: bool = False) -> tuple[int, bool]:
     removed_signatures = 0
     certification_removed = "/Perms" in writer._root_object
     dss_removed = "/DSS" in writer._root_object
@@ -232,6 +232,8 @@ def remove_signature_certification(writer: PdfWriter) -> tuple[int, bool]:
 
     for page_index, page in enumerate(writer.pages):
         annotations = page.get("/Annots")
+        if annotations is not None and hasattr(annotations, "get_object"):
+            annotations = annotations.get_object()
         if not annotations:
             continue
         kept_annotations = ArrayObject()
@@ -243,6 +245,9 @@ def remove_signature_certification(writer: PdfWriter) -> tuple[int, bool]:
 
             seen_sig_objs.add(id(annotation))
             removed_signatures += 1
+            if delete_signatures:
+                # 自动删除所有签名：直接移除签名注释，不压平保留可见外观，也不转为图章注释
+                continue
             rectangle = annotation.get("/Rect")
             appearance_stream = signature_appearance_stream(annotation)
             has_visible_rectangle = (
@@ -311,7 +316,8 @@ def remove_signature_certification(writer: PdfWriter) -> tuple[int, bool]:
         if kept_fields:
             if acroform_modified:
                 acroform[NameObject("/Fields")] = kept_fields
-            acroform.pop(NameObject("/SigFlags"), None)
+            if acroform.pop(NameObject("/SigFlags"), None) is not None:
+                acroform_modified = True
         else:
             writer._root_object.pop(NameObject("/AcroForm"), None)
             acroform_modified = True
@@ -324,17 +330,19 @@ def remove_signature_certification(writer: PdfWriter) -> tuple[int, bool]:
     return removed_signatures, (certification_removed or dss_removed or acroform_modified)
 
 
-def remove_signature_lock(input_path: str) -> int:
+def remove_signature_lock(input_path: str, delete_signatures: bool = False) -> int:
     reader = PdfReader(input_path, strict=False)
-    writer = PdfWriter()
-    writer.clone_document_from_reader(reader)
-    removed_signatures, has_modifications = remove_signature_certification(writer)
-    if not removed_signatures and not has_modifications:
-        return 0
-
-    input_path_obj = Path(input_path)
     temporary_path = None
     try:
+        writer = PdfWriter()
+        writer.clone_document_from_reader(reader)
+        removed_signatures, has_modifications = remove_signature_certification(
+            writer, delete_signatures=delete_signatures
+        )
+        if not removed_signatures and not has_modifications:
+            return 0
+
+        input_path_obj = Path(input_path)
         with tempfile.NamedTemporaryFile(
             prefix=f".{input_path_obj.stem}-signature-",
             suffix=".pdf",
@@ -343,15 +351,140 @@ def remove_signature_lock(input_path: str) -> int:
         ) as temporary:
             temporary_path = temporary.name
             writer.write(temporary)
+        if getattr(reader, "stream", None) is not None:
+            try:
+                reader.stream.close()
+            except Exception:
+                pass
         os.replace(temporary_path, input_path)
         temporary_path = None
+        return max(removed_signatures, 1 if has_modifications else 0)
     finally:
+        if getattr(reader, "stream", None) is not None:
+            try:
+                reader.stream.close()
+            except Exception:
+                pass
         if temporary_path:
             try:
                 os.unlink(temporary_path)
             except FileNotFoundError:
                 pass
-    return max(removed_signatures, 1 if has_modifications else 0)
+
+
+def _is_fitz_signature_xref(document: fitz.Document, xref: int) -> bool:
+    try:
+        current = xref
+        visited = set()
+        while current and current not in visited and len(visited) < 16:
+            visited.add(current)
+            _, ft_val = document.xref_get_key(current, "FT")
+            if ft_val == "/Sig":
+                return True
+            _, subtype_val = document.xref_get_key(current, "Subtype")
+            if subtype_val == "/Sig":
+                return True
+            v_type, v_val = document.xref_get_key(current, "V")
+            if v_type == "xref":
+                m = re.match(r"^(\d+)\s+0\s+R$", str(v_val or "").strip())
+                if m:
+                    _, target_type = document.xref_get_key(int(m.group(1)), "Type")
+                    if target_type in ("/Sig", "/DocTimeStamp"):
+                        return True
+            elif v_type == "dict":
+                v_str = str(v_val or "")
+                if any(tok in v_str for tok in ("/Type /Sig", "/Type/Sig", "/Type /DocTimeStamp", "/Type/DocTimeStamp")):
+                    return True
+            lock_type, lock_val = document.xref_get_key(current, "Lock")
+            if lock_type == "xref":
+                m = re.match(r"^(\d+)\s+0\s+R$", str(lock_val or "").strip())
+                if m:
+                    _, target_type = document.xref_get_key(int(m.group(1)), "Type")
+                    if target_type == "/SigFieldLock":
+                        return True
+            elif lock_type == "dict":
+                lock_str = str(lock_val or "")
+                if "/Type /SigFieldLock" in lock_str or "/Type/SigFieldLock" in lock_str:
+                    return True
+            p_type, p_val = document.xref_get_key(current, "Parent")
+            if p_type == "xref":
+                m = re.match(r"^(\d+)\s+0\s+R$", str(p_val or "").strip())
+                current = int(m.group(1)) if m else 0
+            else:
+                break
+    except Exception:
+        pass
+    return False
+
+
+def remove_signature_annotations_in_doc(document: fitz.Document, page_indices=None) -> int:
+    removed = 0
+    indices = range(document.page_count) if page_indices is None else page_indices
+    for p_idx in indices:
+        if p_idx < 0 or p_idx >= document.page_count:
+            continue
+        handled_by_annots = False
+
+        # 直接通过页面 page_xref 操作 /Annots 数组过滤签名 xref，覆盖 Widget 与自定义签名注释（如 /SM2:Annot、/Sig），
+        # 避免提前持有 Page/Widget 对象引用导致 PyMuPDF reload_page 失败或延迟释放 Windows 文件句柄。
+        try:
+            page_xref = document.page_xref(p_idx)
+            annots_type, annots_val = document.xref_get_key(page_xref, "Annots")
+            arr_xref = None
+            arr_str = None
+            if annots_type == "xref":
+                m = re.match(r"^(\d+)\s+0\s+R$", str(annots_val or "").strip())
+                if m:
+                    arr_xref = int(m.group(1))
+                    arr_str = document.xref_object(arr_xref)
+            elif annots_type == "array":
+                arr_str = str(annots_val or "")
+            elif annots_type in ("null", ""):
+                handled_by_annots = True
+
+            if arr_str is not None and re.match(r"^\[\s*(?:\d+\s+0\s+R\s*)*\]$", arr_str.strip()):
+                handled_by_annots = True
+                annot_xrefs = [int(x) for x in re.findall(r"(\d+)\s+0\s+R", arr_str)]
+                kept_xrefs = []
+                removed_on_page = 0
+                for ax in annot_xrefs:
+                    if _is_fitz_signature_xref(document, ax):
+                        removed_on_page += 1
+                    else:
+                        kept_xrefs.append(ax)
+                if removed_on_page > 0:
+                    removed += removed_on_page
+                    if not kept_xrefs:
+                        document.xref_set_key(page_xref, "Annots", "[]")
+                    else:
+                        new_arr = "[ " + " ".join(f"{ax} 0 R" for ax in kept_xrefs) + " ]"
+                        if arr_xref is not None:
+                            document.update_object(arr_xref, new_arr)
+                        else:
+                            document.xref_set_key(page_xref, "Annots", new_arr)
+        except Exception:
+            pass
+
+        if not handled_by_annots:
+            page = document[p_idx]
+            try:
+                widgets = list(page.widgets() or [])
+            except Exception:
+                widgets = []
+            for w in widgets:
+                try:
+                    is_sig = (
+                        getattr(w, "field_type", None) == getattr(fitz, "PDF_WIDGET_TYPE_SIGNATURE", 6)
+                        or getattr(w, "is_signed", False)
+                        or _is_fitz_signature_xref(document, w.xref)
+                    )
+                    if is_sig:
+                        page.delete_widget(w)
+                        removed += 1
+                except Exception:
+                    continue
+            widgets.clear()
+    return removed
 
 
 def is_screen_annotation(document: fitz.Document, annot: fitz.Annot) -> bool:
@@ -471,7 +604,13 @@ def convert_screen_annotations_to_images(document: fitz.Document) -> int:
     return converted_count
 
 
-def remove_edit_lock(input_path: str, output_path: str, password: str, convert_screens: bool = True) -> tuple[int, int]:
+def remove_edit_lock(
+    input_path: str,
+    output_path: str,
+    password: str,
+    convert_screens: bool = True,
+    delete_signatures: bool = False,
+) -> tuple[int, int]:
     document = fitz.open(input_path)
     converted_screens = 0
     try:
@@ -526,17 +665,27 @@ def remove_edit_lock(input_path: str, output_path: str, password: str, convert_s
     finally:
         if document is not None:
             document.close()
-    removed_signatures = remove_signature_lock(output_path)
+    removed_signatures = remove_signature_lock(output_path, delete_signatures=delete_signatures)
     return removed_signatures, converted_screens
 
 
 def remove_edit_lock_job(file_path: str, output_path: str, password: str, options: dict = None):
     options = options or {}
     convert_screens = bool(options.get("convertScreenAnnotations", True))
-    removed_signatures, converted_screens = remove_edit_lock(file_path, output_path, password, convert_screens=convert_screens)
+    delete_signatures = bool(options.get("deleteAllSignatures", False))
+    removed_signatures, converted_screens = remove_edit_lock(
+        file_path,
+        output_path,
+        password,
+        convert_screens=convert_screens,
+        delete_signatures=delete_signatures,
+    )
     details = []
     if removed_signatures:
-        details.append("已保留签章外观并移除数字签名验证")
+        if delete_signatures:
+            details.append(f"已自动删除 {removed_signatures} 处数字签名")
+        else:
+            details.append("已保留签章外观并移除数字签名验证")
     if converted_screens:
         details.append(f"已将 {converted_screens} 个 Screen 注释/电子图章转换为普通图片")
     message = "已移除编辑限制"
@@ -5089,7 +5238,12 @@ def remove_hard_watermark(
     return native_resolution_pages, max(0, processed_pages - native_resolution_pages), cleanup_options["dpi"]
 
 
-def inspect_pdf_edit_lock(document: fitz.Document, input_path: str = None, password: str = None) -> dict:
+def inspect_pdf_edit_lock(
+    document: fitz.Document,
+    input_path: str = None,
+    password: str = None,
+    delete_signatures: bool = False,
+) -> dict:
     perms = int(document.permissions)
     restrictions = []
 
@@ -5202,6 +5356,7 @@ def inspect_pdf_edit_lock(document: fitz.Document, input_path: str = None, passw
 
     pypdf_sigs = 0
     if input_path and os.path.isfile(input_path):
+        reader = None
         try:
             reader = open_reader(input_path, password)
             root = reader.trailer.get("/Root")
@@ -5216,18 +5371,26 @@ def inspect_pdf_edit_lock(document: fitz.Document, input_path: str = None, passw
                         if "/SigFlags" in acro_obj:
                             has_acro_sigflags = True
                         fields = acro_obj.get("/Fields") or []
+                        fields = fields.get_object() if hasattr(fields, "get_object") else fields
                         for f_ref in fields:
                             f = f_ref.get_object() if hasattr(f_ref, "get_object") else f_ref
                             if is_signature_field(f):
                                 pypdf_sigs += 1
             for page in reader.pages:
                 annots = page.get("/Annots") or []
+                annots = annots.get_object() if hasattr(annots, "get_object") else annots
                 for annot_ref in annots:
                     annot = annot_ref.get_object() if hasattr(annot_ref, "get_object") else annot_ref
                     if is_signature_field(annot):
                         pypdf_sigs += 1
         except Exception:
             pass
+        finally:
+            if reader is not None and getattr(reader, "stream", None) is not None:
+                try:
+                    reader.stream.close()
+                except Exception:
+                    pass
 
     screen_annot_count = 0
     stamp_annot_count = 0
@@ -5244,7 +5407,10 @@ def inspect_pdf_edit_lock(document: fitz.Document, input_path: str = None, passw
     total_sigs = max(sig_count, signed_count, acro_fields_sigs, pypdf_sigs)
 
     if total_sigs > 0:
-        restrictions.append(f"包含 {total_sigs} 处电子签章/数字签名锁定")
+        if delete_signatures:
+            restrictions.append(f"包含 {total_sigs} 处电子签章/数字签名（将自动删除）")
+        else:
+            restrictions.append(f"包含 {total_sigs} 处电子签章/数字签名锁定")
     elif has_perms_lock or has_acro_sigflags or (sig_flags > 0):
         restrictions.append("包含数字签名/只读锁定标记 (SigFlags/Perms)")
 
@@ -5275,7 +5441,13 @@ def inspect_pdf_edit_lock(document: fitz.Document, input_path: str = None, passw
     has_lock = len(restrictions) > 0 or has_sig_lock or document.is_encrypted or (perms not in (-4, 0xFFFFFFFC))
     if has_lock:
         details = "、".join(restrictions) if restrictions else "设置了权限或签章保护"
-        extra_note = "（处理后将保留签章外观并移除数字签名验证锁定）" if has_sig_lock else ""
+        if has_sig_lock:
+            if delete_signatures and (total_sigs > 0 or has_perms_lock or has_acro_sigflags or (sig_flags > 0)):
+                extra_note = "（处理后将自动删除所有数字签名及其外观，并解除签名验证锁定）"
+            else:
+                extra_note = "（处理后将保留签章外观并移除数字签名验证锁定）"
+        else:
+            extra_note = ""
         return {
             "hasLock": True,
             "canRemove": True,
@@ -5331,10 +5503,21 @@ def render_pdf_preview_effect_pipeline(input_path: str, password: str, page_numb
         lock_info = None
 
         if "unlock" in active_modes:
-            lock_info = inspect_pdf_edit_lock(document, input_path=input_path, password=password)
+            delete_signatures = bool(options.get("deleteAllSignatures", False))
+            lock_info = inspect_pdf_edit_lock(
+                document,
+                input_path=input_path,
+                password=password,
+                delete_signatures=delete_signatures,
+            )
             if options.get("convertScreenAnnotations", True):
                 try:
                     convert_screen_annotations_to_images(document)
+                except Exception:
+                    pass
+            if delete_signatures:
+                try:
+                    remove_signature_annotations_in_doc(document)
                 except Exception:
                     pass
             if lock_info.get("hasLock"):
@@ -5530,12 +5713,25 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
     if mode == "unlock":
         document, page, selected_page = open_pdf_preview_page(input_path, password, page_number)
         try:
-            lock_info = inspect_pdf_edit_lock(document, input_path=input_path, password=password)
+            delete_signatures = bool(options.get("deleteAllSignatures", False))
+            lock_info = inspect_pdf_edit_lock(
+                document,
+                input_path=input_path,
+                password=password,
+                delete_signatures=delete_signatures,
+            )
             if options.get("convertScreenAnnotations", True):
                 try:
                     convert_screen_annotations_to_images(document)
                 except Exception:
                     pass
+            page = None
+            if delete_signatures:
+                try:
+                    remove_signature_annotations_in_doc(document, page_indices=[selected_page])
+                except Exception:
+                    pass
+            page = document[selected_page]
             page_pixels = page.rect.width * page.rect.height * PDF_PREVIEW_DISPLAY_SCALE ** 2
             render_scale = PDF_PREVIEW_DISPLAY_SCALE
             if page_pixels > PDF_PREVIEW_DISPLAY_MAX_PIXELS:
@@ -5561,6 +5757,7 @@ def render_pdf_preview_effect(input_path: str, password: str, page_number: int, 
                 "info": lock_info["info"],
             }
         finally:
+            page = None
             document.close()
 
     elif mode == "hardWatermark":
@@ -5861,15 +6058,23 @@ def run_pipeline_file_job(
             step_output = os.path.join(tmp_dir, f"step_{idx}.pdf")
             if mode == "unlock":
                 convert_screens = bool(options.get("convertScreenAnnotations", True))
+                delete_signatures = bool(options.get("deleteAllSignatures", False))
                 removed_signatures, converted_screens = remove_edit_lock(
-                    current_file, step_output, current_password, convert_screens=convert_screens
+                    current_file,
+                    step_output,
+                    current_password,
+                    convert_screens=convert_screens,
+                    delete_signatures=delete_signatures,
                 )
                 current_file = step_output
                 current_password = ""
                 modified_by_any = True
                 details = []
                 if removed_signatures:
-                    details.append("已移除签名锁定")
+                    if delete_signatures:
+                        details.append(f"已删除 {removed_signatures} 处签名")
+                    else:
+                        details.append("已移除签名锁定")
                 if converted_screens:
                     details.append(f"转换 {converted_screens} 个 Screen 注释")
                 step_results.append("已解除权限锁" + (f"（{'，'.join(details)}）" if details else ""))
