@@ -85,9 +85,11 @@
     "nsis": {
       "artifactName": "${name}-setup-${version}-${arch}.${ext}",
       "oneClick": false,
+      "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
-      "createStartMenuShortcut": true
+      "createStartMenuShortcut": true,
+      "include": "scripts/installer.nsh"
     },
     "publish": [
       {
