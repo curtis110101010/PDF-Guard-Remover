@@ -26,7 +26,7 @@
     },
     settings: {
       title: "系统设置",
-      subtitle: "管理存量 PLAIN1 迁移开关与 Resend 找回密码邮件服务测试",
+      subtitle: "查看服务密钥配置状态与 Resend 找回密码邮件服务测试",
     },
   };
 
@@ -196,8 +196,6 @@
     annPreviewUpdated: $("ann-preview-updated"),
     annPreviewContent: $("ann-preview-content"),
 
-    settingAllowPlain1: $("setting-allow-plain1"),
-    plain1StatusBadge: $("plain1-status-badge"),
     settingsEmailStatus: $("settings-email-status"),
     testEmailForm: $("test-email-form"),
     testEmailTo: $("test-email-to"),
@@ -687,12 +685,6 @@
         desc: "用于签发客户端静默离线授权凭据（LEASE1）",
         badgeText: stats.leaseKeyConfigured ? "已配置" : "未配置",
         badgeClass: stats.leaseKeyConfigured ? "badge-success" : "badge-danger",
-      },
-      {
-        title: "PLAIN1 存量迁移策略",
-        desc: "无签名 PLAIN1 离线密钥自助迁移已永久停用；签名的 PDFGR1 / PDFGR2 密钥不受影响",
-        badgeText: "已永久停用",
-        badgeClass: "badge-neutral",
       },
     ];
 
@@ -1848,12 +1840,6 @@
   // Tab 5: System Settings
   // =========================================================================
   function renderSettings(settings) {
-    els.settingAllowPlain1.checked = false;
-    els.settingAllowPlain1.disabled = true;
-
-    els.plain1StatusBadge.textContent = "已永久停用";
-    els.plain1StatusBadge.className = "badge badge-neutral";
-
     const resendConfigured = Boolean(settings.resendConfigured);
     const fromEmail = settings.resendFromEmail || "未设置";
     const leaseKeyConfigured = Boolean(settings.leaseKeyConfigured);
@@ -1885,9 +1871,6 @@
 
   async function loadSettings() {
     state.settings.loading = true;
-    els.settingAllowPlain1.disabled = true;
-    els.plain1StatusBadge.textContent = "已永久停用";
-    els.plain1StatusBadge.className = "badge badge-neutral";
 
     try {
       const res = await apiRequest("/api/admin/settings");
@@ -1901,12 +1884,6 @@
     } finally {
       state.settings.loading = false;
     }
-  }
-
-  async function handleTogglePlain1() {
-    els.settingAllowPlain1.checked = false;
-    els.settingAllowPlain1.disabled = true;
-    showToast("出于安全策略，PLAIN1 无签名迁移已永久停用", "info");
   }
 
   async function handleSendTestEmail(event) {
@@ -2300,7 +2277,6 @@
     els.announcementForm.addEventListener("submit", handleSaveAnnouncement);
 
     // Settings
-    els.settingAllowPlain1.addEventListener("change", handleTogglePlain1);
     els.testEmailForm.addEventListener("submit", handleSendTestEmail);
 
     // Confirm Modal
