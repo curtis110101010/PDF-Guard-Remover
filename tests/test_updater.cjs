@@ -104,16 +104,23 @@ async function runTests() {
     assert.strictEqual(bundle.manifest.version, "0.2.9");
     assert.strictEqual(Object.keys(bundle.manifest.targets).length, 4);
     assert.strictEqual(bundle.manifest.targets["win32-x64"].chunks.length, 3);
+    assert.strictEqual(
+      bundle.manifest.targets["win32-x64"].directUrl,
+      "https://gitcode.com/curtis110101010/pdf-guard-remover-released/releases/download/v0.2.9/pdf-guard-remover-setup-0.2.9-x64.exe",
+    );
     assert.strictEqual(bundle.releaseAssets.length, 5); // 4 primary + 1 mac zip
     assert.ok(fs.existsSync(path.join(stagingDir, "manifest.json")));
     assert.ok(fs.existsSync(path.join(stagingDir, "update.json")));
     assert.ok(fs.existsSync(path.join(stagingDir, "README.md")));
 
-    // Re-point manifest rawBaseUrl to our local HTTP server for end-to-end updater test
+    // Re-point manifest rawBaseUrl to our local HTTP server for chunked end-to-end updater test
     const srv = await createStaticServer(stagingDir);
     try {
       const manifestOnDisk = JSON.parse(fs.readFileSync(path.join(stagingDir, "manifest.json"), "utf8"));
       manifestOnDisk.rawBaseUrl = srv.baseUrl;
+      for (const target of Object.values(manifestOnDisk.targets)) {
+        delete target.directUrl;
+      }
       fs.writeFileSync(path.join(stagingDir, "manifest.json"), JSON.stringify(manifestOnDisk, null, 2));
 
       let spawnedArgs = null;
@@ -346,6 +353,113 @@ async function runTests() {
       assert.ok(Buffer.compare(uploadedFiles[path.basename(winX64File)], winX64Bytes) === 0);
     } finally {
       await new Promise((done) => apiSrv.close(done));
+    }
+
+    // 12. Test directUrl download (no ?t= cache-buster) & 403 chunk fallback
+    const directSrv = await new Promise((resolve) => {
+      const srv = http.createServer((req, res) => {
+        const u = new URL(req.url, "http://127.0.0.1");
+        if (u.pathname === "/manifest.json") {
+          const base = `http://127.0.0.1:${srv.address().port}`;
+          const sha = crypto.createHash("sha256").update(winX64Bytes).digest("hex");
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({
+            version: "0.3.2",
+            tag: "v0.3.2",
+            rawBaseUrl: base,
+            targets: {
+              "win32-x64": {
+                filename: "pdf-guard-remover-setup-0.3.2-x64.exe",
+                size: winX64Bytes.length,
+                sha256: sha,
+                directUrl: `${base}/releases/download/v0.3.2/pdf-guard-remover-setup-0.3.2-x64.exe`,
+                chunks: [
+                  {
+                    path: "packages/win32-x64/pdf-guard-remover-setup-0.3.2-x64.exe.part000",
+                    size: winX64Bytes.length,
+                    sha256: sha,
+                  },
+                ],
+              },
+            },
+          }));
+          return;
+        }
+        if (u.pathname.endsWith(".part000")) {
+          // Simulate GitCode raw 403 block on binary chunks
+          res.writeHead(403, { "Content-Type": "text/plain;charset=utf-8" });
+          res.end("暂不支持预览");
+          return;
+        }
+        if (u.pathname === "/releases/download/v0.3.2/pdf-guard-remover-setup-0.3.2-x64.exe") {
+          // Simulate GitCode release route returning 404 if unexpected ?t= param is appended
+          if (u.search) {
+            res.writeHead(404, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "unexpected query string" }));
+            return;
+          }
+          res.writeHead(302, { Location: "/cdn/pdf-guard-remover-setup-0.3.2-x64.exe?auth_key=mock" });
+          res.end();
+          return;
+        }
+        if (u.pathname === "/cdn/pdf-guard-remover-setup-0.3.2-x64.exe") {
+          res.writeHead(200, {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": winX64Bytes.length,
+          });
+          res.end(winX64Bytes);
+          return;
+        }
+        res.writeHead(404);
+        res.end("Not found");
+      });
+      srv.listen(0, "127.0.0.1", () => resolve(srv));
+    });
+
+    try {
+      const directBase = `http://127.0.0.1:${directSrv.address().port}`;
+      const directUserData = path.join(tempRoot, "userDataDirect");
+      const directUpdater = createAppUpdater({
+        getUserDataPath: () => directUserData,
+        getCurrentVersion: () => "0.3.1",
+        platform: "win32",
+        arch: "x64",
+        releaseRawBase: directBase,
+        legacyUpdateJsonUrl: "",
+      });
+      const directMeta = await directUpdater.getUpdateMetadata(true);
+      assert.strictEqual(directMeta.ok, true);
+      assert.strictEqual(directMeta.downloadSupported, true);
+      const directEvents = [];
+      const directRes = await directUpdater.downloadUpdate((p) => directEvents.push(p));
+      assert.strictEqual(directRes.ok, true, `directUrl download failed: ${directRes.message}`);
+      assert.ok(Buffer.compare(fs.readFileSync(directRes.path), winX64Bytes) === 0);
+      assert.strictEqual(directEvents[directEvents.length - 1].progress.downloadedBytes, winX64Bytes.length);
+    } finally {
+      await new Promise((done) => directSrv.close(done));
+    }
+
+    // 13. Test fallback to chunks when directUrl returns 404
+    const fallbackSrv = await createStaticServer(stagingDir);
+    try {
+      const manifestOnDisk = JSON.parse(fs.readFileSync(path.join(stagingDir, "manifest.json"), "utf8"));
+      manifestOnDisk.rawBaseUrl = fallbackSrv.baseUrl;
+      manifestOnDisk.targets["win32-x64"].directUrl = `${fallbackSrv.baseUrl}/missing-release-asset.exe`;
+      fs.writeFileSync(path.join(stagingDir, "manifest.json"), JSON.stringify(manifestOnDisk, null, 2));
+
+      const fallbackUpdater = createAppUpdater({
+        getUserDataPath: () => path.join(tempRoot, "userDataFallback"),
+        getCurrentVersion: () => "0.2.8",
+        platform: "win32",
+        arch: "x64",
+        releaseRawBase: fallbackSrv.baseUrl,
+        legacyUpdateJsonUrl: "",
+      });
+      const fallbackRes = await fallbackUpdater.downloadUpdate();
+      assert.strictEqual(fallbackRes.ok, true, `fallback to chunks failed: ${fallbackRes.message}`);
+      assert.ok(Buffer.compare(fs.readFileSync(fallbackRes.path), winX64Bytes) === 0);
+    } finally {
+      await fallbackSrv.close();
     }
 
     console.log("All updater & sync tests passed!");

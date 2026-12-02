@@ -90,22 +90,48 @@ function normalizeUpdateMetadata(value) {
     releaseNotes: Array.isArray(value.releaseNotes)
       ? value.releaseNotes.filter((item) => typeof item === "string").map((item) => item.trim()).filter(Boolean).slice(0, 30)
       : [],
+    repo: typeof value.repo === "string" ? value.repo.trim() : "",
     rawBaseUrl: typeof value.rawBaseUrl === "string" ? value.rawBaseUrl.trim().replace(/\/+$/, "") : "",
     targets: normalizeTargets(value.targets),
   };
 }
 
-function summarizePackageInfo(target) {
+function isGitCodeUrl(url) {
+  return /^https?:\/\/([^/]+\.)?gitcode\.com\//i.test(String(url || "").trim());
+}
+
+function deriveGitCodeReleaseAssetUrl(metadata, target) {
+  if (!target?.filename) return "";
+  const releaseUrlMatch = String(target.releaseDownloadUrl || "").trim().match(
+    /^https?:\/\/gitcode\.com\/([^/]+\/[^/]+)\/releases\/tag\/([^/?#]+)/i,
+  );
+  if (releaseUrlMatch) {
+    let tagPart = releaseUrlMatch[2];
+    try {
+      tagPart = decodeURIComponent(tagPart);
+    } catch {}
+    return `https://gitcode.com/${releaseUrlMatch[1]}/releases/download/${encodeURIComponent(tagPart)}/${encodeURIComponent(target.filename)}`;
+  }
+  const repoSlug = String(metadata?.repo || "").trim();
+  const tag = String(metadata?.tag || "").trim();
+  if (/^[^/]+\/[^/]+$/.test(repoSlug) && tag && (isGitCodeUrl(metadata?.rawBaseUrl) || isGitCodeUrl(target.releaseDownloadUrl))) {
+    return `https://gitcode.com/${repoSlug}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(target.filename)}`;
+  }
+  return "";
+}
+
+function summarizePackageInfo(target, metadata = null) {
   if (!target) return null;
   const hasChunks = Array.isArray(target.chunks) && target.chunks.length > 0;
-  const hasDirectUrl = Boolean(target.directUrl);
+  const effectiveDirectUrl = target.directUrl || deriveGitCodeReleaseAssetUrl(metadata, target);
+  const hasDirectUrl = Boolean(effectiveDirectUrl);
   return {
     filename: target.filename,
     size: target.size,
     sha256: target.sha256,
     chunkCount: target.chunks.length,
     hasChunks,
-    directUrl: target.directUrl || "",
+    directUrl: effectiveDirectUrl,
     releaseDownloadUrl: target.releaseDownloadUrl || "",
     downloadSupported: hasChunks || hasDirectUrl,
   };
@@ -270,7 +296,7 @@ function createAppUpdater({
     const currentVersion = getCurrentVersion();
     const updateAvailable = compareVersions(metadata.version, currentVersion) > 0;
     const target = metadata.targets?.[targetKey] || null;
-    const packageInfo = summarizePackageInfo(target);
+    const packageInfo = summarizePackageInfo(target, metadata);
     const localInstallerPath = packageInfo
       ? path.join(getUpdatesDir(), packageInfo.filename)
       : "";
@@ -393,7 +419,9 @@ function createAppUpdater({
       });
       if (res.statusCode < 200 || res.statusCode >= 300) {
         res.resume();
-        throw new Error(`安装包下载失败（HTTP ${res.statusCode}）`);
+        const err = new Error(`安装包下载失败（HTTP ${res.statusCode}）`);
+        err.statusCode = res.statusCode;
+        throw err;
       }
 
       fileStream = fs.createWriteStream(tmpPath);
@@ -401,21 +429,38 @@ function createAppUpdater({
       let received = 0;
 
       await new Promise((resolve, reject) => {
+        let settled = false;
+        let streamEnded = false;
+
+        const cleanupListeners = () => {
+          if (signal) signal.removeEventListener("abort", onAbort);
+        };
+
+        const finishResolve = () => {
+          if (settled) return;
+          settled = true;
+          cleanupListeners();
+          resolve();
+        };
+
+        const finishReject = (err) => {
+          if (settled) return;
+          settled = true;
+          cleanupListeners();
+          reject(err);
+        };
+
         const onAbort = () => {
           res.destroy();
           fileStream.destroy();
           const err = new Error("已取消更新下载");
           err.code = "CANCELED";
-          reject(err);
+          finishReject(err);
         };
         if (signal) {
           if (signal.aborted) return onAbort();
           signal.addEventListener("abort", onAbort, { once: true });
         }
-
-        const cleanupListeners = () => {
-          if (signal) signal.removeEventListener("abort", onAbort);
-        };
 
         res.on("data", (chunk) => {
           received += chunk.length;
@@ -428,21 +473,26 @@ function createAppUpdater({
         });
 
         res.on("error", (err) => {
-          cleanupListeners();
           fileStream.destroy();
-          reject(err);
+          finishReject(err);
+        });
+
+        res.on("close", () => {
+          if (!streamEnded && !settled) {
+            fileStream.destroy();
+            finishReject(new Error("安装包下载连接意外中断，请检查网络后重试"));
+          }
         });
 
         fileStream.on("error", (err) => {
-          cleanupListeners();
           res.destroy();
-          reject(err);
+          finishReject(err);
         });
 
         res.on("end", () => {
+          streamEnded = true;
           fileStream.end(() => {
-            cleanupListeners();
-            resolve();
+            finishResolve();
           });
         });
       });
@@ -500,6 +550,9 @@ function createAppUpdater({
         return await downloadSingleFile(url, destPath, options);
       } catch (error) {
         if (error?.code === "CANCELED") throw error;
+        if ([401, 403, 404, 410].includes(error?.statusCode)) {
+          throw error;
+        }
         lastError = error;
         log("update:chunk-retry", { url, attempt, message: error.message });
       }
@@ -589,7 +642,10 @@ function createAppUpdater({
       }
 
       const target = metadata.targets?.[targetKey];
-      if (!target || (!target.chunks.length && !target.directUrl)) {
+      const explicitDirectUrl = target?.directUrl || "";
+      const derivedDirectUrl = explicitDirectUrl ? "" : deriveGitCodeReleaseAssetUrl(metadata, target);
+      const hasChunks = Boolean(target && target.chunks.length > 0);
+      if (!target || (!hasChunks && !explicitDirectUrl && !derivedDirectUrl)) {
         const message = "当前系统架构暂未配置自动更新包，请前往发行版页面手动获取";
         emit({ status: "error", message });
         return { ok: false, message };
@@ -643,7 +699,7 @@ function createAppUpdater({
         });
       };
 
-      if (target.chunks.length > 0) {
+      const downloadViaChunks = async () => {
         const chunkTempPaths = [];
         const chunkCount = target.chunks.length;
         reportProgress(0, 1, chunkCount, true);
@@ -689,14 +745,62 @@ function createAppUpdater({
         for (const chunkFile of chunkTempPaths) {
           try { if (fs.existsSync(chunkFile)) fs.unlinkSync(chunkFile); } catch {}
         }
-      } else {
+        return totalBytes || completedBytes;
+      };
+
+      const downloadDirect = async (url) => {
         reportProgress(0, 1, 1, true);
-        await downloadWithRetry(cacheBustedUrl(target.directUrl, Date.now()), destPath, {
+        // Do not append cache-busting query strings: release download endpoints (such as GitCode) reject extra params with 404.
+        const written = await downloadWithRetry(url, destPath, {
           expectedSize: target.size,
           expectedSha256: target.sha256,
           signal: controller.signal,
           onBytes: (bytes) => reportProgress(bytes, 1, 1, false),
         });
+        completedBytes = written;
+        return written;
+      };
+
+      const strategies = [];
+      if (explicitDirectUrl) {
+        strategies.push({ kind: "direct", url: explicitDirectUrl });
+        if (hasChunks) strategies.push({ kind: "chunks" });
+      } else if (hasChunks) {
+        if (derivedDirectUrl && isGitCodeUrl(baseRaw)) {
+          strategies.push({ kind: "direct", url: derivedDirectUrl });
+          strategies.push({ kind: "chunks" });
+        } else {
+          strategies.push({ kind: "chunks" });
+          if (derivedDirectUrl) strategies.push({ kind: "direct", url: derivedDirectUrl });
+        }
+      } else if (derivedDirectUrl) {
+        strategies.push({ kind: "direct", url: derivedDirectUrl });
+      }
+
+      let lastStrategyError = null;
+      let finalDownloadedBytes = 0;
+      for (const strategy of strategies) {
+        try {
+          completedBytes = 0;
+          finalDownloadedBytes = strategy.kind === "direct"
+            ? await downloadDirect(strategy.url)
+            : await downloadViaChunks();
+          lastStrategyError = null;
+          break;
+        } catch (error) {
+          if (error?.code === "CANCELED" || controller.signal.aborted) {
+            throw error;
+          }
+          lastStrategyError = error;
+          log("update:download-strategy-failed", {
+            kind: strategy.kind,
+            url: strategy.url || baseRaw,
+            message: error.message,
+          });
+        }
+      }
+      if (lastStrategyError) {
+        throw lastStrategyError;
       }
 
       downloadedInstaller = {
@@ -716,8 +820,8 @@ function createAppUpdater({
         },
         progress: {
           percent: 100,
-          downloadedBytes: target.size || completedBytes,
-          totalBytes: target.size || completedBytes,
+          downloadedBytes: target.size || finalDownloadedBytes || completedBytes,
+          totalBytes: target.size || finalDownloadedBytes || completedBytes,
           speedMBs: 0,
         },
       });

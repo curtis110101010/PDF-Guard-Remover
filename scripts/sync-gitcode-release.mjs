@@ -205,6 +205,7 @@ export function buildSyncBundle({
     const chunked = splitFileIntoChunks(sourceFile, targetKey, stagingDir, chunkSize);
     manifestTargets[targetKey] = {
       ...chunked,
+      directUrl: `https://gitcode.com/${owner}/${repo}/releases/download/${encodeURIComponent(effectiveTag)}/${encodeURIComponent(chunked.filename)}`,
       releaseDownloadUrl: `https://gitcode.com/${owner}/${repo}/releases/tag/${encodeURIComponent(effectiveTag)}`,
     };
   }
