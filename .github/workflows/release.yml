@@ -249,6 +249,7 @@ jobs:
   sync-gitcode:
     needs: [build-windows, build-windows-x86, build-macos, build-macos-intel]
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout

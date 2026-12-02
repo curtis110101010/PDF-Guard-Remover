@@ -1199,7 +1199,7 @@ function App() {
       setUpdateDownloadState((prev) => ({
         ...prev,
         status: "downloaded",
-        message: result.message || "正在自动静默安装更新并重启应用...",
+        message: result.message || "正在启动更新安装程序，完成后将自动重启应用...",
       }));
       return;
     }

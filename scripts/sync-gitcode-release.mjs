@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +11,11 @@ const ROOT_DIR = path.resolve(__dirname, "..");
 const DEFAULT_OWNER = "curtis110101010";
 const DEFAULT_REPO = "pdf-guard-remover-released";
 const DEFAULT_CHUNK_SIZE_BYTES = 48 * 1024 * 1024; // 48 MiB (< 100 MB GitCode single-file push limit)
+const DEFAULT_GIT_BATCH_BYTES = 100 * 1024 * 1024; // Push <= ~100 MiB per staging commit to avoid huge HTTP POST hangs
+const DEFAULT_GIT_TIMEOUT_MS = 120 * 1000;
+const DEFAULT_GIT_PUSH_TIMEOUT_MS = 5 * 60 * 1000;
+const DEFAULT_API_TIMEOUT_MS = 30 * 1000;
+const DEFAULT_UPLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 
 function walkFiles(dir) {
   const results = [];
@@ -269,37 +274,156 @@ export function buildSyncBundle({
 }
 
 function createGitAuthEnv(token, workRoot) {
-  const askpassPath = path.join(workRoot, "git-askpass.sh");
-  fs.writeFileSync(
-    askpassPath,
-    `#!/bin/sh\ncase "$1" in\n  *Username*) echo "oauth2" ;;\n  *) printf '%s\\n' "$GITCODE_TOKEN_VALUE" ;;\nesac\n`,
-    { mode: 0o700 },
-  );
-  return {
+  const env = {
     ...process.env,
-    GIT_ASKPASS: askpassPath,
     GIT_TERMINAL_PROMPT: "0",
-    GITCODE_TOKEN_VALUE: token,
   };
-}
-
-function runGit(cwd, args, env) {
-  const result = spawnSync("git", args, {
-    cwd,
-    env,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  if (result.status !== 0) {
-    const stderr = (result.stderr || "").trim();
-    const stdout = (result.stdout || "").trim();
-    throw new Error(`git ${args.join(" ")} failed (exit ${result.status}): ${stderr || stdout}`);
+  if (token) {
+    const askpassPath = path.join(workRoot, "git-askpass.sh");
+    fs.writeFileSync(
+      askpassPath,
+      `#!/bin/sh\ncase "$1" in\n  *Username*) echo "oauth2" ;;\n  *) printf '%s\\n' "$GITCODE_TOKEN_VALUE" ;;\nesac\n`,
+      { mode: 0o700 },
+    );
+    env.GIT_ASKPASS = askpassPath;
+    env.GITCODE_TOKEN_VALUE = token;
   }
-  return (result.stdout || "").trim();
+  return env;
 }
 
-function pushToGitCodeRepo({ stagingDir, metadataOnlyDir, owner, repo, tag, token, workRoot }) {
-  const remoteUrl = `https://gitcode.com/${owner}/${repo}.git`;
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function runGit(cwd, args, env, { timeoutMs = DEFAULT_GIT_TIMEOUT_MS, streamOutput = false } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", args, {
+      cwd,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let timedOut = false;
+    let killTimer = null;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+      }, 5000);
+    }, timeoutMs);
+
+    child.stdout.on("data", (chunk) => {
+      stdoutChunks.push(chunk);
+      if (streamOutput) process.stdout.write(chunk);
+    });
+    child.stderr.on("data", (chunk) => {
+      stderrChunks.push(chunk);
+      if (streamOutput) process.stderr.write(chunk);
+    });
+
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      reject(err);
+    });
+
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8").trim();
+      const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
+      if (timedOut) {
+        reject(new Error(`git ${args.join(" ")} timed out after ${Math.round(timeoutMs / 1000)}s: ${stderr || stdout}`));
+        return;
+      }
+      if (code !== 0) {
+        reject(new Error(`git ${args.join(" ")} failed (exit ${code ?? signal}): ${stderr || stdout}`));
+        return;
+      }
+      resolve(stdout);
+    });
+  });
+}
+
+async function runGitWithRetry(cwd, args, env, {
+  timeoutMs = DEFAULT_GIT_PUSH_TIMEOUT_MS,
+  retries = 3,
+  streamOutput = true,
+  label = args.join(" "),
+} = {}) {
+  let lastErr;
+  for (let attempt = 1; attempt <= retries; attempt += 1) {
+    try {
+      return await runGit(cwd, args, env, { timeoutMs, streamOutput });
+    } catch (err) {
+      lastErr = err;
+      if (attempt < retries) {
+        const delayMs = attempt * 5000;
+        console.warn(`[warn] ${label} failed (attempt ${attempt}/${retries}): ${err.message}; retrying in ${delayMs / 1000}s...`);
+        await sleep(delayMs);
+      }
+    }
+  }
+  throw lastErr;
+}
+
+async function configureGitRepo(repoDir, branchName, remoteUrl, gitEnv) {
+  await runGit(repoDir, ["init", "-b", branchName], gitEnv);
+  await runGit(repoDir, ["config", "user.name", "github-actions[bot]"], gitEnv);
+  await runGit(repoDir, ["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], gitEnv);
+  await runGit(repoDir, ["config", "http.version", "HTTP/1.1"], gitEnv);
+  await runGit(repoDir, ["config", "http.postBuffer", "524288000"], gitEnv);
+  await runGit(repoDir, ["config", "http.lowSpeedLimit", "10240"], gitEnv);
+  await runGit(repoDir, ["config", "http.lowSpeedTime", "45"], gitEnv);
+  await runGit(repoDir, ["remote", "add", "origin", remoteUrl], gitEnv);
+}
+
+function groupPackageBatches(stagingDir, maxBatchBytes = DEFAULT_GIT_BATCH_BYTES) {
+  const packagesDir = path.join(stagingDir, "packages");
+  const files = walkFiles(packagesDir)
+    .sort((a, b) => a.localeCompare(b))
+    .map((filePath) => ({
+      relPath: path.relative(stagingDir, filePath).replace(/\\/g, "/"),
+      size: fs.statSync(filePath).size,
+    }));
+
+  const batches = [];
+  let currentFiles = [];
+  let currentBytes = 0;
+
+  for (const file of files) {
+    if (currentFiles.length > 0 && currentBytes + file.size > maxBatchBytes) {
+      batches.push({ files: currentFiles, bytes: currentBytes });
+      currentFiles = [];
+      currentBytes = 0;
+    }
+    currentFiles.push(file.relPath);
+    currentBytes += file.size;
+  }
+  if (currentFiles.length > 0) {
+    batches.push({ files: currentFiles, bytes: currentBytes });
+  }
+  return batches;
+}
+
+export async function pushToGitCodeRepo({
+  stagingDir,
+  metadataOnlyDir,
+  owner,
+  repo,
+  tag,
+  token,
+  workRoot,
+  remoteUrlOverride = "",
+  batchBytes = DEFAULT_GIT_BATCH_BYTES,
+}) {
+  const remoteUrl = remoteUrlOverride || `https://gitcode.com/${owner}/${repo}.git`;
   const gitEnv = createGitAuthEnv(token, workRoot);
 
   // 1. Push lightweight metadata-only commit for the release tag so historical tags
@@ -308,33 +432,111 @@ function pushToGitCodeRepo({ stagingDir, metadataOnlyDir, owner, repo, tag, toke
   for (const metaFile of ["README.md", "update.json", "manifest.json"]) {
     fs.copyFileSync(path.join(stagingDir, metaFile), path.join(metadataOnlyDir, metaFile));
   }
-  runGit(metadataOnlyDir, ["init", "-b", "release-tags"], gitEnv);
-  runGit(metadataOnlyDir, ["config", "user.name", "github-actions[bot]"], gitEnv);
-  runGit(metadataOnlyDir, ["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], gitEnv);
-  runGit(metadataOnlyDir, ["add", "-A"], gitEnv);
-  runGit(metadataOnlyDir, ["commit", "-m", `release metadata: ${tag}`], gitEnv);
-  const tagCommitSha = runGit(metadataOnlyDir, ["rev-parse", "HEAD"], gitEnv);
-  runGit(metadataOnlyDir, ["tag", "-f", tag], gitEnv);
-  runGit(metadataOnlyDir, ["remote", "add", "origin", remoteUrl], gitEnv);
-  runGit(metadataOnlyDir, ["push", "--force", "origin", `refs/tags/${tag}`], gitEnv);
+  await configureGitRepo(metadataOnlyDir, "release-tags", remoteUrl, gitEnv);
+  await runGit(metadataOnlyDir, ["add", "-A"], gitEnv);
+  await runGit(metadataOnlyDir, ["commit", "-m", `release metadata: ${tag}`], gitEnv);
+  const tagCommitSha = await runGit(metadataOnlyDir, ["rev-parse", "HEAD"], gitEnv);
+  await runGit(metadataOnlyDir, ["tag", "-f", tag], gitEnv);
+  await runGitWithRetry(
+    metadataOnlyDir,
+    ["push", "--force", "--progress", "origin", `refs/tags/${tag}`],
+    gitEnv,
+    { timeoutMs: DEFAULT_GIT_TIMEOUT_MS, label: `push tag ${tag}` },
+  );
   console.log(`[gitcode] Pushed lightweight tag ${tag} (${tagCommitSha.slice(0, 8)})`);
 
-  // 2. Force-push single orphan commit on main containing latest chunked installers.
-  runGit(stagingDir, ["init", "-b", "main"], gitEnv);
-  runGit(stagingDir, ["config", "user.name", "github-actions[bot]"], gitEnv);
-  runGit(stagingDir, ["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], gitEnv);
-  runGit(stagingDir, ["config", "http.postBuffer", "524288000"], gitEnv);
-  runGit(stagingDir, ["add", "-A"], gitEnv);
-  runGit(stagingDir, ["commit", "-m", `release: ${tag}`], gitEnv);
-  runGit(stagingDir, ["remote", "add", "origin", remoteUrl], gitEnv);
-  runGit(stagingDir, ["push", "--force", "origin", "HEAD:refs/heads/main"], gitEnv);
+  // 2. Push chunk blobs in <= ~100 MiB incremental batches to a temporary staging ref so
+  //    cross-border HTTPS pushes never stall on one ~770 MiB packfile, then atomically
+  //    publish a single clean orphan commit on main reusing those already-uploaded blobs.
+  await configureGitRepo(stagingDir, "main", remoteUrl, gitEnv);
+  const batches = groupPackageBatches(stagingDir, batchBytes);
+  const stagingRef = "refs/heads/_sync-staging";
+
+  if (batches.length > 0) {
+    for (let i = 0; i < batches.length; i += 1) {
+      const batch = batches[i];
+      await runGit(stagingDir, ["add", "--", ...batch.files], gitEnv);
+      await runGit(stagingDir, ["commit", "-m", `sync staging batch ${i + 1}/${batches.length}`], gitEnv);
+      const pushArgs = i === 0
+        ? ["push", "--force", "--progress", "origin", `HEAD:${stagingRef}`]
+        : ["push", "--progress", "origin", `HEAD:${stagingRef}`];
+      console.log(`[gitcode] Uploading chunk batch ${i + 1}/${batches.length} (${formatSizeMB(batch.bytes)})...`);
+      await runGitWithRetry(stagingDir, pushArgs, gitEnv, {
+        timeoutMs: DEFAULT_GIT_PUSH_TIMEOUT_MS,
+        label: `push staging batch ${i + 1}/${batches.length}`,
+      });
+    }
+
+    await runGit(stagingDir, ["add", "-A"], gitEnv);
+    await runGit(stagingDir, ["commit", "-m", `release: ${tag}`], gitEnv);
+    await runGitWithRetry(
+      stagingDir,
+      ["push", "--force", "--progress", "origin", "HEAD:refs/heads/main"],
+      gitEnv,
+      { timeoutMs: DEFAULT_GIT_PUSH_TIMEOUT_MS, label: "publish main branch" },
+    );
+
+    try {
+      await runGit(stagingDir, ["push", "origin", `:${stagingRef}`], gitEnv, { timeoutMs: 30 * 1000 });
+    } catch (cleanupErr) {
+      console.warn(`[warn] Could not delete temporary staging ref ${stagingRef}: ${cleanupErr.message}`);
+    }
+  } else {
+    await runGit(stagingDir, ["add", "-A"], gitEnv);
+    await runGit(stagingDir, ["commit", "-m", `release: ${tag}`], gitEnv);
+    await runGitWithRetry(
+      stagingDir,
+      ["push", "--force", "--progress", "origin", "HEAD:refs/heads/main"],
+      gitEnv,
+      { timeoutMs: DEFAULT_GIT_PUSH_TIMEOUT_MS, label: "publish main branch" },
+    );
+  }
+
   console.log(`[gitcode] Force-pushed latest installers to ${owner}/${repo} main`);
 
   return tagCommitSha;
 }
 
+async function fetchWithRetry(url, makeOptions, { timeoutMs = DEFAULT_API_TIMEOUT_MS, retries = 3, label = url } = {}) {
+  let lastErr;
+  for (let attempt = 1; attempt <= retries; attempt += 1) {
+    let cleanup = null;
+    try {
+      const built = makeOptions ? makeOptions() : {};
+      const { cleanup: optionCleanup, ...fetchOptions } = built;
+      cleanup = optionCleanup || null;
+      const response = await fetch(url, {
+        ...fetchOptions,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if ((response.status === 429 || response.status >= 500) && attempt < retries) {
+        if (cleanup) cleanup();
+        const errBody = await response.text().catch(() => "");
+        const delayMs = attempt * 3000;
+        console.warn(`[warn] ${label} returned HTTP ${response.status} (attempt ${attempt}/${retries}): ${errBody.slice(0, 200)}; retrying in ${delayMs / 1000}s...`);
+        await sleep(delayMs);
+        continue;
+      }
+      return { response, cleanup };
+    } catch (err) {
+      if (cleanup) cleanup();
+      lastErr = err;
+      if (attempt < retries) {
+        const delayMs = attempt * 3000;
+        console.warn(`[warn] ${label} failed (attempt ${attempt}/${retries}): ${err.message}; retrying in ${delayMs / 1000}s...`);
+        await sleep(delayMs);
+      }
+    }
+  }
+  throw lastErr;
+}
+
 async function gitcodeApiJson(url, options = {}) {
-  const response = await fetch(url, options);
+  const { response } = await fetchWithRetry(url, () => options, {
+    timeoutMs: DEFAULT_API_TIMEOUT_MS,
+    retries: 3,
+    label: `${options.method || "GET"} ${url.split("?")[0]}`,
+  });
   const text = await response.text();
   let data = null;
   try {
@@ -428,13 +630,33 @@ export async function publishGitCodeRelease({
     }
     headers["Content-Length"] = String(stat.size);
 
-    const stream = fs.createReadStream(assetPath);
-    const putResp = await fetch(uploadUrl, {
-      method: "PUT",
-      headers,
-      body: stream,
-      duplex: "half",
-    });
+    let putResp;
+    try {
+      const result = await fetchWithRetry(
+        uploadUrl,
+        () => {
+          const stream = fs.createReadStream(assetPath);
+          return {
+            method: "PUT",
+            headers,
+            body: stream,
+            duplex: "half",
+            cleanup: () => {
+              if (!stream.destroyed) stream.destroy();
+            },
+          };
+        },
+        {
+          timeoutMs: DEFAULT_UPLOAD_TIMEOUT_MS,
+          retries: 3,
+          label: `upload ${fileName}`,
+        },
+      );
+      putResp = result.response;
+    } catch (uploadErr) {
+      console.warn(`[warn] Upload failed for ${fileName}: ${uploadErr.message}`);
+      continue;
+    }
 
     if (!putResp.ok) {
       const errBody = await putResp.text().catch(() => "");
@@ -486,7 +708,7 @@ async function main() {
       return;
     }
 
-    const tagCommitSha = pushToGitCodeRepo({
+    const tagCommitSha = await pushToGitCodeRepo({
       stagingDir,
       metadataOnlyDir,
       owner,

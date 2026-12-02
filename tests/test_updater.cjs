@@ -1,4 +1,5 @@
 const assert = require("assert");
+const { execFileSync } = require("child_process");
 const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
@@ -89,7 +90,7 @@ async function runTests() {
 
     // 2. Test sync-gitcode-release bundle generation & GitCode release upload_url flow
     const syncModuleUrl = pathToFileURL(path.resolve(__dirname, "../scripts/sync-gitcode-release.mjs")).href;
-    const { buildSyncBundle, publishGitCodeRelease } = await import(syncModuleUrl);
+    const { buildSyncBundle, publishGitCodeRelease, pushToGitCodeRepo } = await import(syncModuleUrl);
     const bundle = buildSyncBundle({
       artifactsDir,
       stagingDir,
@@ -173,9 +174,9 @@ async function runTests() {
       assert.strictEqual(installRes.ok, true);
       assert.strictEqual(installRes.action, "launched-installer");
       assert.strictEqual(spawnedArgs.cmd, downloadRes.path);
-      assert.deepStrictEqual(spawnedArgs.args, ["/S", "--updated", "--force-run"]);
+      assert.deepStrictEqual(spawnedArgs.args, ["--updated", "--force-run"]);
       assert.strictEqual(spawnedArgs.opts.detached, true);
-      assert.strictEqual(spawnedArgs.opts.windowsHide, true);
+      assert.strictEqual(spawnedArgs.opts.windowsHide, false);
       await new Promise((r) => setTimeout(r, 360));
       assert.strictEqual(quitCalled, true, "Windows update should quit app after launching NSIS installer");
 
@@ -656,6 +657,48 @@ async function runTests() {
     } finally {
       await cloudSrv.close();
     }
+
+    // 15. Test pushToGitCodeRepo incremental batch staging + orphan main + tag push against local bare repo
+    const bareRepoDir = path.join(tempRoot, "bare-release.git");
+    const pushWorkRoot = path.join(tempRoot, "push-work");
+    const pushStagingDir = path.join(pushWorkRoot, "bundle");
+    const pushMetaDir = path.join(pushWorkRoot, "meta-only");
+    fs.mkdirSync(bareRepoDir, { recursive: true });
+    execFileSync("git", ["init", "--bare", bareRepoDir]);
+    buildSyncBundle({
+      artifactsDir,
+      stagingDir: pushStagingDir,
+      owner: "curtis110101010",
+      repo: "pdf-guard-remover-released",
+      tag: "v0.2.9",
+      version: "0.2.9",
+      publishedAt: "2026-12-01",
+      releaseNotes: ["batch push test"],
+      chunkSize: 100 * 1024,
+    });
+    const pushedTagSha = await pushToGitCodeRepo({
+      stagingDir: pushStagingDir,
+      metadataOnlyDir: pushMetaDir,
+      owner: "curtis110101010",
+      repo: "pdf-guard-remover-released",
+      tag: "v0.2.9",
+      token: "",
+      workRoot: pushWorkRoot,
+      remoteUrlOverride: bareRepoDir,
+      batchBytes: 150 * 1024,
+    });
+    const bareRefs = execFileSync("git", ["--git-dir", bareRepoDir, "show-ref"], { encoding: "utf8" });
+    assert.ok(bareRefs.includes("refs/heads/main"), "main branch must exist on bare repo");
+    assert.ok(bareRefs.includes(`${pushedTagSha} refs/tags/v0.2.9`), "tag must point to metadata commit");
+    assert.strictEqual(bareRefs.includes("refs/heads/_sync-staging"), false, "temporary staging ref must be deleted");
+    const mainCommitCount = Number(execFileSync("git", ["--git-dir", bareRepoDir, "rev-list", "--count", "refs/heads/main"], { encoding: "utf8" }).trim());
+    assert.ok(mainCommitCount > 1, "staging batching must split into multiple incremental commits");
+    const mainFiles = execFileSync("git", ["--git-dir", bareRepoDir, "ls-tree", "-r", "--name-only", "refs/heads/main"], { encoding: "utf8" });
+    assert.ok(mainFiles.includes("manifest.json"));
+    assert.ok(mainFiles.includes("packages/win32-x64/"));
+    const tagFiles = execFileSync("git", ["--git-dir", bareRepoDir, "ls-tree", "-r", "--name-only", "refs/tags/v0.2.9"], { encoding: "utf8" });
+    assert.ok(tagFiles.includes("manifest.json"));
+    assert.strictEqual(tagFiles.includes("packages/"), false, "tag commit must remain metadata-only");
 
     console.log("All updater & sync tests passed!");
   } finally {

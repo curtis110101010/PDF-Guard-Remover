@@ -1024,13 +1024,13 @@ function createAppUpdater({
 
     try {
       if (platform === "win32") {
-        const child = spawnProcess(targetPath, ["/S", "--updated", "--force-run"], {
+        const child = spawnProcess(targetPath, ["--updated", "--force-run"], {
           detached: true,
           stdio: "ignore",
-          windowsHide: true,
+          windowsHide: false,
         });
         if (typeof child?.unref === "function") child.unref();
-        log("update:install-launch-win", { targetPath, silent: true });
+        log("update:install-launch-win", { targetPath, silent: false });
         setTimeout(() => {
           try { quitApp(); } catch {}
         }, 300);
@@ -1038,7 +1038,7 @@ function createAppUpdater({
           ok: true,
           action: "launched-installer",
           path: targetPath,
-          message: "正在自动静默安装更新并重启应用...",
+          message: "正在启动更新安装程序，完成后将自动重启应用...",
         };
       }
 
