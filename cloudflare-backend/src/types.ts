@@ -105,6 +105,16 @@ export interface AnnouncementConfig {
   content: string;
 }
 
+export interface UpdateAnnouncementConfig {
+  enabled: boolean;
+  version: string;
+  title: string;
+  publishedAt: string;
+  updatedAt: string;
+  content: string;
+  releaseNotes: string[];
+}
+
 export interface OfflineGrantRow {
   id: string;
   machine_code: string;

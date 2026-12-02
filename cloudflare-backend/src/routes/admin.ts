@@ -16,16 +16,21 @@ import {
 import {
   ADMIN_COOKIE_NAME,
   ANNOUNCEMENT_SETTING_KEY,
+  UPDATE_ANNOUNCEMENT_SETTING_KEY,
   computeExtendedExpiry,
   errorResponse,
   formatUtc8Date,
   formatUtc8DateTime,
   getAdminSessionSecret,
   getAnnouncementConfig,
+  getUpdateAnnouncementConfig,
   isSecureRequest,
   isValidEmail,
+  isValidSemverVersion,
   jsonResponse,
   normalizeEmail,
+  normalizeVersionInput,
+  parseUpdateReleaseNotes,
   readJsonBody,
   requireAdminAuth,
   sendResendEmail,
@@ -38,6 +43,7 @@ import type {
   OfflineGrantStatus,
   PlanType,
   PublicOfflineGrant,
+  UpdateAnnouncementConfig,
   UserRow,
   UserStatus,
 } from "../types.js";
@@ -981,6 +987,114 @@ async function handlePutAnnouncement(request: Request, env: Env): Promise<Respon
   return jsonResponse({ ok: true, announcement });
 }
 
+async function handleGetUpdateAnnouncement(request: Request, env: Env): Promise<Response> {
+  const auth = await requireAdminAuth(request, env);
+  if (!auth.ok) return auth.response;
+
+  const updateAnnouncement = await getUpdateAnnouncementConfig(env.DB);
+  return jsonResponse({ ok: true, updateAnnouncement });
+}
+
+async function handlePutUpdateAnnouncement(request: Request, env: Env): Promise<Response> {
+  const auth = await requireAdminAuth(request, env);
+  if (!auth.ok) return auth.response;
+
+  const parsed = await readJsonBody<{
+    enabled?: unknown;
+    version?: unknown;
+    title?: unknown;
+    publishedAt?: unknown;
+    content?: unknown;
+  }>(request);
+  if (!parsed.ok) return parsed.response;
+
+  if (typeof parsed.data.enabled !== "boolean") {
+    return errorResponse(400, "INVALID_UPDATE_ANNOUNCEMENT", "请明确指定是否启用软件更新日志");
+  }
+  if (
+    parsed.data.version !== undefined &&
+    parsed.data.version !== null &&
+    typeof parsed.data.version !== "string"
+  ) {
+    return errorResponse(400, "INVALID_UPDATE_ANNOUNCEMENT", "版本号格式不正确，请输入如 0.3.2 或 v0.3.2 格式");
+  }
+  if (
+    parsed.data.title !== undefined &&
+    parsed.data.title !== null &&
+    typeof parsed.data.title !== "string"
+  ) {
+    return errorResponse(400, "INVALID_UPDATE_ANNOUNCEMENT", "更新标题格式不正确");
+  }
+  if (
+    parsed.data.publishedAt !== undefined &&
+    parsed.data.publishedAt !== null &&
+    typeof parsed.data.publishedAt !== "string"
+  ) {
+    return errorResponse(400, "INVALID_UPDATE_ANNOUNCEMENT", "发布日期格式不正确");
+  }
+  if (typeof parsed.data.content !== "string") {
+    return errorResponse(400, "INVALID_UPDATE_ANNOUNCEMENT", "更新日志正文格式不正确");
+  }
+
+  const enabled = parsed.data.enabled;
+  const version =
+    parsed.data.version === undefined || parsed.data.version === null
+      ? ""
+      : normalizeVersionInput(parsed.data.version);
+  const title =
+    parsed.data.title === undefined || parsed.data.title === null
+      ? ""
+      : parsed.data.title.trim();
+  const rawPublishedAt =
+    parsed.data.publishedAt === undefined || parsed.data.publishedAt === null
+      ? ""
+      : parsed.data.publishedAt.trim();
+  const content = parsed.data.content.replace(/\r\n/g, "\n").trim();
+
+  if (version && (version.length > 32 || !isValidSemverVersion(version))) {
+    return errorResponse(
+      400,
+      "INVALID_UPDATE_ANNOUNCEMENT",
+      "版本号格式不正确，请输入如 0.3.2 或 v0.3.2 格式",
+    );
+  }
+  if (title.length > 120) {
+    return errorResponse(400, "INVALID_UPDATE_ANNOUNCEMENT", "更新标题长度不能超过 120 个字符");
+  }
+  if (rawPublishedAt.length > 32) {
+    return errorResponse(400, "INVALID_UPDATE_ANNOUNCEMENT", "发布日期长度不能超过 32 个字符");
+  }
+  if (content.length > 10000) {
+    return errorResponse(400, "INVALID_UPDATE_ANNOUNCEMENT", "更新日志正文长度不能超过 10000 个字符");
+  }
+  if (enabled && !content) {
+    return errorResponse(400, "INVALID_UPDATE_ANNOUNCEMENT", "启用软件更新日志时，更新日志正文不能为空");
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const releaseNotes = parseUpdateReleaseNotes(content);
+  const updateAnnouncement: UpdateAnnouncementConfig = {
+    enabled,
+    version,
+    title,
+    publishedAt: rawPublishedAt || (enabled ? formatUtc8Date(nowMs) : ""),
+    updatedAt: formatUtc8DateTime(nowMs),
+    content,
+    releaseNotes,
+  };
+
+  await env.DB.prepare(
+    `INSERT INTO system_settings (key, value, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  )
+    .bind(UPDATE_ANNOUNCEMENT_SETTING_KEY, JSON.stringify(updateAnnouncement), nowIso)
+    .run();
+
+  return jsonResponse({ ok: true, updateAnnouncement });
+}
+
 async function handleListOfflineGrants(
   request: Request,
   env: Env,
@@ -1203,6 +1317,12 @@ export async function handleAdminApi(
   }
   if (pathname === "/api/admin/announcement" && method === "PUT") {
     return handlePutAnnouncement(request, env);
+  }
+  if (pathname === "/api/admin/update-announcement" && method === "GET") {
+    return handleGetUpdateAnnouncement(request, env);
+  }
+  if (pathname === "/api/admin/update-announcement" && method === "PUT") {
+    return handlePutUpdateAnnouncement(request, env);
   }
   if (pathname === "/api/admin/offline-grants" && method === "GET") {
     return handleListOfflineGrants(request, env, url);

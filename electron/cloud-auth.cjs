@@ -1148,6 +1148,82 @@ function createCloudAuthManager({
     return { ok: false, message: "暂时无法获取公告" };
   }
 
+  function parseUpdateReleaseNotes(content) {
+    return String(content || "")
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((line) => line.trim().replace(/^(?:\d+[.、)）]|[-*•·])\s*/, "").trim())
+      .filter(Boolean)
+      .slice(0, 30);
+  }
+
+  async function fetchUpdateAnnouncement({ timeoutMs = 8000 } = {}) {
+    const cloudUrl = `${resolveApiBaseUrl()}/api/v1/update-announcement`;
+    try {
+      if (typeof fetchImpl !== "function") {
+        throw new Error("fetch unavailable");
+      }
+      const init = {
+        method: "GET",
+        cache: "no-store",
+        headers: {
+          Accept: "application/json",
+          "Cache-Control": "no-cache",
+        },
+        signal: typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+          ? AbortSignal.timeout(timeoutMs)
+          : undefined,
+      };
+      const response = await fetchImpl(cloudUrl, init);
+      if (response.status !== 200) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const data = await response.json();
+      if (!data || typeof data !== "object" || data.ok !== true) {
+        throw new Error("invalid cloud update announcement payload");
+      }
+      if (data.enabled === false) {
+        log("update-announcement:fetch", { source: "cloud", enabled: false });
+        return { ok: true, enabled: false };
+      }
+      const version = typeof data.version === "string" ? data.version.trim().replace(/^v/i, "") : "";
+      const title = typeof data.title === "string" ? data.title.trim() : "";
+      const publishedAt = typeof data.publishedAt === "string" ? data.publishedAt.trim() : "";
+      const updatedAt = typeof data.updatedAt === "string" ? data.updatedAt.trim() : "";
+      const content = typeof data.content === "string" ? data.content.replace(/\r\n/g, "\n").trim() : "";
+      const releaseNotes = Array.isArray(data.releaseNotes)
+        ? data.releaseNotes
+            .filter((item) => typeof item === "string")
+            .map((item) => item.trim())
+            .filter(Boolean)
+            .slice(0, 30)
+        : parseUpdateReleaseNotes(content);
+      if (!content && releaseNotes.length === 0) {
+        return { ok: true, enabled: false };
+      }
+      const result = {
+        ok: true,
+        enabled: true,
+        version,
+        title,
+        publishedAt,
+        updatedAt,
+        content: content || releaseNotes.join("\n"),
+        releaseNotes: releaseNotes.length ? releaseNotes : parseUpdateReleaseNotes(content),
+      };
+      log("update-announcement:fetch", {
+        source: "cloud",
+        enabled: true,
+        version: result.version || "*",
+        notesCount: result.releaseNotes.length,
+      });
+      return result;
+    } catch (error) {
+      log("update-announcement:cloud-fetch-failed", { url: cloudUrl, message: error?.message || String(error) });
+      return { ok: false };
+    }
+  }
+
   async function claimRemoteOfflineGrant(machineCode, { timeoutMs = 8000 } = {}) {
     const normalizedMachineCode = String(machineCode || "").trim().toUpperCase();
     if (!normalizedMachineCode) {
@@ -1211,6 +1287,7 @@ function createCloudAuthManager({
     stopHeartbeatTimer,
     startupSync,
     fetchAnnouncement,
+    fetchUpdateAnnouncement,
     claimRemoteOfflineGrant,
     readSession,
     clearSession,

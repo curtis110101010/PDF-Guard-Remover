@@ -161,6 +161,8 @@ npm run deploy
 
 ### 客户端接口（`/api/v1/*`）
 - `GET /api/v1/health`：健康检查
+- `GET /api/v1/announcement`：获取客户端启用中的公告配置
+- `GET /api/v1/update-announcement`：获取控制台启用中的软件更新日志配置
 - `POST /api/v1/auth/register`：邮箱密码注册并签发会话与 24 小时离线凭据
 - `POST /api/v1/auth/login`：登录并按 `max_online_devices` 自动踢出超出上限的最旧设备会话
 - `POST /api/v1/auth/logout`：注销当前设备会话
@@ -175,4 +177,6 @@ npm run deploy
 - `GET /api/admin/stats`
 - `POST /api/admin/cards/generate`、`GET /api/admin/cards`、`POST /api/admin/cards/revoke`
 - `GET /api/admin/users`、`PATCH /api/admin/users/:id`、`POST /api/admin/users/:id/kick`
+- `GET /api/admin/announcement`、`PUT /api/admin/announcement`
+- `GET /api/admin/update-announcement`、`PUT /api/admin/update-announcement`
 - `GET /api/admin/settings`、`PATCH /api/admin/settings`、`POST /api/admin/test-email`

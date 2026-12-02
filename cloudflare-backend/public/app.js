@@ -22,7 +22,7 @@
     },
     announcement: {
       title: "公告管理",
-      subtitle: "在线编辑并实时推送客户端启动公告，支持随时暂停展示",
+      subtitle: "统一编辑并实时发布客户端公告与软件更新日志，支持随时暂停或回退默认说明",
     },
     settings: {
       title: "系统设置",
@@ -94,6 +94,11 @@
       },
     },
     announcement: {
+      subTab: "client",
+      loading: false,
+      data: null,
+    },
+    updateAnnouncement: {
       loading: false,
       data: null,
     },
@@ -177,6 +182,13 @@
     ogTbody: $("og-tbody"),
     ogPagination: $("og-pagination"),
 
+    annSubtabClient: $("ann-subtab-client"),
+    annSubtabUpdate: $("ann-subtab-update"),
+    annSubtabClientBadge: $("ann-subtab-client-badge"),
+    annSubtabUpdateBadge: $("ann-subtab-update-badge"),
+    annPanelClient: $("ann-panel-client"),
+    annPanelUpdate: $("ann-panel-update"),
+
     announcementForm: $("announcement-form"),
     annEnabled: $("ann-enabled"),
     annEnabledBadge: $("ann-enabled-badge"),
@@ -195,6 +207,28 @@
     annPreviewPublished: $("ann-preview-published"),
     annPreviewUpdated: $("ann-preview-updated"),
     annPreviewContent: $("ann-preview-content"),
+
+    updateAnnouncementForm: $("update-announcement-form"),
+    updAnnEnabled: $("upd-ann-enabled"),
+    updAnnEnabledBadge: $("upd-ann-enabled-badge"),
+    updAnnVersion: $("upd-ann-version"),
+    updAnnTitle: $("upd-ann-title"),
+    updAnnTitleCount: $("upd-ann-title-count"),
+    updAnnPublishedAt: $("upd-ann-published-at"),
+    updAnnSetToday: $("upd-ann-set-today"),
+    updAnnContent: $("upd-ann-content"),
+    updAnnContentCount: $("upd-ann-content-count"),
+    updAnnUpdatedAt: $("upd-ann-updated-at"),
+    updAnnError: $("upd-ann-error"),
+    updAnnSubmitBtn: $("upd-ann-submit-btn"),
+    updAnnPreviewStatus: $("upd-ann-preview-status"),
+    updAnnPreviewPausedNote: $("upd-ann-preview-paused-note"),
+    updAnnPreviewTitle: $("upd-ann-preview-title"),
+    updAnnPreviewVersion: $("upd-ann-preview-version"),
+    updAnnPreviewPublished: $("upd-ann-preview-published"),
+    updAnnPreviewUpdated: $("upd-ann-preview-updated"),
+    updAnnPreviewSummary: $("upd-ann-preview-summary"),
+    updAnnPreviewContent: $("upd-ann-preview-content"),
 
     settingsEmailStatus: $("settings-email-status"),
     testEmailForm: $("test-email-form"),
@@ -1692,6 +1726,19 @@
     return `${yyyy}-${mm}-${dd}`;
   }
 
+  function switchAnnouncementSubTab(subTab) {
+    const nextTab = subTab === "update" ? "update" : "client";
+    state.announcement.subTab = nextTab;
+
+    els.annSubtabClient.classList.toggle("is-active", nextTab === "client");
+    els.annSubtabUpdate.classList.toggle("is-active", nextTab === "update");
+    els.annSubtabClient.setAttribute("aria-selected", nextTab === "client" ? "true" : "false");
+    els.annSubtabUpdate.setAttribute("aria-selected", nextTab === "update" ? "true" : "false");
+
+    els.annPanelClient.hidden = nextTab !== "client";
+    els.annPanelUpdate.hidden = nextTab !== "update";
+  }
+
   function syncAnnouncementPreview() {
     const enabled = Boolean(els.annEnabled.checked);
     const title = els.annTitle.value.trim();
@@ -1708,6 +1755,8 @@
     els.annEnabledBadge.className = statusClass;
     els.annPreviewStatus.textContent = statusText;
     els.annPreviewStatus.className = statusClass;
+    els.annSubtabClientBadge.textContent = statusText;
+    els.annSubtabClientBadge.className = statusClass;
     els.annPreviewPausedNote.hidden = enabled;
 
     els.annPreviewTitle.textContent = title || "（未填写公告标题）";
@@ -1753,27 +1802,148 @@
     syncAnnouncementPreview();
   }
 
-  async function loadAnnouncement() {
+  async function loadClientAnnouncement() {
     state.announcement.loading = true;
     setAnnouncementFormDisabled(true);
     els.annEnabledBadge.textContent = "加载中";
     els.annEnabledBadge.className = "badge badge-neutral";
     els.annPreviewStatus.textContent = "加载中";
     els.annPreviewStatus.className = "badge badge-neutral";
+    els.annSubtabClientBadge.textContent = "加载中";
+    els.annSubtabClientBadge.className = "badge badge-neutral";
 
     try {
       const res = await apiRequest("/api/admin/announcement");
       applyAnnouncementData(res.announcement || {});
-      markUpdatedNow();
+      return true;
     } catch (err) {
       if (err.status !== 401) {
         showToast(err.message || "加载公告配置失败", "danger");
         els.annError.textContent = err.message || "加载公告配置失败，请点击右上角刷新重试";
         els.annError.hidden = false;
       }
+      return false;
     } finally {
       state.announcement.loading = false;
       setAnnouncementFormDisabled(false);
+    }
+  }
+
+  function parseUpdateNotesPreview(content) {
+    return String(content || "")
+      .replace(/\r\n/g, "\n")
+      .split("\n")
+      .map((line) => line.trim().replace(/^(?:\d+[.、)）]|[-*•·])\s*/, "").trim())
+      .filter(Boolean)
+      .slice(0, 30);
+  }
+
+  function syncUpdateAnnouncementPreview() {
+    const enabled = Boolean(els.updAnnEnabled.checked);
+    const version = els.updAnnVersion.value.trim().replace(/^v/i, "");
+    const title = els.updAnnTitle.value.trim();
+    const publishedAt = els.updAnnPublishedAt.value.trim();
+    const content = els.updAnnContent.value;
+    const updatedAt = (state.updateAnnouncement.data && state.updateAnnouncement.data.updatedAt) || "-";
+
+    els.updAnnTitleCount.textContent = `${els.updAnnTitle.value.length} / 120`;
+    els.updAnnContentCount.textContent = `${content.length} / 10000`;
+
+    const statusText = enabled ? "已启用" : "未启用";
+    const statusClass = `badge ${enabled ? "badge-success" : "badge-neutral"}`;
+    els.updAnnEnabledBadge.textContent = statusText;
+    els.updAnnEnabledBadge.className = statusClass;
+    els.updAnnPreviewStatus.textContent = statusText;
+    els.updAnnPreviewStatus.className = statusClass;
+    els.annSubtabUpdateBadge.textContent = statusText;
+    els.annSubtabUpdateBadge.className = statusClass;
+    els.updAnnPreviewPausedNote.hidden = enabled;
+
+    const defaultTitle = version ? `更新日志 v${version}` : "更新日志（跟随当前最新版本）";
+    els.updAnnPreviewTitle.textContent = title || defaultTitle;
+    els.updAnnPreviewVersion.textContent = version ? `v${version}` : "跟随当前最新版本";
+    els.updAnnPreviewPublished.textContent = publishedAt || (enabled ? "保存时自动设为今天" : "-");
+    els.updAnnPreviewUpdated.textContent = updatedAt || "-";
+
+    const notes = parseUpdateNotesPreview(content);
+    els.updAnnPreviewSummary.textContent = notes[0] || "点击「立即升级」自动下载并完成安装更新。";
+
+    if (content.trim()) {
+      els.updAnnPreviewContent.textContent = content;
+      els.updAnnPreviewContent.classList.remove("is-empty");
+    } else {
+      els.updAnnPreviewContent.textContent = "（暂无更新日志正文内容）";
+      els.updAnnPreviewContent.classList.add("is-empty");
+    }
+  }
+
+  function setUpdateAnnouncementFormDisabled(disabled) {
+    els.updAnnEnabled.disabled = disabled;
+    els.updAnnVersion.disabled = disabled;
+    els.updAnnTitle.disabled = disabled;
+    els.updAnnPublishedAt.disabled = disabled;
+    els.updAnnSetToday.disabled = disabled;
+    els.updAnnContent.disabled = disabled;
+    els.updAnnSubmitBtn.disabled = disabled;
+  }
+
+  function applyUpdateAnnouncementData(raw) {
+    const data = {
+      enabled: Boolean(raw && raw.enabled === true),
+      version: String((raw && raw.version) || ""),
+      title: String((raw && raw.title) || ""),
+      publishedAt: String((raw && raw.publishedAt) || ""),
+      updatedAt: String((raw && raw.updatedAt) || "-"),
+      content: String((raw && raw.content) || ""),
+    };
+    state.updateAnnouncement.data = data;
+
+    els.updAnnEnabled.checked = data.enabled;
+    els.updAnnVersion.value = data.version;
+    els.updAnnTitle.value = data.title;
+    els.updAnnPublishedAt.value = data.publishedAt;
+    els.updAnnContent.value = data.content;
+    els.updAnnUpdatedAt.textContent = data.updatedAt || "-";
+    els.updAnnError.hidden = true;
+    els.updAnnError.textContent = "";
+
+    syncUpdateAnnouncementPreview();
+  }
+
+  async function loadUpdateAnnouncement() {
+    state.updateAnnouncement.loading = true;
+    setUpdateAnnouncementFormDisabled(true);
+    els.updAnnEnabledBadge.textContent = "加载中";
+    els.updAnnEnabledBadge.className = "badge badge-neutral";
+    els.updAnnPreviewStatus.textContent = "加载中";
+    els.updAnnPreviewStatus.className = "badge badge-neutral";
+    els.annSubtabUpdateBadge.textContent = "加载中";
+    els.annSubtabUpdateBadge.className = "badge badge-neutral";
+
+    try {
+      const res = await apiRequest("/api/admin/update-announcement");
+      applyUpdateAnnouncementData(res.updateAnnouncement || {});
+      return true;
+    } catch (err) {
+      if (err.status !== 401) {
+        showToast(err.message || "加载更新日志配置失败", "danger");
+        els.updAnnError.textContent = err.message || "加载更新日志配置失败，请点击右上角刷新重试";
+        els.updAnnError.hidden = false;
+      }
+      return false;
+    } finally {
+      state.updateAnnouncement.loading = false;
+      setUpdateAnnouncementFormDisabled(false);
+    }
+  }
+
+  async function loadAnnouncement() {
+    const [clientOk, updateOk] = await Promise.all([
+      loadClientAnnouncement(),
+      loadUpdateAnnouncement(),
+    ]);
+    if (clientOk || updateOk) {
+      markUpdatedNow();
     }
   }
 
@@ -1832,6 +2002,80 @@
       }
     } finally {
       els.annSubmitBtn.disabled = false;
+      if (labelSpan) labelSpan.textContent = "保存并发布";
+    }
+  }
+
+  async function handleSaveUpdateAnnouncement(event) {
+    event.preventDefault();
+    const enabled = Boolean(els.updAnnEnabled.checked);
+    const version = els.updAnnVersion.value.trim().replace(/^v/i, "");
+    const title = els.updAnnTitle.value.trim();
+    const publishedAt = els.updAnnPublishedAt.value.trim();
+    const content = els.updAnnContent.value.trim();
+
+    if (version && (version.length > 32 || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version))) {
+      els.updAnnError.textContent = "版本号格式不正确，请输入如 0.3.2 或 v0.3.2 格式";
+      els.updAnnError.hidden = false;
+      els.updAnnVersion.focus();
+      return;
+    }
+    if (title.length > 120) {
+      els.updAnnError.textContent = "更新标题长度不能超过 120 个字符";
+      els.updAnnError.hidden = false;
+      els.updAnnTitle.focus();
+      return;
+    }
+    if (publishedAt.length > 32) {
+      els.updAnnError.textContent = "发布日期长度不能超过 32 个字符";
+      els.updAnnError.hidden = false;
+      els.updAnnPublishedAt.focus();
+      return;
+    }
+    if (content.length > 10000) {
+      els.updAnnError.textContent = "更新日志正文长度不能超过 10000 个字符";
+      els.updAnnError.hidden = false;
+      els.updAnnContent.focus();
+      return;
+    }
+    if (enabled && !content) {
+      els.updAnnError.textContent = "启用软件更新日志时，更新日志正文不能为空";
+      els.updAnnError.hidden = false;
+      els.updAnnContent.focus();
+      return;
+    }
+
+    els.updAnnError.hidden = true;
+    els.updAnnSubmitBtn.disabled = true;
+    const labelSpan = els.updAnnSubmitBtn.querySelector(".btn-label");
+    if (labelSpan) labelSpan.textContent = "正在保存...";
+
+    try {
+      const res = await apiRequest("/api/admin/update-announcement", {
+        method: "PUT",
+        body: {
+          enabled,
+          version,
+          title,
+          publishedAt,
+          content,
+        },
+      });
+      applyUpdateAnnouncementData(
+        res.updateAnnouncement || { enabled, version, title, publishedAt, content, updatedAt: "-" }
+      );
+      markUpdatedNow();
+      showToast(
+        enabled ? "软件更新日志已保存并发布" : "软件更新日志已保存（当前未启用，客户端使用默认日志）",
+        "success"
+      );
+    } catch (err) {
+      if (err.status !== 401) {
+        els.updAnnError.textContent = err.message || "保存软件更新日志失败，请稍后重试";
+        els.updAnnError.hidden = false;
+      }
+    } finally {
+      els.updAnnSubmitBtn.disabled = false;
       if (labelSpan) labelSpan.textContent = "保存并发布";
     }
   }
@@ -2263,6 +2507,9 @@
     });
 
     // Announcement Management
+    els.annSubtabClient.addEventListener("click", () => switchAnnouncementSubTab("client"));
+    els.annSubtabUpdate.addEventListener("click", () => switchAnnouncementSubTab("update"));
+
     els.annEnabled.addEventListener("change", () => {
       els.annError.hidden = true;
       syncAnnouncementPreview();
@@ -2275,6 +2522,32 @@
       syncAnnouncementPreview();
     });
     els.announcementForm.addEventListener("submit", handleSaveAnnouncement);
+
+    els.updAnnEnabled.addEventListener("change", () => {
+      els.updAnnError.hidden = true;
+      syncUpdateAnnouncementPreview();
+    });
+    els.updAnnVersion.addEventListener("input", () => {
+      els.updAnnError.hidden = true;
+      syncUpdateAnnouncementPreview();
+    });
+    els.updAnnTitle.addEventListener("input", () => {
+      els.updAnnError.hidden = true;
+      syncUpdateAnnouncementPreview();
+    });
+    els.updAnnPublishedAt.addEventListener("input", () => {
+      els.updAnnError.hidden = true;
+      syncUpdateAnnouncementPreview();
+    });
+    els.updAnnContent.addEventListener("input", () => {
+      els.updAnnError.hidden = true;
+      syncUpdateAnnouncementPreview();
+    });
+    els.updAnnSetToday.addEventListener("click", () => {
+      els.updAnnPublishedAt.value = getTodayDateString();
+      syncUpdateAnnouncementPreview();
+    });
+    els.updateAnnouncementForm.addEventListener("submit", handleSaveUpdateAnnouncement);
 
     // Settings
     els.testEmailForm.addEventListener("submit", handleSendTestEmail);

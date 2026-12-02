@@ -558,127 +558,303 @@
 
           <!-- Tab 5: Announcement -->
           <section id="tab-announcement" class="tab-panel" hidden>
-            <div class="announcement-grid">
-              <article class="card">
-                <div class="card-header">
-                  <div>
-                    <h3 class="card-title">编辑客户端公告</h3>
-                    <p class="card-desc">配置客户端启动时向用户展示的系统公告，保存后实时生效</p>
-                  </div>
-                </div>
+            <div class="subtab-bar" role="tablist" aria-label="公告类型切换">
+              <button
+                type="button"
+                id="ann-subtab-client"
+                class="subtab-btn is-active"
+                role="tab"
+                aria-selected="true"
+                aria-controls="ann-panel-client"
+                data-ann-subtab="client"
+              >
+                <span>客户端公告</span>
+                <span id="ann-subtab-client-badge" class="badge badge-neutral">加载中</span>
+              </button>
+              <button
+                type="button"
+                id="ann-subtab-update"
+                class="subtab-btn"
+                role="tab"
+                aria-selected="false"
+                aria-controls="ann-panel-update"
+                data-ann-subtab="update"
+              >
+                <span>软件更新日志</span>
+                <span id="ann-subtab-update-badge" class="badge badge-neutral">加载中</span>
+              </button>
+            </div>
 
-                <div class="setting-list">
-                  <div class="setting-row">
-                    <div class="setting-info">
-                      <div class="setting-title-line">
-                        <span class="setting-title">启用公告展示</span>
-                        <span id="ann-enabled-badge" class="badge badge-neutral">加载中</span>
+            <div id="ann-panel-client">
+              <div class="announcement-grid">
+                <article class="card">
+                  <div class="card-header">
+                    <div>
+                      <h3 class="card-title">编辑客户端公告</h3>
+                      <p class="card-desc">配置客户端启动时向用户展示的系统公告，保存后实时生效</p>
+                    </div>
+                  </div>
+
+                  <div class="setting-list">
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <div class="setting-title-line">
+                          <span class="setting-title">启用公告展示</span>
+                          <span id="ann-enabled-badge" class="badge badge-neutral">加载中</span>
+                        </div>
+                        <p class="setting-desc">
+                          开启后客户端启动时向用户弹窗展示；关闭后静默不弹窗。
+                        </p>
                       </div>
-                      <p class="setting-desc">
-                        开启后客户端启动时向用户弹窗展示；关闭后静默不弹窗。
+                      <div class="setting-control">
+                        <label class="switch" aria-label="切换启用公告展示">
+                          <input id="ann-enabled" type="checkbox" />
+                          <span class="switch-track"></span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="card-divider"></div>
+
+                  <form id="announcement-form" class="card-body form-stack" novalidate>
+                    <div class="field">
+                      <div class="field-label-row">
+                        <label for="ann-title" class="field-label">公告标题</label>
+                        <span id="ann-title-count" class="muted-meta tabular-nums">0 / 120</span>
+                      </div>
+                      <input
+                        id="ann-title"
+                        type="text"
+                        maxlength="120"
+                        class="input"
+                        placeholder="例如：软件使用须知与更新公告"
+                      />
+                    </div>
+
+                    <div class="field">
+                      <label for="ann-published-at" class="field-label">发布日期</label>
+                      <div class="input-action-row">
+                        <input
+                          id="ann-published-at"
+                          type="text"
+                          maxlength="32"
+                          class="input tabular-nums"
+                          placeholder="YYYY-MM-DD"
+                        />
+                        <button type="button" id="ann-set-today" class="btn btn-secondary btn-sm">设为今天</button>
+                      </div>
+                      <p class="field-hint">
+                        留空保存时将自动填入当天日期（YYYY-MM-DD）。
                       </p>
                     </div>
-                    <div class="setting-control">
-                      <label class="switch" aria-label="切换启用公告展示">
-                        <input id="ann-enabled" type="checkbox" />
-                        <span class="switch-track"></span>
-                      </label>
+
+                    <div class="field">
+                      <div class="field-label-row">
+                        <label for="ann-content" class="field-label">公告正文</label>
+                        <span id="ann-content-count" class="muted-meta tabular-nums">0 / 10000</span>
+                      </div>
+                      <textarea
+                        id="ann-content"
+                        rows="10"
+                        maxlength="10000"
+                        class="textarea"
+                        placeholder="请输入公告正文内容，支持多行换行分段展示"
+                      ></textarea>
+                    </div>
+
+                    <div id="ann-error" class="alert alert-danger" role="alert" hidden></div>
+
+                    <div class="form-footer-row">
+                      <span class="muted-meta tabular-nums">
+                        最近更新：<strong id="ann-updated-at">-</strong>
+                      </span>
+                      <button id="ann-submit-btn" type="submit" class="btn btn-primary">
+                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                          <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+                          <polyline points="17 21 17 13 7 13 7 21" />
+                          <polyline points="7 3 7 8 15 8" />
+                        </svg>
+                        <span class="btn-label">保存并发布</span>
+                      </button>
+                    </div>
+                  </form>
+                </article>
+
+                <article class="card announcement-preview-card">
+                  <div class="card-header">
+                    <div>
+                      <h3 class="card-title">客户端展示预览</h3>
+                      <p class="card-desc">实时预览客户端公告弹窗中的标题、日期与正文排版</p>
+                    </div>
+                    <span id="ann-preview-status" class="badge badge-neutral">加载中</span>
+                  </div>
+
+                  <div class="card-body">
+                    <div id="ann-preview-paused-note" class="alert alert-info preview-paused-note" hidden>
+                      当前公告处于暂停展示状态，客户端启动时将静默不弹窗；手动点击公告入口将显示暂无最新公告。
+                    </div>
+
+                    <div class="announcement-preview-sheet">
+                      <h4 id="ann-preview-title" class="announcement-preview-title">加载中...</h4>
+                      <div class="announcement-preview-meta tabular-nums">
+                        <span>发布日期：<strong id="ann-preview-published">-</strong></span>
+                        <span class="meta-dot">·</span>
+                        <span>最近更新：<strong id="ann-preview-updated">-</strong></span>
+                      </div>
+                      <div class="card-divider"></div>
+                      <div id="ann-preview-content" class="announcement-preview-content"></div>
                     </div>
                   </div>
-                </div>
+                </article>
+              </div>
+            </div>
 
-                <div class="card-divider"></div>
-
-                <form id="announcement-form" class="card-body form-stack" novalidate>
-                  <div class="field">
-                    <div class="field-label-row">
-                      <label for="ann-title" class="field-label">公告标题</label>
-                      <span id="ann-title-count" class="muted-meta tabular-nums">0 / 120</span>
+            <div id="ann-panel-update" hidden>
+              <div class="announcement-grid">
+                <article class="card">
+                  <div class="card-header">
+                    <div>
+                      <h3 class="card-title">编辑软件更新日志</h3>
+                      <p class="card-desc">配置客户端检测新版本及更新日志弹窗中展示的版本说明，保存后实时生效；安装包自动下载仍自动联动发行仓库</p>
                     </div>
-                    <input
-                      id="ann-title"
-                      type="text"
-                      maxlength="120"
-                      class="input"
-                      placeholder="例如：软件使用须知与更新公告"
-                    />
                   </div>
 
-                  <div class="field">
-                    <label for="ann-published-at" class="field-label">发布日期</label>
-                    <div class="input-action-row">
+                  <div class="setting-list">
+                    <div class="setting-row">
+                      <div class="setting-info">
+                        <div class="setting-title-line">
+                          <span class="setting-title">启用控制台更新日志</span>
+                          <span id="upd-ann-enabled-badge" class="badge badge-neutral">加载中</span>
+                        </div>
+                        <p class="setting-desc">
+                          开启后覆盖发行仓库的默认更新日志文本；关闭后客户端自动回退使用发行仓库日志。
+                        </p>
+                      </div>
+                      <div class="setting-control">
+                        <label class="switch" aria-label="切换启用控制台更新日志">
+                          <input id="upd-ann-enabled" type="checkbox" />
+                          <span class="switch-track"></span>
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="card-divider"></div>
+
+                  <form id="update-announcement-form" class="card-body form-stack" novalidate>
+                    <div class="form-grid-2">
+                      <div class="field">
+                        <label for="upd-ann-version" class="field-label">适用版本号（可选）</label>
+                        <input
+                          id="upd-ann-version"
+                          type="text"
+                          maxlength="32"
+                          class="input mono tabular-nums"
+                          placeholder="例如：0.3.2（留空适配当前最新版本）"
+                        />
+                        <p class="field-hint">
+                          填写版本号后仅在版本匹配或更新时生效；留空则直接更新当前最新版本的日志。
+                        </p>
+                      </div>
+
+                      <div class="field">
+                        <label for="upd-ann-published-at" class="field-label">发布日期</label>
+                        <div class="input-action-row">
+                          <input
+                            id="upd-ann-published-at"
+                            type="text"
+                            maxlength="32"
+                            class="input tabular-nums"
+                            placeholder="YYYY-MM-DD"
+                          />
+                          <button type="button" id="upd-ann-set-today" class="btn btn-secondary btn-sm">设为今天</button>
+                        </div>
+                        <p class="field-hint">
+                          留空保存时将自动填入当天日期（YYYY-MM-DD）。
+                        </p>
+                      </div>
+                    </div>
+
+                    <div class="field">
+                      <div class="field-label-row">
+                        <label for="upd-ann-title" class="field-label">更新弹窗标题（可选）</label>
+                        <span id="upd-ann-title-count" class="muted-meta tabular-nums">0 / 120</span>
+                      </div>
                       <input
-                        id="ann-published-at"
+                        id="upd-ann-title"
                         type="text"
-                        maxlength="32"
-                        class="input tabular-nums"
-                        placeholder="YYYY-MM-DD"
+                        maxlength="120"
+                        class="input"
+                        placeholder="留空默认显示“发现新版本”或“更新日志”"
                       />
-                      <button type="button" id="ann-set-today" class="btn btn-secondary btn-sm">设为今天</button>
                     </div>
-                    <p class="field-hint">
-                      留空保存时将自动填入当天日期（YYYY-MM-DD）。
-                    </p>
-                  </div>
 
-                  <div class="field">
-                    <div class="field-label-row">
-                      <label for="ann-content" class="field-label">公告正文</label>
-                      <span id="ann-content-count" class="muted-meta tabular-nums">0 / 10000</span>
+                    <div class="field">
+                      <div class="field-label-row">
+                        <label for="upd-ann-content" class="field-label">更新日志正文</label>
+                        <span id="upd-ann-content-count" class="muted-meta tabular-nums">0 / 10000</span>
+                      </div>
+                      <textarea
+                        id="upd-ann-content"
+                        rows="10"
+                        maxlength="10000"
+                        class="textarea"
+                        placeholder="建议每行一条更新说明，第一行将作为客户端顶部提示条摘要展示"
+                      ></textarea>
                     </div>
-                    <textarea
-                      id="ann-content"
-                      rows="10"
-                      maxlength="10000"
-                      class="textarea"
-                      placeholder="请输入公告正文内容，支持多行换行分段展示"
-                    ></textarea>
-                  </div>
 
-                  <div id="ann-error" class="alert alert-danger" role="alert" hidden></div>
+                    <div id="upd-ann-error" class="alert alert-danger" role="alert" hidden></div>
 
-                  <div class="form-footer-row">
-                    <span class="muted-meta tabular-nums">
-                      最近更新：<strong id="ann-updated-at">-</strong>
-                    </span>
-                    <button id="ann-submit-btn" type="submit" class="btn btn-primary">
-                      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
-                        <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
-                        <polyline points="17 21 17 13 7 13 7 21" />
-                        <polyline points="7 3 7 8 15 8" />
-                      </svg>
-                      <span class="btn-label">保存并发布</span>
-                    </button>
-                  </div>
-                </form>
-              </article>
-
-              <article class="card announcement-preview-card">
-                <div class="card-header">
-                  <div>
-                    <h3 class="card-title">客户端展示预览</h3>
-                    <p class="card-desc">实时预览客户端公告弹窗中的标题、日期与正文排版</p>
-                  </div>
-                  <span id="ann-preview-status" class="badge badge-neutral">加载中</span>
-                </div>
-
-                <div class="card-body">
-                  <div id="ann-preview-paused-note" class="alert alert-info preview-paused-note" hidden>
-                    当前公告处于暂停展示状态，客户端启动时将静默不弹窗；手动点击公告入口将显示暂无最新公告。
-                  </div>
-
-                  <div class="announcement-preview-sheet">
-                    <h4 id="ann-preview-title" class="announcement-preview-title">加载中...</h4>
-                    <div class="announcement-preview-meta tabular-nums">
-                      <span>发布日期：<strong id="ann-preview-published">-</strong></span>
-                      <span class="meta-dot">·</span>
-                      <span>最近更新：<strong id="ann-preview-updated">-</strong></span>
+                    <div class="form-footer-row">
+                      <span class="muted-meta tabular-nums">
+                        最近更新：<strong id="upd-ann-updated-at">-</strong>
+                      </span>
+                      <button id="upd-ann-submit-btn" type="submit" class="btn btn-primary">
+                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                          <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+                          <polyline points="17 21 17 13 7 13 7 21" />
+                          <polyline points="7 3 7 8 15 8" />
+                        </svg>
+                        <span class="btn-label">保存并发布</span>
+                      </button>
                     </div>
-                    <div class="card-divider"></div>
-                    <div id="ann-preview-content" class="announcement-preview-content"></div>
+                  </form>
+                </article>
+
+                <article class="card announcement-preview-card">
+                  <div class="card-header">
+                    <div>
+                      <h3 class="card-title">客户端更新日志预览</h3>
+                      <p class="card-desc">实时预览客户端更新提示条与更新日志弹窗展示效果</p>
+                    </div>
+                    <span id="upd-ann-preview-status" class="badge badge-neutral">加载中</span>
                   </div>
-                </div>
-              </article>
+
+                  <div class="card-body">
+                    <div id="upd-ann-preview-paused-note" class="alert alert-info preview-paused-note" hidden>
+                      当前未启用控制台更新日志，客户端将自动使用发行仓库中的默认更新日志。
+                    </div>
+
+                    <div class="announcement-preview-sheet">
+                      <h4 id="upd-ann-preview-title" class="announcement-preview-title">加载中...</h4>
+                      <div class="announcement-preview-meta tabular-nums">
+                        <span>适用版本：<strong id="upd-ann-preview-version">跟随当前最新版本</strong></span>
+                        <span class="meta-dot">·</span>
+                        <span>发布日期：<strong id="upd-ann-preview-published">-</strong></span>
+                        <span class="meta-dot">·</span>
+                        <span>最近更新：<strong id="upd-ann-preview-updated">-</strong></span>
+                      </div>
+                      <div class="update-summary-preview">
+                        <span class="update-summary-label">顶部提示条摘要：</span>
+                        <span id="upd-ann-preview-summary">点击「立即升级」自动下载并完成安装更新。</span>
+                      </div>
+                      <div class="card-divider"></div>
+                      <div id="upd-ann-preview-content" class="announcement-preview-content"></div>
+                    </div>
+                  </div>
+                </article>
+              </div>
             </div>
           </section>
 

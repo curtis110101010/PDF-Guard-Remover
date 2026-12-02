@@ -4002,9 +4002,11 @@ function App() {
         closeOnClickOutside={updateDownloadState.status !== "downloading" && updateDownloadState.status !== "checking" && !installingUpdate}
         withCloseButton={!installingUpdate}
         title={
-          updateInfo?.updateAvailable
-            ? `发现新版本 v${updateInfo.version}`
-            : `更新日志 v${updateInfo?.version || appInfo.version || "0.3.0"}`
+          updateInfo?.title?.trim()
+            ? updateInfo.title.trim()
+            : updateInfo?.updateAvailable
+              ? `发现新版本 v${updateInfo.version}`
+              : `更新日志 v${updateInfo?.version || appInfo.version || "0.3.0"}`
         }
         centered
         size="md"
@@ -4052,11 +4054,17 @@ function App() {
             </Paper>
           )}
 
-          <Stack gap={6}>
-            {displayedChangelog.map((item, index) => (
-              <Text key={`${index}-${item}`} size="sm">{index + 1}. {item}</Text>
-            ))}
-          </Stack>
+          {updateInfo?.announcementContent?.trim() ? (
+            <Text size="sm" style={{ whiteSpace: "pre-line", lineHeight: 1.7 }}>
+              {updateInfo.announcementContent}
+            </Text>
+          ) : (
+            <Stack gap={6}>
+              {displayedChangelog.map((item, index) => (
+                <Text key={`${index}-${item}`} size="sm">{index + 1}. {item}</Text>
+              ))}
+            </Stack>
+          )}
 
           {(updateDownloadState.status === "checking" || updateDownloadState.status === "downloading") && (
             <Paper withBorder p="sm" radius="md">
@@ -6071,7 +6079,24 @@ function App() {
               <Group gap={8} align="center">
                 <Title order={3}>{appInfo.name || "PDF Guard Remover"}</Title>
                   {appInfo.version && (
-                    <Badge size="sm" variant="light" color="gray">
+                    <Badge
+                      size="sm"
+                      variant="light"
+                      color="gray"
+                      style={{ cursor: "pointer" }}
+                      title="点击查看更新日志"
+                      onClick={() => {
+                        setChangelogOpened(true);
+                        void pdfTool
+                          .getUpdateMetadata(true)
+                          .then((response) => {
+                            if (response.ok) {
+                              setUpdateInfo(response);
+                            }
+                          })
+                          .catch(() => undefined);
+                      }}
+                    >
                       v{appInfo.version}
                     </Badge>
                   )}

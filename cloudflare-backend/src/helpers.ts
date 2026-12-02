@@ -10,6 +10,7 @@ import type {
   PublicSession,
   PublicUser,
   SessionRow,
+  UpdateAnnouncementConfig,
   UserRow,
 } from "./types.js";
 
@@ -343,6 +344,7 @@ export async function getSystemSetting(
 }
 
 export const ANNOUNCEMENT_SETTING_KEY = "announcement_config";
+export const UPDATE_ANNOUNCEMENT_SETTING_KEY = "update_announcement_config";
 
 export const DEFAULT_ANNOUNCEMENT: AnnouncementConfig = {
   enabled: true,
@@ -352,6 +354,33 @@ export const DEFAULT_ANNOUNCEMENT: AnnouncementConfig = {
   content:
     "1. 欢迎使用 PDF Guard Remover（PDF 批量解锁与清理工具）！\n2. 本软件支持批量去权限锁、去浮水印/盖章、清理批注与页眉页脚。\n3. 请确保处理前已备份好重要文档，避免误操作导致源文件覆盖。\n4. 如遇到处理异常或新类型水印无法清除，欢迎前往 GitCode 仓库或群内反馈。\n5. 祝您使用愉快！",
 };
+
+export const DEFAULT_UPDATE_ANNOUNCEMENT: UpdateAnnouncementConfig = {
+  enabled: false,
+  version: "",
+  title: "",
+  publishedAt: "",
+  updatedAt: "",
+  content: "",
+  releaseNotes: [],
+};
+
+export function normalizeVersionInput(raw: unknown): string {
+  return String(raw ?? "").trim().replace(/^v/i, "");
+}
+
+export function isValidSemverVersion(version: string): boolean {
+  return /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version);
+}
+
+export function parseUpdateReleaseNotes(content: string): string[] {
+  return String(content || "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim().replace(/^(?:\d+[.、)）]|[-*•·])\s*/, "").trim())
+    .filter(Boolean)
+    .slice(0, 30);
+}
 
 export function formatUtc8Date(nowMs = Date.now()): string {
   const shifted = new Date(nowMs + 8 * 60 * 60 * 1000);
@@ -393,6 +422,37 @@ export async function getAnnouncementConfig(db: D1Database): Promise<Announcemen
     };
   } catch {
     return { ...DEFAULT_ANNOUNCEMENT };
+  }
+}
+
+export async function getUpdateAnnouncementConfig(
+  db: D1Database,
+): Promise<UpdateAnnouncementConfig> {
+  const raw = await getSystemSetting(db, UPDATE_ANNOUNCEMENT_SETTING_KEY, "");
+  if (!raw) {
+    return { ...DEFAULT_UPDATE_ANNOUNCEMENT, releaseNotes: [] };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<UpdateAnnouncementConfig>;
+    const content = typeof parsed.content === "string" ? parsed.content : "";
+    const releaseNotes = Array.isArray(parsed.releaseNotes)
+      ? parsed.releaseNotes
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim())
+          .filter(Boolean)
+          .slice(0, 30)
+      : parseUpdateReleaseNotes(content);
+    return {
+      enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : false,
+      version: typeof parsed.version === "string" ? normalizeVersionInput(parsed.version) : "",
+      title: typeof parsed.title === "string" ? parsed.title : "",
+      publishedAt: typeof parsed.publishedAt === "string" ? parsed.publishedAt : "",
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : "",
+      content,
+      releaseNotes,
+    };
+  } catch {
+    return { ...DEFAULT_UPDATE_ANNOUNCEMENT, releaseNotes: [] };
   }
 }
 

@@ -8,6 +8,7 @@ const { pathToFileURL } = require("url");
 const {
   compareVersions,
   getUpdateTargetKey,
+  mergeUpdateAnnouncement,
   createAppUpdater,
 } = require("../electron/updater.cjs");
 
@@ -460,6 +461,200 @@ async function runTests() {
       assert.ok(Buffer.compare(fs.readFileSync(fallbackRes.path), winX64Bytes) === 0);
     } finally {
       await fallbackSrv.close();
+    }
+
+    // 14. Test mergeUpdateAnnouncement & cloud changelog cache/fallback behaviors
+    const baseManifest = {
+      version: "0.2.9",
+      tag: "v0.2.9",
+      publishedAt: "2026-12-01",
+      releaseNotes: ["默认发布说明"],
+      repo: "curtis110101010/pdf-guard-remover-released",
+      rawBaseUrl: "https://example.invalid",
+      targets: {
+        "win32-x64": {
+          filename: "pdf-guard-remover-setup-0.2.9-x64.exe",
+          size: 1234,
+          sha256: "abc",
+          chunkSize: 0,
+          chunks: [],
+          directUrl: "https://example.invalid/setup.exe",
+          releaseDownloadUrl: "",
+        },
+      },
+    };
+
+    // 14a. Exact version match preserves targets & directUrl while overriding changelog/title/date
+    const matchedMerge = mergeUpdateAnnouncement(baseManifest, {
+      ok: true,
+      enabled: true,
+      version: "0.2.9",
+      title: "v0.2.9 控制台自定义标题",
+      publishedAt: "2026-12-02",
+      updatedAt: "2026-12-02 18:00",
+      content: "1. 控制台第一条说明\n2. 控制台第二条说明",
+      releaseNotes: ["控制台第一条说明", "控制台第二条说明"],
+    });
+    assert.strictEqual(matchedMerge.version, "0.2.9");
+    assert.strictEqual(matchedMerge.title, "v0.2.9 控制台自定义标题");
+    assert.strictEqual(matchedMerge.publishedAt, "2026-12-02");
+    assert.strictEqual(matchedMerge.announcementSource, "cloud");
+    assert.strictEqual(matchedMerge.announcementContent, "1. 控制台第一条说明\n2. 控制台第二条说明");
+    assert.deepStrictEqual(matchedMerge.releaseNotes, ["控制台第一条说明", "控制台第二条说明"]);
+    assert.ok(matchedMerge.targets["win32-x64"], "Exact version match must keep installer targets");
+
+    // 14b. Wildcard empty version applies to manifest while preserving targets
+    const wildcardMerge = mergeUpdateAnnouncement(baseManifest, {
+      ok: true,
+      enabled: true,
+      version: "",
+      title: "通用更新日志标题",
+      publishedAt: "",
+      updatedAt: "2026-12-02 18:05",
+      content: "实时修订的更新日志",
+      releaseNotes: ["实时修订的更新日志"],
+    });
+    assert.strictEqual(wildcardMerge.version, "0.2.9");
+    assert.strictEqual(wildcardMerge.publishedAt, "2026-12-01");
+    assert.strictEqual(wildcardMerge.announcementSource, "cloud");
+    assert.ok(wildcardMerge.targets["win32-x64"], "Wildcard version must keep installer targets");
+
+    // 14c. Newer cloud version clears old targets so old installer is never served
+    const newerMerge = mergeUpdateAnnouncement(baseManifest, {
+      ok: true,
+      enabled: true,
+      version: "0.3.0",
+      title: "即将发布 v0.3.0",
+      publishedAt: "2026-12-03",
+      updatedAt: "2026-12-03 09:00",
+      content: "全新版本预告说明",
+      releaseNotes: ["全新版本预告说明"],
+    });
+    assert.strictEqual(newerMerge.version, "0.3.0");
+    assert.strictEqual(newerMerge.tag, "v0.3.0");
+    assert.deepStrictEqual(newerMerge.targets, {});
+
+    // 14d. Older cloud version does NOT overwrite newer manifest
+    const olderMerge = mergeUpdateAnnouncement(baseManifest, {
+      ok: true,
+      enabled: true,
+      version: "0.2.8",
+      title: "旧版本",
+      publishedAt: "2026-11-01",
+      updatedAt: "2026-11-01 09:00",
+      content: "旧版本说明",
+      releaseNotes: ["旧版本说明"],
+    });
+    assert.strictEqual(olderMerge, baseManifest);
+
+    // 14e. Disabled cloud announcement keeps manifest intact
+    const disabledMerge = mergeUpdateAnnouncement(baseManifest, { ok: true, enabled: false });
+    assert.strictEqual(disabledMerge, baseManifest);
+
+    // 14f. Live propagation within 24h manifest cache & cache bypass when cloud has newer version
+    let manifestHitCount = 0;
+    const cloudSrv = await createStaticServer(stagingDir, {
+      onRequest: (req) => {
+        if (req.url.includes("/manifest.json")) manifestHitCount += 1;
+      },
+    });
+    try {
+      const manifestOnDisk = JSON.parse(fs.readFileSync(path.join(stagingDir, "manifest.json"), "utf8"));
+      manifestOnDisk.rawBaseUrl = cloudSrv.baseUrl;
+      delete manifestOnDisk.targets["win32-x64"].directUrl;
+      fs.writeFileSync(path.join(stagingDir, "manifest.json"), JSON.stringify(manifestOnDisk, null, 2));
+
+      let activeCloudAnn = {
+        ok: true,
+        enabled: true,
+        version: "0.2.9",
+        title: "初版更新日志",
+        publishedAt: "2026-12-02",
+        updatedAt: "2026-12-02 10:00",
+        content: "第一版内容",
+        releaseNotes: ["第一版内容"],
+      };
+      const cloudUpdater = createAppUpdater({
+        getUserDataPath: () => path.join(tempRoot, "userDataCloudMerge"),
+        getCurrentVersion: () => "0.2.8",
+        platform: "win32",
+        arch: "x64",
+        releaseRawBase: cloudSrv.baseUrl,
+        legacyUpdateJsonUrl: "",
+        fetchUpdateAnnouncement: async () => activeCloudAnn,
+      });
+
+      const firstMeta = await cloudUpdater.getUpdateMetadata(false);
+      assert.strictEqual(firstMeta.ok, true);
+      assert.strictEqual(firstMeta.source, "network");
+      assert.strictEqual(firstMeta.title, "初版更新日志");
+      assert.strictEqual(firstMeta.downloadSupported, true);
+      assert.strictEqual(manifestHitCount, 1);
+
+      // Update changelog in admin console within 24h cache -> reflected immediately WITHOUT re-hitting GitCode
+      activeCloudAnn = {
+        ok: true,
+        enabled: true,
+        version: "0.2.9",
+        title: "热更新后的日志标题",
+        publishedAt: "2026-12-02",
+        updatedAt: "2026-12-02 10:15",
+        content: "热更新后的日志正文",
+        releaseNotes: ["热更新后的日志正文"],
+      };
+      const cachedEditedMeta = await cloudUpdater.getUpdateMetadata(false);
+      assert.strictEqual(cachedEditedMeta.ok, true);
+      assert.strictEqual(cachedEditedMeta.source, "cache");
+      assert.strictEqual(cachedEditedMeta.title, "热更新后的日志标题");
+      assert.strictEqual(cachedEditedMeta.announcementContent, "热更新后的日志正文");
+      assert.strictEqual(cachedEditedMeta.downloadSupported, true);
+      assert.strictEqual(manifestHitCount, 1, "Matching version edit must reuse cached manifest targets");
+
+      // Disabling cloud announcement reverts immediately to cached GitCode manifest notes
+      activeCloudAnn = { ok: true, enabled: false };
+      const revertedMeta = await cloudUpdater.getUpdateMetadata(false);
+      assert.strictEqual(revertedMeta.ok, true);
+      assert.strictEqual(revertedMeta.source, "cache");
+      assert.strictEqual(revertedMeta.announcementSource, "manifest");
+      assert.deepStrictEqual(revertedMeta.releaseNotes, ["支持 GitCode 仓库自动更新", "修复若干问题"]);
+      assert.strictEqual(manifestHitCount, 1);
+
+      // Newer cloud version (0.3.0 > 0.2.9) bypasses cache to re-check GitCode, and drops old targets
+      activeCloudAnn = {
+        ok: true,
+        enabled: true,
+        version: "0.3.0",
+        title: "新版本 0.3.0 预告",
+        publishedAt: "2026-12-03",
+        updatedAt: "2026-12-03 10:00",
+        content: "即将上线的功能",
+        releaseNotes: ["即将上线的功能"],
+      };
+      const newerVersionMeta = await cloudUpdater.getUpdateMetadata(false);
+      assert.strictEqual(newerVersionMeta.ok, true);
+      assert.strictEqual(newerVersionMeta.version, "0.3.0");
+      assert.strictEqual(newerVersionMeta.updateAvailable, true);
+      assert.strictEqual(newerVersionMeta.downloadSupported, false);
+      assert.strictEqual(manifestHitCount, 2, "Newer cloud version must check GitCode for fresh targets");
+
+      // GitCode completely unreachable + versioned cloud changelog still returns ok: true with downloadSupported: false
+      const offlineGitcodeUpdater = createAppUpdater({
+        getUserDataPath: () => path.join(tempRoot, "userDataCloudOnly"),
+        getCurrentVersion: () => "0.2.8",
+        platform: "win32",
+        arch: "x64",
+        releaseRawBase: `${cloudSrv.baseUrl}/non-existent-repo`,
+        legacyUpdateJsonUrl: "",
+        fetchUpdateAnnouncement: async () => activeCloudAnn,
+      });
+      const cloudOnlyMeta = await offlineGitcodeUpdater.getUpdateMetadata(true);
+      assert.strictEqual(cloudOnlyMeta.ok, true);
+      assert.strictEqual(cloudOnlyMeta.version, "0.3.0");
+      assert.strictEqual(cloudOnlyMeta.updateAvailable, true);
+      assert.strictEqual(cloudOnlyMeta.downloadSupported, false);
+      assert.strictEqual(cloudOnlyMeta.announcementContent, "即将上线的功能");
+    } finally {
+      await cloudSrv.close();
     }
 
     console.log("All updater & sync tests passed!");

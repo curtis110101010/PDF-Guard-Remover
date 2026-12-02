@@ -248,6 +248,19 @@ async function runTests() {
       content: "第一行内容\n第二行内容",
     },
   };
+  let nextUpdateAnnouncementResponse = {
+    status: 200,
+    json: {
+      ok: true,
+      enabled: false,
+      version: "",
+      title: "",
+      publishedAt: "",
+      updatedAt: "",
+      content: "",
+      releaseNotes: [],
+    },
+  };
   let nextOfflineGrantResponse = {
     status: 200,
     json: { ok: true, granted: false },
@@ -288,6 +301,9 @@ async function runTests() {
     }
     if (method === "GET" && url === "/api/v1/announcement") {
       return nextAnnouncementResponse;
+    }
+    if (method === "GET" && url === "/api/v1/update-announcement") {
+      return nextUpdateAnnouncementResponse;
     }
     if (method === "POST" && url === "/api/v1/offline-grant/claim") {
       return nextOfflineGrantResponse;
@@ -862,6 +878,55 @@ async function runTests() {
     assert.strictEqual(claim503.ok, false);
     assert.strictEqual(claim503.granted, false);
     console.log("[OK] Remote offline-permanent grant claiming tests passed");
+
+    // Test 8: Cloud update announcement (changelog) fetching
+    serverOnline = true;
+    nextUpdateAnnouncementResponse = {
+      status: 200,
+      json: {
+        ok: true,
+        enabled: true,
+        version: "v0.3.2",
+        title: "v0.3.2 更新日志",
+        publishedAt: "2026-12-03",
+        updatedAt: "2026-12-03 10:30",
+        content: "1. 控制台支持编辑更新日志。\r\n2. 优化离线激活稳定性。",
+        releaseNotes: ["控制台支持编辑更新日志。", "优化离线激活稳定性。"],
+      },
+    };
+    const updAnnEnabled = await cloudAuth.fetchUpdateAnnouncement();
+    assert.strictEqual(updAnnEnabled.ok, true);
+    assert.strictEqual(updAnnEnabled.enabled, true);
+    assert.strictEqual(updAnnEnabled.version, "0.3.2");
+    assert.strictEqual(updAnnEnabled.title, "v0.3.2 更新日志");
+    assert.strictEqual(updAnnEnabled.publishedAt, "2026-12-03");
+    assert.strictEqual(updAnnEnabled.updatedAt, "2026-12-03 10:30");
+    assert.strictEqual(updAnnEnabled.content, "1. 控制台支持编辑更新日志。\n2. 优化离线激活稳定性。");
+    assert.deepStrictEqual(updAnnEnabled.releaseNotes, [
+      "控制台支持编辑更新日志。",
+      "优化离线激活稳定性。",
+    ]);
+
+    nextUpdateAnnouncementResponse = {
+      status: 200,
+      json: {
+        ok: true,
+        enabled: false,
+        version: "",
+        title: "",
+        publishedAt: "",
+        updatedAt: "2026-12-03 11:00",
+        content: "",
+        releaseNotes: [],
+      },
+    };
+    const updAnnDisabled = await cloudAuth.fetchUpdateAnnouncement();
+    assert.deepStrictEqual(updAnnDisabled, { ok: true, enabled: false });
+
+    serverOnline = false;
+    const updAnnOffline = await cloudAuth.fetchUpdateAnnouncement();
+    assert.deepStrictEqual(updAnnOffline, { ok: false });
+    console.log("[OK] Cloud update announcement (changelog) tests passed");
   } finally {
     await mock.close();
     fs.rmSync(tempDir, { recursive: true, force: true });

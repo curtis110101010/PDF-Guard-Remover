@@ -213,6 +213,93 @@ function createHttpFetcher() {
   };
 }
 
+function parseCloudReleaseNotes(content) {
+  return String(content || "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim().replace(/^(?:\d+[.、)）]|[-*•·])\s*/, "").trim())
+    .filter(Boolean)
+    .slice(0, 30);
+}
+
+function mergeUpdateAnnouncement(manifestMetadata, cloudAnnouncement) {
+  if (!cloudAnnouncement || !cloudAnnouncement.ok || !cloudAnnouncement.enabled) {
+    return manifestMetadata || null;
+  }
+
+  const cloudVersion = String(cloudAnnouncement.version || "").trim().replace(/^v/i, "");
+  const cloudTitle = typeof cloudAnnouncement.title === "string" ? cloudAnnouncement.title.trim() : "";
+  const cloudPublishedAt = typeof cloudAnnouncement.publishedAt === "string" ? cloudAnnouncement.publishedAt.trim() : "";
+  const cloudUpdatedAt = typeof cloudAnnouncement.updatedAt === "string" ? cloudAnnouncement.updatedAt.trim() : "";
+  const cloudContent = typeof cloudAnnouncement.content === "string"
+    ? cloudAnnouncement.content.replace(/\r\n/g, "\n").trim()
+    : "";
+  const rawCloudNotes = Array.isArray(cloudAnnouncement.releaseNotes)
+    ? cloudAnnouncement.releaseNotes
+        .filter((item) => typeof item === "string")
+        .map((item) => item.trim())
+        .filter(Boolean)
+        .slice(0, 30)
+    : [];
+  const cloudNotes = rawCloudNotes.length ? rawCloudNotes : parseCloudReleaseNotes(cloudContent);
+  const effectiveContent = cloudContent || cloudNotes.join("\n");
+
+  if (!effectiveContent && cloudNotes.length === 0) {
+    return manifestMetadata || null;
+  }
+
+  if (!manifestMetadata) {
+    if (!cloudVersion) {
+      return null;
+    }
+    return {
+      version: cloudVersion,
+      tag: `v${cloudVersion}`,
+      publishedAt: cloudPublishedAt,
+      updatedAt: cloudUpdatedAt,
+      title: cloudTitle,
+      announcementContent: effectiveContent,
+      announcementSource: "cloud",
+      releaseNotes: cloudNotes,
+      repo: "",
+      rawBaseUrl: "",
+      targets: {},
+    };
+  }
+
+  const manifestVersion = String(manifestMetadata.version || "").trim().replace(/^v/i, "");
+  if (!cloudVersion || compareVersions(cloudVersion, manifestVersion) === 0) {
+    return {
+      ...manifestMetadata,
+      title: cloudTitle,
+      publishedAt: cloudPublishedAt || manifestMetadata.publishedAt || "",
+      updatedAt: cloudUpdatedAt,
+      announcementContent: effectiveContent,
+      announcementSource: "cloud",
+      releaseNotes: cloudNotes.length ? cloudNotes : manifestMetadata.releaseNotes,
+    };
+  }
+
+  if (compareVersions(cloudVersion, manifestVersion) > 0) {
+    return {
+      version: cloudVersion,
+      tag: `v${cloudVersion}`,
+      publishedAt: cloudPublishedAt,
+      updatedAt: cloudUpdatedAt,
+      title: cloudTitle,
+      announcementContent: effectiveContent,
+      announcementSource: "cloud",
+      releaseNotes: cloudNotes,
+      repo: manifestMetadata.repo || "",
+      rawBaseUrl: "",
+      targets: {},
+      checkedAt: manifestMetadata.checkedAt,
+    };
+  }
+
+  return manifestMetadata;
+}
+
 function createAppUpdater({
   getUserDataPath,
   getCurrentVersion,
@@ -224,6 +311,7 @@ function createAppUpdater({
   updateJsonUrl,
   legacyUpdateJsonUrl,
   maxAgeMs = DEFAULT_METADATA_MAX_AGE_MS,
+  fetchUpdateAnnouncement = null,
   openPath = async () => "",
   showItemInFolder = () => undefined,
   quitApp = () => undefined,
@@ -319,8 +407,12 @@ function createAppUpdater({
       updateAvailable,
       version: metadata.version,
       tag: metadata.tag,
+      title: metadata.title || "",
       publishedAt: metadata.publishedAt,
+      updatedAt: metadata.updatedAt || "",
       releaseNotes: metadata.releaseNotes,
+      announcementContent: metadata.announcementContent || "",
+      announcementSource: metadata.announcementSource || "manifest",
       checkedAt: metadata.checkedAt,
       targetKey,
       packageInfo,
@@ -328,6 +420,16 @@ function createAppUpdater({
       downloadedPath: alreadyDownloaded ? localInstallerPath : "",
       ...extra,
     };
+  }
+
+  async function safeFetchCloudUpdateAnnouncement() {
+    if (typeof fetchUpdateAnnouncement !== "function") return null;
+    try {
+      return await fetchUpdateAnnouncement();
+    } catch (error) {
+      log("update:cloud-announcement-error", { message: error?.message || String(error) });
+      return null;
+    }
   }
 
   async function fetchJson(url) {
@@ -376,35 +478,81 @@ function createAppUpdater({
     const cached = readMetadataCache();
     const now = Date.now();
     const hasCachedTargets = Boolean(cached?.targets && Object.keys(cached.targets).length > 0);
+    let cloudAnnouncement = null;
+    let cloudFetched = false;
+
     if (!force && cached && hasCachedTargets && now - cached.checkedAt < maxAgeMs) {
-      return buildMetadataResponse(cached, { source: "cache" });
+      cloudAnnouncement = await safeFetchCloudUpdateAnnouncement();
+      cloudFetched = true;
+      const cloudVersion = cloudAnnouncement?.ok && cloudAnnouncement.enabled
+        ? String(cloudAnnouncement.version || "").trim().replace(/^v/i, "")
+        : "";
+      const cloudIsNewerThanCache = Boolean(
+        cloudVersion && compareVersions(cloudVersion, cached.version) > 0,
+      );
+      if (!cloudIsNewerThanCache) {
+        const mergedCached = mergeUpdateAnnouncement(cached, cloudAnnouncement) || cached;
+        return buildMetadataResponse(mergedCached, { source: "cache" });
+      }
     }
 
-    try {
-      const metadata = await fetchLatestMetadata(now);
-      const result = { ...metadata, checkedAt: now };
+    let manifest = null;
+    let manifestError = null;
+
+    if (cloudFetched) {
+      try {
+        manifest = await fetchLatestMetadata(now);
+      } catch (error) {
+        manifestError = error;
+      }
+    } else {
+      const [manifestOutcome, cloudOutcome] = await Promise.allSettled([
+        fetchLatestMetadata(now),
+        safeFetchCloudUpdateAnnouncement(),
+      ]);
+      if (manifestOutcome.status === "fulfilled") {
+        manifest = manifestOutcome.value;
+      } else {
+        manifestError = manifestOutcome.reason;
+      }
+      if (cloudOutcome.status === "fulfilled") {
+        cloudAnnouncement = cloudOutcome.value;
+      }
+    }
+
+    if (manifest) {
+      const result = { ...manifest, checkedAt: now };
       writeMetadataCache(result);
+      const merged = mergeUpdateAnnouncement(result, cloudAnnouncement) || result;
       log("update:metadata", {
         source: "network",
-        version: metadata.version,
+        version: merged.version,
         targetKey,
-        hasTarget: Boolean(metadata.targets?.[targetKey]),
+        hasTarget: Boolean(merged.targets?.[targetKey]),
+        announcementSource: merged.announcementSource || "manifest",
       });
-      return buildMetadataResponse(result, { source: "network" });
-    } catch (error) {
-      log("update:metadata-error", { message: error.message });
-      if (cached) {
-        return buildMetadataResponse(cached, {
-          source: "stale-cache",
-          message: "网络请求失败，已显示上次获取的更新信息",
-        });
-      }
-      return {
-        ok: false,
-        targetKey,
-        message: "暂时无法获取更新信息，请检查网络连接后重试",
-      };
+      return buildMetadataResponse(merged, { source: "network" });
     }
+
+    log("update:metadata-error", { message: manifestError?.message || "暂时无法获取更新信息" });
+    if (cached) {
+      const mergedCached = mergeUpdateAnnouncement(cached, cloudAnnouncement) || cached;
+      return buildMetadataResponse(mergedCached, {
+        source: "stale-cache",
+        message: "网络请求失败，已显示上次获取的更新信息",
+      });
+    }
+
+    const cloudOnly = mergeUpdateAnnouncement(null, cloudAnnouncement);
+    if (cloudOnly) {
+      return buildMetadataResponse({ ...cloudOnly, checkedAt: now }, { source: "network" });
+    }
+
+    return {
+      ok: false,
+      targetKey,
+      message: "暂时无法获取更新信息，请检查网络连接后重试",
+    };
   }
 
   async function downloadSingleFile(url, destPath, { expectedSize = 0, expectedSha256 = "", signal, onBytes } = {}) {
@@ -967,5 +1115,6 @@ module.exports = {
   compareVersions,
   getUpdateTargetKey,
   normalizeUpdateMetadata,
+  mergeUpdateAnnouncement,
   createAppUpdater,
 };

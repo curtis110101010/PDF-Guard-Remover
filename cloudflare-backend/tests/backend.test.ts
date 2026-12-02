@@ -1549,4 +1549,165 @@ describe("PDF Guard Remover Cloudflare Backend", () => {
     expect(cleanSuccess.status).toBe(200);
     expect(cleanSuccess.data.user.activated).toBe(true);
   });
+
+  it("supports admin-managed software update changelog defaults, validation, publish, wildcard, and disable toggle", async () => {
+    // 1. Default public fetch (disabled by default, no auth required, Cache-Control: no-store)
+    const defaultPublic = await ctx.req("GET", "/api/v1/update-announcement");
+    expect(defaultPublic.status).toBe(200);
+    expect(defaultPublic.headers.get("Cache-Control")).toBe("no-store");
+    expect(defaultPublic.data).toEqual({
+      ok: true,
+      enabled: false,
+      version: "",
+      title: "",
+      publishedAt: "",
+      updatedAt: "",
+      content: "",
+      releaseNotes: [],
+    });
+
+    // 2. Admin endpoints require auth
+    const unauthGet = await ctx.req("GET", "/api/admin/update-announcement");
+    expect(unauthGet.status).toBe(401);
+    const unauthPut = await ctx.req("PUT", "/api/admin/update-announcement", {
+      body: { enabled: true, content: "新增功能" },
+    });
+    expect(unauthPut.status).toBe(401);
+
+    const cookie = await ctx.adminLogin();
+    const defaultAdmin = await ctx.req("GET", "/api/admin/update-announcement", { cookie });
+    expect(defaultAdmin.status).toBe(200);
+    expect(defaultAdmin.data.updateAnnouncement).toEqual({
+      enabled: false,
+      version: "",
+      title: "",
+      publishedAt: "",
+      updatedAt: "",
+      content: "",
+      releaseNotes: [],
+    });
+
+    // 3. Validation errors (zero emoji)
+    const badBool = await ctx.req("PUT", "/api/admin/update-announcement", {
+      cookie,
+      body: { enabled: "yes", content: "正文" },
+    });
+    expect(badBool.status).toBe(400);
+    expect(badBool.data.code).toBe("INVALID_UPDATE_ANNOUNCEMENT");
+    expect(EMOJI_REGEX.test(badBool.data.error)).toBe(false);
+
+    const badVersion = await ctx.req("PUT", "/api/admin/update-announcement", {
+      cookie,
+      body: { enabled: true, version: "invalid-ver", content: "修复若干问题" },
+    });
+    expect(badVersion.status).toBe(400);
+    expect(badVersion.data.code).toBe("INVALID_UPDATE_ANNOUNCEMENT");
+    expect(EMOJI_REGEX.test(badVersion.data.error)).toBe(false);
+
+    const emptyEnabled = await ctx.req("PUT", "/api/admin/update-announcement", {
+      cookie,
+      body: { enabled: true, version: "0.3.2", content: "   " },
+    });
+    expect(emptyEnabled.status).toBe(400);
+    expect(emptyEnabled.data.code).toBe("INVALID_UPDATE_ANNOUNCEMENT");
+
+    const tooLongTitle = await ctx.req("PUT", "/api/admin/update-announcement", {
+      cookie,
+      body: { enabled: true, title: "T".repeat(121), content: "修复若干问题" },
+    });
+    expect(tooLongTitle.status).toBe(400);
+    expect(tooLongTitle.data.code).toBe("INVALID_UPDATE_ANNOUNCEMENT");
+
+    const tooLongContent = await ctx.req("PUT", "/api/admin/update-announcement", {
+      cookie,
+      body: { enabled: true, content: "C".repeat(10001) },
+    });
+    expect(tooLongContent.status).toBe(400);
+    expect(tooLongContent.data.code).toBe("INVALID_UPDATE_ANNOUNCEMENT");
+
+    // 4. Publish versioned update changelog ("v0.3.2" -> "0.3.2", empty publishedAt -> UTC+8 date)
+    const published = await ctx.req("PUT", "/api/admin/update-announcement", {
+      cookie,
+      body: {
+        enabled: true,
+        version: "  v0.3.2  ",
+        title: "  v0.3.2 重大体验更新  ",
+        publishedAt: "",
+        content: "1. 更新日志支持从管理控制台实时编辑发布。\r\n2. 优化自动更新与客户端公告稳定性。\r\n- 修复部分极端文档导出细节。",
+      },
+    });
+    expect(published.status).toBe(200);
+    expect(published.data.ok).toBe(true);
+    expect(published.data.updateAnnouncement).toMatchObject({
+      enabled: true,
+      version: "0.3.2",
+      title: "v0.3.2 重大体验更新",
+      content: "1. 更新日志支持从管理控制台实时编辑发布。\n2. 优化自动更新与客户端公告稳定性。\n- 修复部分极端文档导出细节。",
+      releaseNotes: [
+        "更新日志支持从管理控制台实时编辑发布。",
+        "优化自动更新与客户端公告稳定性。",
+        "修复部分极端文档导出细节。",
+      ],
+    });
+    expect(published.data.updateAnnouncement.publishedAt).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(published.data.updateAnnouncement.updatedAt).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+
+    // Public endpoint reflects published update changelog immediately
+    const livePublic = await ctx.req("GET", "/api/v1/update-announcement");
+    expect(livePublic.status).toBe(200);
+    expect(livePublic.data).toEqual({
+      ok: true,
+      ...published.data.updateAnnouncement,
+    });
+
+    // 5. Wildcard empty version supported
+    const wildcard = await ctx.req("PUT", "/api/admin/update-announcement", {
+      cookie,
+      body: {
+        enabled: true,
+        version: "",
+        title: "",
+        publishedAt: "2026-12-03",
+        content: "优化去水印算法精度",
+      },
+    });
+    expect(wildcard.status).toBe(200);
+    expect(wildcard.data.updateAnnouncement.version).toBe("");
+    expect(wildcard.data.updateAnnouncement.publishedAt).toBe("2026-12-03");
+    expect(wildcard.data.updateAnnouncement.releaseNotes).toEqual(["优化去水印算法精度"]);
+
+    // 6. Disable toggle: admin keeps draft while public hides content & releaseNotes
+    const disabled = await ctx.req("PUT", "/api/admin/update-announcement", {
+      cookie,
+      body: {
+        enabled: false,
+        version: "0.3.3",
+        title: "草稿标题",
+        publishedAt: "2026-12-04",
+        content: "草稿更新日志内容",
+      },
+    });
+    expect(disabled.status).toBe(200);
+    expect(disabled.data.updateAnnouncement.enabled).toBe(false);
+    expect(disabled.data.updateAnnouncement.content).toBe("草稿更新日志内容");
+
+    const disabledAdmin = await ctx.req("GET", "/api/admin/update-announcement", { cookie });
+    expect(disabledAdmin.status).toBe(200);
+    expect(disabledAdmin.data.updateAnnouncement.enabled).toBe(false);
+    expect(disabledAdmin.data.updateAnnouncement.version).toBe("0.3.3");
+    expect(disabledAdmin.data.updateAnnouncement.content).toBe("草稿更新日志内容");
+
+    const disabledPublic = await ctx.req("GET", "/api/v1/update-announcement");
+    expect(disabledPublic.status).toBe(200);
+    expect(disabledPublic.data).toEqual({
+      ok: true,
+      enabled: false,
+      version: "",
+      title: "",
+      publishedAt: "",
+      updatedAt: disabled.data.updateAnnouncement.updatedAt,
+      content: "",
+      releaseNotes: [],
+    });
+  });
 });

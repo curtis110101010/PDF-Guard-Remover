@@ -399,6 +399,7 @@ const appUpdater = createAppUpdater({
   getUserDataPath: () => app.getPath("userData"),
   getCurrentVersion: () => app.getVersion(),
   allowEnvOverrides: !app.isPackaged,
+  fetchUpdateAnnouncement: () => cloudAuthManager.fetchUpdateAnnouncement(),
   openPath: (targetPath) => shell.openPath(targetPath),
   showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
   quitApp: () => app.quit(),

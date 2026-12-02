@@ -31,6 +31,7 @@ import {
   errorResponse,
   getAnnouncementConfig,
   getBearerToken,
+  getUpdateAnnouncementConfig,
   isValidCardCodeFormat,
   isValidEmail,
   jsonResponse,
@@ -928,6 +929,31 @@ export async function handleClientApi(
       publishedAt: announcement.publishedAt,
       updatedAt: announcement.updatedAt,
       content: announcement.content,
+    });
+  }
+  if (pathname === "/api/v1/update-announcement" && method === "GET") {
+    const updateAnnouncement = await getUpdateAnnouncementConfig(env.DB);
+    if (!updateAnnouncement.enabled) {
+      return jsonResponse({
+        ok: true,
+        enabled: false,
+        version: "",
+        title: "",
+        publishedAt: "",
+        updatedAt: updateAnnouncement.updatedAt,
+        content: "",
+        releaseNotes: [],
+      });
+    }
+    return jsonResponse({
+      ok: true,
+      enabled: true,
+      version: updateAnnouncement.version,
+      title: updateAnnouncement.title,
+      publishedAt: updateAnnouncement.publishedAt,
+      updatedAt: updateAnnouncement.updatedAt,
+      content: updateAnnouncement.content,
+      releaseNotes: updateAnnouncement.releaseNotes,
     });
   }
   if (pathname === "/api/v1/offline-grant/claim" && method === "POST") {

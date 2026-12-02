@@ -465,8 +465,12 @@ interface UpdateMetadataResponse {
   updateAvailable?: boolean;
   version?: string;
   tag?: string;
+  title?: string;
   publishedAt?: string;
+  updatedAt?: string;
   releaseNotes?: string[];
+  announcementContent?: string;
+  announcementSource?: "cloud" | "manifest";
   checkedAt?: number;
   targetKey?: string;
   packageInfo?: UpdatePackageInfo | null;
