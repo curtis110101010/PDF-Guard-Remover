@@ -1305,3 +1305,66 @@ body {
 .recover-password-result > div {
   min-width: 0;
 }
+
+.tutorial-gif-frame {
+  width: 100%;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #0b1015;
+  line-height: 0;
+}
+
+.tutorial-gif-media {
+  display: block;
+  width: 100%;
+  max-height: 70vh;
+  object-fit: contain;
+  background: #0b1015;
+}
+
+.account-surface-card {
+  background: rgba(255, 255, 255, 0.02);
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+.account-upgrade-card {
+  background: rgba(20, 184, 166, 0.06);
+  border-color: rgba(20, 184, 166, 0.28);
+}
+
+.account-tabular-text,
+.account-tabular-input,
+.header-activation-btn {
+  font-variant-numeric: tabular-nums;
+}
+
+.account-card-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+}
+
+.account-email-text {
+  word-break: break-all;
+}
+
+.account-machine-footer {
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.account-machine-label {
+  min-width: 0;
+  line-height: 1.45;
+  word-break: break-all;
+}
+
+.account-machine-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  color: rgba(255, 255, 255, 0.72);
+  user-select: all;
+}

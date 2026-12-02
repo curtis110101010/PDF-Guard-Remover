@@ -192,10 +192,11 @@ function createAppUpdater({
   getCurrentVersion,
   platform = process.platform,
   arch = process.arch,
-  releaseRawBase = process.env.PDF_GUARD_UPDATE_RAW_BASE || DEFAULT_RELEASE_RAW_BASE,
-  manifestUrl = process.env.PDF_GUARD_UPDATE_MANIFEST_URL || "",
-  updateJsonUrl = process.env.PDF_GUARD_UPDATE_JSON_URL || "",
-  legacyUpdateJsonUrl = process.env.PDF_GUARD_LEGACY_UPDATE_URL || DEFAULT_LEGACY_META_RAW_URL,
+  allowEnvOverrides = true,
+  releaseRawBase,
+  manifestUrl,
+  updateJsonUrl,
+  legacyUpdateJsonUrl,
   maxAgeMs = DEFAULT_METADATA_MAX_AGE_MS,
   openPath = async () => "",
   showItemInFolder = () => undefined,
@@ -203,9 +204,22 @@ function createAppUpdater({
   spawnProcess = spawn,
   log = () => undefined,
 } = {}) {
-  const normalizedBase = String(releaseRawBase || DEFAULT_RELEASE_RAW_BASE).trim().replace(/\/+$/, "");
-  const effectiveManifestUrl = manifestUrl || `${normalizedBase}/manifest.json`;
-  const effectiveUpdateJsonUrl = updateJsonUrl || `${normalizedBase}/update.json`;
+  const effectiveReleaseRawBase = releaseRawBase !== undefined
+    ? releaseRawBase
+    : ((allowEnvOverrides ? process.env.PDF_GUARD_UPDATE_RAW_BASE : "") || DEFAULT_RELEASE_RAW_BASE);
+  const effectiveManifestOverride = manifestUrl !== undefined
+    ? manifestUrl
+    : (allowEnvOverrides ? (process.env.PDF_GUARD_UPDATE_MANIFEST_URL || "") : "");
+  const effectiveUpdateJsonOverride = updateJsonUrl !== undefined
+    ? updateJsonUrl
+    : (allowEnvOverrides ? (process.env.PDF_GUARD_UPDATE_JSON_URL || "") : "");
+  const effectiveLegacyUpdateUrl = legacyUpdateJsonUrl !== undefined
+    ? legacyUpdateJsonUrl
+    : ((allowEnvOverrides ? process.env.PDF_GUARD_LEGACY_UPDATE_URL : "") || DEFAULT_LEGACY_META_RAW_URL);
+  const normalizedBase = String(effectiveReleaseRawBase || DEFAULT_RELEASE_RAW_BASE).trim().replace(/\/+$/, "");
+  const effectiveManifestUrl = effectiveManifestOverride || `${normalizedBase}/manifest.json`;
+  const effectiveUpdateJsonUrl = effectiveUpdateJsonOverride || `${normalizedBase}/update.json`;
+  legacyUpdateJsonUrl = effectiveLegacyUpdateUrl;
   const requestStream = createHttpFetcher();
   const targetKey = getUpdateTargetKey(platform, arch);
 

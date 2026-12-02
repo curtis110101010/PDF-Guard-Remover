@@ -92,6 +92,7 @@ interface UserConfig {
   hardWatermarkBrushScope?: "currentPage" | "allPages";
   excludeDarkColorsOnAnalyze?: boolean;
   customLamaModelPath?: string;
+  colorPickerGuideDismissed?: boolean;
 }
 
 interface NormalizedPageRect {
@@ -177,20 +178,45 @@ interface PdfProcessResponse {
   activationState?: ActivationState;
 }
 
+type PlanType = "none" | "monthly" | "yearly" | "permanent";
+type AuthMode = "trial" | "legacy_offline" | "cloud";
+
+interface CloudUserInfo {
+  id: string;
+  email: string;
+  planType: PlanType;
+  activated: boolean;
+  permanent: boolean;
+  expiresAt: string | null;
+  maxOnlineDevices: number;
+  status: "active" | "banned";
+}
+
 interface ActivationState {
   activated: boolean;
   permanent: boolean;
+  authMode: AuthMode;
   machineCode: string;
   hardwareComplete: boolean;
   trialLimit: number;
   trialUsed: number;
   trialRemaining: number;
+  loggedIn: boolean;
+  user: CloudUserInfo | null;
+  hasLegacyLicense: boolean;
+  legacyKeyType: "PDFGR1" | "PLAIN1" | "PDFGR2" | null;
+  networkVerificationRequired: boolean;
   licensedAt?: string;
   licenseKey?: string;
   blacklisted?: boolean;
-  blacklistCheckedAt?: number;
-  blacklistSource?: "none" | "network" | "error";
+  blacklistCheckedAt?: number | string;
+  blacklistSource?: "none" | "network" | "cache" | "error";
   blacklistReason?: string;
+}
+
+interface SessionEvent {
+  type: "SESSION_KICKED" | "USER_BANNED" | "SESSION_EXPIRED";
+  message: string;
 }
 
 interface ActivationResponse {
@@ -408,6 +434,7 @@ interface UpdateStatusPayload {
 
 interface AnnouncementResponse {
   ok: boolean;
+  enabled?: boolean;
   title?: string;
   content?: string;
   publishedAt?: string;
@@ -477,6 +504,15 @@ interface Window {
     notifyStartupReady: () => void;
     getActivationState: () => Promise<ActivationState>;
     activateLicense: (licenseKey: string) => Promise<ActivationResponse>;
+    authRegister: (email: string, password: string) => Promise<{ ok: boolean; error?: string; code?: string; state: ActivationState }>;
+    authLogin: (email: string, password: string) => Promise<{ ok: boolean; error?: string; code?: string; kickedCount?: number; state: ActivationState }>;
+    authLogout: () => Promise<{ ok: boolean; error?: string; state: ActivationState }>;
+    authSendResetCode: (email: string) => Promise<{ ok: boolean; error?: string; code?: string; devCode?: string }>;
+    authResetPassword: (email: string, code: string, newPassword: string) => Promise<{ ok: boolean; error?: string; code?: string }>;
+    authRedeemCard: (code: string) => Promise<{ ok: boolean; error?: string; code?: string; redeemed?: { planType: PlanType; durationDays: number | null }; state: ActivationState }>;
+    authMigrateLegacy: () => Promise<{ ok: boolean; error?: string; code?: string; addedDays?: number; claimedLegacyCount?: number; state: ActivationState }>;
+    authRefreshState: () => Promise<ActivationState>;
+    onSessionEvent: (callback: (event: SessionEvent) => void) => () => void;
     readClipboard?: () => Promise<string>;
     onActivationStateChanged: (callback: (payload: ActivationState) => void) => () => void;
     getUpdateMetadata: (force?: boolean) => Promise<UpdateMetadataResponse>;

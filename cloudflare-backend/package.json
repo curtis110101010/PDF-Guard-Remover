@@ -1,0 +1,22 @@
+{
+  "name": "pdf-guard-remover-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local --port 8787",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "types": "wrangler types",
+    "db:migrate:local": "wrangler d1 migrations apply pdf-guard-remover-db --local",
+    "db:migrate:remote": "wrangler d1 migrations apply pdf-guard-remover-db --remote",
+    "keygen": "node scripts/generate-lease-keypair.mjs",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1",
+    "wrangler": "^4.14.0"
+  }
+}

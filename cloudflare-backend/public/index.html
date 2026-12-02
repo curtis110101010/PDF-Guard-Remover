@@ -1,0 +1,923 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PDF Guard Remover 后台管理</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23111827' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='18' height='18' rx='4'/%3E%3Cpath d='M8 12h8M8 8h5M8 16h6'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/app.css" />
+  </head>
+  <body>
+    <!-- Boot Loading View -->
+    <div id="boot-view" class="boot-screen" aria-live="polite">
+      <div class="boot-card">
+        <div class="spinner" aria-hidden="true"></div>
+        <div class="boot-text">正在验证管理员会话...</div>
+      </div>
+    </div>
+
+    <!-- Login View -->
+    <main id="login-view" class="login-screen" hidden>
+      <section class="login-card" aria-labelledby="login-title">
+        <div class="login-header">
+          <div class="brand-badge">PDF GUARD REMOVER</div>
+          <h1 id="login-title" class="login-title">PDF Guard Remover 后台管理</h1>
+          <p class="login-subtitle">云端账号、卡密发放与存量迁移控制台</p>
+        </div>
+
+        <div id="login-error" class="alert alert-danger" role="alert" hidden></div>
+
+        <form id="login-form" class="form-stack" novalidate>
+          <div class="field">
+            <label for="login-password" class="field-label">管理员密码</label>
+            <input
+              id="login-password"
+              name="password"
+              type="password"
+              class="input"
+              placeholder="请输入管理员密码"
+              autocomplete="current-password"
+              required
+            />
+          </div>
+
+          <button id="login-submit" type="submit" class="btn btn-primary btn-block">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4" />
+              <polyline points="10 17 15 12 10 7" />
+              <line x1="15" y1="12" x2="3" y2="12" />
+            </svg>
+            <span class="btn-label">登录后台</span>
+          </button>
+        </form>
+      </section>
+    </main>
+
+    <!-- Main Admin Shell -->
+    <div id="app-shell" class="app-shell" hidden>
+      <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+      <aside id="sidebar" class="sidebar" aria-label="主导航">
+        <div class="sidebar-brand">
+          <div class="sidebar-brand-title">PDF Guard Remover</div>
+          <div class="sidebar-brand-sub">后台管理控制台</div>
+        </div>
+
+        <nav class="sidebar-nav">
+          <button type="button" class="nav-item is-active" data-tab="overview">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="9" rx="1" />
+              <rect x="14" y="3" width="7" height="5" rx="1" />
+              <rect x="14" y="12" width="7" height="9" rx="1" />
+              <rect x="3" y="16" width="7" height="5" rx="1" />
+            </svg>
+            <span>数据概览</span>
+          </button>
+
+          <button type="button" class="nav-item" data-tab="cards">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="2" y="5" width="20" height="14" rx="2" />
+              <line x1="2" y1="10" x2="22" y2="10" />
+              <line x1="6" y1="15" x2="10" y2="15" />
+            </svg>
+            <span>卡密管理</span>
+          </button>
+
+          <button type="button" class="nav-item" data-tab="users">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+              <circle cx="9" cy="7" r="4" />
+              <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+              <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+            </svg>
+            <span>用户管理</span>
+          </button>
+
+          <button type="button" class="nav-item" data-tab="offline-grants">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <polyline points="9 12 11 14 15 10" />
+            </svg>
+            <span>离线授权</span>
+          </button>
+
+          <button type="button" class="nav-item" data-tab="announcement">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+            </svg>
+            <span>公告管理</span>
+          </button>
+
+          <button type="button" class="nav-item" data-tab="settings">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+            <span>系统设置</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-footer">
+          <button id="logout-btn" type="button" class="nav-item nav-item-danger">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+              <polyline points="16 17 21 12 16 7" />
+              <line x1="21" y1="12" x2="9" y2="12" />
+            </svg>
+            <span>退出登录</span>
+          </button>
+        </div>
+      </aside>
+
+      <div class="main-column">
+        <header class="topbar">
+          <div class="topbar-left">
+            <button
+              id="mobile-menu-btn"
+              type="button"
+              class="btn btn-ghost btn-icon-only mobile-only"
+              aria-label="展开侧边栏"
+            >
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                <line x1="3" y1="6" x2="21" y2="6" />
+                <line x1="3" y1="12" x2="21" y2="12" />
+                <line x1="3" y1="18" x2="21" y2="18" />
+              </svg>
+            </button>
+            <div>
+              <h2 id="topbar-title" class="topbar-title">数据概览</h2>
+              <p id="topbar-subtitle" class="topbar-subtitle">实时查看账号、卡密库存与服务端运行状态</p>
+            </div>
+          </div>
+
+          <div class="topbar-actions">
+            <span id="last-updated-label" class="muted-meta tabular-nums"></span>
+            <button id="refresh-current-btn" type="button" class="btn btn-secondary">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                <polyline points="23 4 23 10 17 10" />
+                <polyline points="1 20 1 14 7 14" />
+                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+              </svg>
+              <span>刷新数据</span>
+            </button>
+          </div>
+        </header>
+
+        <main class="content-area">
+          <!-- Tab 1: Overview -->
+          <section id="tab-overview" class="tab-panel">
+            <div id="overview-metrics" class="metrics-grid" aria-live="polite"></div>
+
+            <div class="overview-split">
+              <article class="card">
+                <div class="card-header">
+                  <div>
+                    <h3 class="card-title">系统运行与安全状态</h3>
+                    <p class="card-desc">检查邮件找回服务、离线凭据签名密钥与存量迁移配置</p>
+                  </div>
+                  <button type="button" class="btn btn-ghost btn-sm" id="goto-settings-btn">
+                    前往系统设置
+                  </button>
+                </div>
+                <div id="overview-health-list" class="setting-list"></div>
+              </article>
+
+              <article class="card">
+                <div class="card-header">
+                  <div>
+                    <h3 class="card-title">卡密库存与账号明细</h3>
+                    <p class="card-desc">按套餐类型统计卡密分布与异常账号状态</p>
+                  </div>
+                  <button type="button" class="btn btn-ghost btn-sm" id="goto-cards-btn">
+                    前往卡密管理
+                  </button>
+                </div>
+                <div id="overview-breakdown-list" class="setting-list"></div>
+              </article>
+            </div>
+          </section>
+
+          <!-- Tab 2: Cards -->
+          <section id="tab-cards" class="tab-panel" hidden>
+            <article class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">批量制卡</h3>
+                  <p class="card-desc">生成 5 段 20 位高强度格式（XXXX-XXXX-XXXX-XXXX-XXXX）激活卡密，单次最多 500 张</p>
+                </div>
+              </div>
+
+              <form id="generate-cards-form" class="card-body">
+                <div class="form-grid-4">
+                  <div class="field">
+                    <label for="gen-plan-type" class="field-label">卡密类型</label>
+                    <select id="gen-plan-type" name="planType" class="select">
+                      <option value="monthly">月卡（30天）</option>
+                      <option value="yearly" selected>年卡（365天）</option>
+                      <option value="permanent">永久激活</option>
+                    </select>
+                  </div>
+
+                  <div class="field">
+                    <label for="gen-count" class="field-label">生成数量（1 - 500）</label>
+                    <input
+                      id="gen-count"
+                      name="count"
+                      type="number"
+                      min="1"
+                      max="500"
+                      step="1"
+                      value="20"
+                      class="input tabular-nums"
+                      required
+                    />
+                  </div>
+
+                  <div class="field">
+                    <label for="gen-batch-no" class="field-label">批次号（可选）</label>
+                    <input
+                      id="gen-batch-no"
+                      name="batchNo"
+                      type="text"
+                      maxlength="64"
+                      placeholder="留空自动生成批次号"
+                      class="input"
+                    />
+                  </div>
+
+                  <div class="field">
+                    <label for="gen-note" class="field-label">备注（可选）</label>
+                    <input
+                      id="gen-note"
+                      name="note"
+                      type="text"
+                      maxlength="120"
+                      placeholder="例如：淘宝4月发卡"
+                      class="input"
+                    />
+                  </div>
+                </div>
+
+                <div class="form-footer-row">
+                  <div class="quick-count-group" aria-label="快捷数量">
+                    <span class="muted-meta">快捷数量：</span>
+                    <button type="button" class="chip-btn" data-quick-count="10">10</button>
+                    <button type="button" class="chip-btn" data-quick-count="20">20</button>
+                    <button type="button" class="chip-btn" data-quick-count="50">50</button>
+                    <button type="button" class="chip-btn" data-quick-count="100">100</button>
+                  </div>
+
+                  <button id="gen-submit-btn" type="submit" class="btn btn-primary">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                      <line x1="12" y1="5" x2="12" y2="19" />
+                      <line x1="5" y1="12" x2="19" y2="12" />
+                    </svg>
+                    <span>批量生成卡密</span>
+                  </button>
+                </div>
+              </form>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">卡密列表与筛选</h3>
+                  <p class="card-desc">单击任意卡密即可复制；支持按批次作废未使用卡密及导出 CSV</p>
+                </div>
+                <div class="header-actions">
+                  <button id="revoke-batch-btn" type="button" class="btn btn-danger-outline btn-sm">
+                    按当前批次作废未使用卡密
+                  </button>
+                  <button id="export-cards-csv-btn" type="button" class="btn btn-secondary btn-sm">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="7 10 12 15 17 10" />
+                      <line x1="12" y1="15" x2="12" y2="3" />
+                    </svg>
+                    <span>导出当前筛选结果 CSV</span>
+                  </button>
+                </div>
+              </div>
+
+              <form id="cards-filter-form" class="filter-bar">
+                <div class="filter-item">
+                  <label for="cards-filter-status" class="sr-only">状态</label>
+                  <select id="cards-filter-status" class="select">
+                    <option value="">全部状态</option>
+                    <option value="unused">未使用</option>
+                    <option value="used">已使用</option>
+                    <option value="revoked">已作废</option>
+                  </select>
+                </div>
+
+                <div class="filter-item">
+                  <label for="cards-filter-plan" class="sr-only">类型</label>
+                  <select id="cards-filter-plan" class="select">
+                    <option value="">全部类型</option>
+                    <option value="monthly">月卡（30天）</option>
+                    <option value="yearly">年卡（365天）</option>
+                    <option value="permanent">永久激活</option>
+                  </select>
+                </div>
+
+                <div class="filter-item filter-item-grow">
+                  <label for="cards-filter-batch" class="sr-only">批次号</label>
+                  <input
+                    id="cards-filter-batch"
+                    type="text"
+                    class="input"
+                    placeholder="按批次号筛选"
+                  />
+                </div>
+
+                <div class="filter-item filter-item-grow">
+                  <label for="cards-filter-q" class="sr-only">搜索卡密或备注</label>
+                  <input
+                    id="cards-filter-q"
+                    type="text"
+                    class="input"
+                    placeholder="搜索卡密关键词、批次或备注"
+                  />
+                </div>
+
+                <div class="filter-actions">
+                  <button type="submit" class="btn btn-secondary">查询</button>
+                  <button id="cards-filter-reset" type="button" class="btn btn-ghost">重置</button>
+                </div>
+              </form>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>卡密</th>
+                      <th>类型</th>
+                      <th>状态</th>
+                      <th>批次号</th>
+                      <th>备注</th>
+                      <th>兑换用户邮箱</th>
+                      <th>创建 / 使用时间</th>
+                      <th class="col-actions">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="cards-tbody"></tbody>
+                </table>
+              </div>
+
+              <div id="cards-pagination" class="pagination-bar"></div>
+            </article>
+          </section>
+
+          <!-- Tab 3: Users -->
+          <section id="tab-users" class="tab-panel" hidden>
+            <article class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">用户列表与权益管理</h3>
+                  <p class="card-desc">管理会员套餐、到期时间、同时在线设备上限、强制下线及封禁状态</p>
+                </div>
+              </div>
+
+              <form id="users-filter-form" class="filter-bar">
+                <div class="filter-item filter-item-grow">
+                  <label for="users-filter-q" class="sr-only">邮箱搜索</label>
+                  <input
+                    id="users-filter-q"
+                    type="text"
+                    class="input"
+                    placeholder="按用户邮箱关键词搜索"
+                  />
+                </div>
+
+                <div class="filter-item">
+                  <label for="users-filter-plan" class="sr-only">会员类型</label>
+                  <select id="users-filter-plan" class="select">
+                    <option value="">全部会员类型</option>
+                    <option value="none">未激活</option>
+                    <option value="monthly">月卡</option>
+                    <option value="yearly">年卡</option>
+                    <option value="permanent">永久激活</option>
+                  </select>
+                </div>
+
+                <div class="filter-item">
+                  <label for="users-filter-status" class="sr-only">账号状态</label>
+                  <select id="users-filter-status" class="select">
+                    <option value="">全部账号状态</option>
+                    <option value="active">正常</option>
+                    <option value="banned">已封禁</option>
+                  </select>
+                </div>
+
+                <div class="filter-actions">
+                  <button type="submit" class="btn btn-secondary">查询</button>
+                  <button id="users-filter-reset" type="button" class="btn btn-ghost">重置</button>
+                </div>
+              </form>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>邮箱</th>
+                      <th>会员类型</th>
+                      <th>到期时间</th>
+                      <th>在线 / 设备上限</th>
+                      <th>存量迁移数</th>
+                      <th>状态</th>
+                      <th>注册时间</th>
+                      <th class="col-actions">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="users-tbody"></tbody>
+                </table>
+              </div>
+
+              <div id="users-pagination" class="pagination-bar"></div>
+            </article>
+          </section>
+
+          <!-- Tab 4: Offline Grants -->
+          <section id="tab-offline-grants" class="tab-panel" hidden>
+            <article class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">远程下发离线永久激活</h3>
+                  <p class="card-desc">为指定设备机器码远程下发 Ed25519 签名的离线永久激活凭据</p>
+                </div>
+              </div>
+
+              <form id="offline-grant-form" class="card-body form-stack" novalidate>
+                <div class="form-grid-2">
+                  <div class="field">
+                    <label for="og-machine-code" class="field-label">用户最新机器码</label>
+                    <input
+                      id="og-machine-code"
+                      name="machineCode"
+                      type="text"
+                      maxlength="48"
+                      class="input mono tabular-nums"
+                      placeholder="例如：A1B2-C3D4-E5F6-7890-ABCD-EF12-3456-7890"
+                      autocomplete="off"
+                      spellcheck="false"
+                      required
+                    />
+                  </div>
+
+                  <div class="field">
+                    <label for="og-note" class="field-label">备注（可选）</label>
+                    <input
+                      id="og-note"
+                      name="note"
+                      type="text"
+                      maxlength="200"
+                      class="input"
+                      placeholder="例如：老用户升级换机器码补发 / 订单号"
+                    />
+                  </div>
+                </div>
+
+                <div id="og-error" class="alert alert-danger" role="alert" hidden></div>
+
+                <div class="form-footer-row">
+                  <p class="grant-helper-note">
+                    下发后，用户联网重启软件或在软件“账号与激活”弹窗点击刷新状态，系统将自动为其写入离线永久激活凭据；后续用户可自由选择保持单机离线永久使用，或注册登录升级为 1 年云端会员。
+                  </p>
+                  <button id="og-submit-btn" type="submit" class="btn btn-primary">
+                    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                      <polyline points="9 12 11 14 15 10" />
+                    </svg>
+                    <span class="btn-label">下发离线永久权限</span>
+                  </button>
+                </div>
+              </form>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">离线授权记录</h3>
+                  <p class="card-desc">单击机器码即可复制；支持按状态检索及撤销未领取或已领取记录</p>
+                </div>
+              </div>
+
+              <form id="og-filter-form" class="filter-bar">
+                <div class="filter-item filter-item-grow">
+                  <label for="og-filter-q" class="sr-only">搜索机器码或备注</label>
+                  <input
+                    id="og-filter-q"
+                    type="text"
+                    class="input"
+                    placeholder="按机器码或备注搜索"
+                  />
+                </div>
+
+                <div class="filter-item">
+                  <label for="og-filter-status" class="sr-only">状态</label>
+                  <select id="og-filter-status" class="select">
+                    <option value="">全部状态</option>
+                    <option value="pending">待领取</option>
+                    <option value="claimed">已领取</option>
+                    <option value="migrated">已转云端</option>
+                    <option value="revoked">已撤销</option>
+                  </select>
+                </div>
+
+                <div class="filter-actions">
+                  <button type="submit" class="btn btn-secondary">查询</button>
+                  <button id="og-filter-reset" type="button" class="btn btn-ghost">重置</button>
+                  <button id="og-filter-refresh" type="button" class="btn btn-secondary">刷新</button>
+                </div>
+              </form>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>机器码</th>
+                      <th>状态</th>
+                      <th>备注</th>
+                      <th>下发时间</th>
+                      <th>领取时间</th>
+                      <th class="col-actions">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="og-tbody"></tbody>
+                </table>
+              </div>
+
+              <div id="og-pagination" class="pagination-bar"></div>
+            </article>
+          </section>
+
+          <!-- Tab 5: Announcement -->
+          <section id="tab-announcement" class="tab-panel" hidden>
+            <div class="announcement-grid">
+              <article class="card">
+                <div class="card-header">
+                  <div>
+                    <h3 class="card-title">编辑客户端公告</h3>
+                    <p class="card-desc">配置客户端启动时向用户展示的系统公告，保存后实时生效</p>
+                  </div>
+                </div>
+
+                <div class="setting-list">
+                  <div class="setting-row">
+                    <div class="setting-info">
+                      <div class="setting-title-line">
+                        <span class="setting-title">启用公告展示</span>
+                        <span id="ann-enabled-badge" class="badge badge-neutral">加载中</span>
+                      </div>
+                      <p class="setting-desc">
+                        开启后客户端启动时向用户弹窗展示；关闭后静默不弹窗。
+                      </p>
+                    </div>
+                    <div class="setting-control">
+                      <label class="switch" aria-label="切换启用公告展示">
+                        <input id="ann-enabled" type="checkbox" />
+                        <span class="switch-track"></span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card-divider"></div>
+
+                <form id="announcement-form" class="card-body form-stack" novalidate>
+                  <div class="field">
+                    <div class="field-label-row">
+                      <label for="ann-title" class="field-label">公告标题</label>
+                      <span id="ann-title-count" class="muted-meta tabular-nums">0 / 120</span>
+                    </div>
+                    <input
+                      id="ann-title"
+                      type="text"
+                      maxlength="120"
+                      class="input"
+                      placeholder="例如：软件使用须知与更新公告"
+                    />
+                  </div>
+
+                  <div class="field">
+                    <label for="ann-published-at" class="field-label">发布日期</label>
+                    <div class="input-action-row">
+                      <input
+                        id="ann-published-at"
+                        type="text"
+                        maxlength="32"
+                        class="input tabular-nums"
+                        placeholder="YYYY-MM-DD"
+                      />
+                      <button type="button" id="ann-set-today" class="btn btn-secondary btn-sm">设为今天</button>
+                    </div>
+                    <p class="field-hint">
+                      留空保存时将自动填入当天日期（YYYY-MM-DD）。
+                    </p>
+                  </div>
+
+                  <div class="field">
+                    <div class="field-label-row">
+                      <label for="ann-content" class="field-label">公告正文</label>
+                      <span id="ann-content-count" class="muted-meta tabular-nums">0 / 10000</span>
+                    </div>
+                    <textarea
+                      id="ann-content"
+                      rows="10"
+                      maxlength="10000"
+                      class="textarea"
+                      placeholder="请输入公告正文内容，支持多行换行分段展示"
+                    ></textarea>
+                  </div>
+
+                  <div id="ann-error" class="alert alert-danger" role="alert" hidden></div>
+
+                  <div class="form-footer-row">
+                    <span class="muted-meta tabular-nums">
+                      最近更新：<strong id="ann-updated-at">-</strong>
+                    </span>
+                    <button id="ann-submit-btn" type="submit" class="btn btn-primary">
+                      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+                        <polyline points="17 21 17 13 7 13 7 21" />
+                        <polyline points="7 3 7 8 15 8" />
+                      </svg>
+                      <span class="btn-label">保存并发布</span>
+                    </button>
+                  </div>
+                </form>
+              </article>
+
+              <article class="card announcement-preview-card">
+                <div class="card-header">
+                  <div>
+                    <h3 class="card-title">客户端展示预览</h3>
+                    <p class="card-desc">实时预览客户端公告弹窗中的标题、日期与正文排版</p>
+                  </div>
+                  <span id="ann-preview-status" class="badge badge-neutral">加载中</span>
+                </div>
+
+                <div class="card-body">
+                  <div id="ann-preview-paused-note" class="alert alert-info preview-paused-note" hidden>
+                    当前公告处于暂停展示状态，客户端启动时将静默不弹窗；手动点击公告入口将显示暂无最新公告。
+                  </div>
+
+                  <div class="announcement-preview-sheet">
+                    <h4 id="ann-preview-title" class="announcement-preview-title">加载中...</h4>
+                    <div class="announcement-preview-meta tabular-nums">
+                      <span>发布日期：<strong id="ann-preview-published">-</strong></span>
+                      <span class="meta-dot">·</span>
+                      <span>最近更新：<strong id="ann-preview-updated">-</strong></span>
+                    </div>
+                    <div class="card-divider"></div>
+                    <div id="ann-preview-content" class="announcement-preview-content"></div>
+                  </div>
+                </div>
+              </article>
+            </div>
+          </section>
+
+          <!-- Tab 5: Settings -->
+          <section id="tab-settings" class="tab-panel" hidden>
+            <article class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">存量离线密钥迁移策略</h3>
+                  <p class="card-desc">控制旧版本离线激活密钥向云端账号升级的开放范围</p>
+                </div>
+              </div>
+
+              <div class="setting-list">
+                <div class="setting-row">
+                  <div class="setting-info">
+                    <div class="setting-title-line">
+                      <span class="setting-title">允许 PLAIN1 无签名存量密钥自动迁移</span>
+                      <span id="plain1-status-badge" class="badge badge-neutral">已永久停用</span>
+                    </div>
+                    <p class="setting-desc">
+                      出于安全策略，无签名 PLAIN1 离线密钥自助迁移已永久停用（防止伪造刷卡）。带 Ed25519 数字签名的 PDFGR1 / PDFGR2 存量密钥与远程离线永久授权不受影响。
+                    </p>
+                  </div>
+                  <div class="setting-control">
+                    <label class="switch" aria-label="PLAIN1 存量迁移已永久停用">
+                      <input id="setting-allow-plain1" type="checkbox" disabled />
+                      <span class="switch-track"></span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-header">
+                <div>
+                  <h3 class="card-title">Resend 找回密码邮件服务与测试</h3>
+                  <p class="card-desc">查看当前发信配置状态，并发送测试邮件验证找回密码链路是否通畅</p>
+                </div>
+              </div>
+
+              <div id="settings-email-status" class="setting-list"></div>
+
+              <div class="card-divider"></div>
+
+              <form id="test-email-form" class="card-body">
+                <div class="inline-form-row">
+                  <div class="field field-grow">
+                    <label for="test-email-to" class="field-label">测试收件邮箱</label>
+                    <input
+                      id="test-email-to"
+                      type="email"
+                      class="input"
+                      placeholder="请输入用于接收测试邮件的邮箱地址"
+                      required
+                    />
+                  </div>
+                  <div class="field-btn-align">
+                    <button id="test-email-submit" type="submit" class="btn btn-primary">
+                      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+                        <line x1="22" y1="2" x2="11" y2="13" />
+                        <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                      </svg>
+                      <span>发送测试邮件</span>
+                    </button>
+                  </div>
+                </div>
+                <div id="test-email-feedback" class="alert" role="status" hidden></div>
+              </form>
+            </article>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <!-- Modal: Generated Cards Result -->
+    <div id="modal-generated-cards" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="gen-modal-title" hidden>
+      <div class="modal-dialog modal-lg">
+        <div class="modal-header">
+          <div>
+            <h3 id="gen-modal-title" class="modal-title">卡密生成成功</h3>
+            <p id="gen-modal-subtitle" class="modal-subtitle"></p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-generated-cards">关闭</button>
+        </div>
+
+        <div class="modal-body">
+          <div id="gen-modal-meta" class="meta-strip"></div>
+          <div class="field">
+            <label for="gen-modal-textarea" class="field-label">已生成卡密列表（每行一条）</label>
+            <textarea
+              id="gen-modal-textarea"
+              class="textarea code-textarea"
+              rows="12"
+              readonly
+            ></textarea>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button id="gen-copy-all-btn" type="button" class="btn btn-primary">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+            <span>一键复制全部</span>
+          </button>
+          <button id="gen-export-txt-btn" type="button" class="btn btn-secondary">导出 TXT</button>
+          <button id="gen-export-csv-btn" type="button" class="btn btn-secondary">导出 CSV</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal: Edit User Entitlement -->
+    <div id="modal-edit-user" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="edit-user-title" hidden>
+      <div class="modal-dialog">
+        <div class="modal-header">
+          <div>
+            <h3 id="edit-user-title" class="modal-title">编辑用户与权益</h3>
+            <p id="edit-user-email-subtitle" class="modal-subtitle"></p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-edit-user">关闭</button>
+        </div>
+
+        <form id="edit-user-form" novalidate>
+          <div class="modal-body form-stack">
+            <div class="field">
+              <label for="edit-user-email" class="field-label">登录邮箱</label>
+              <input
+                id="edit-user-email"
+                type="email"
+                class="input"
+                placeholder="请输入用户登录邮箱"
+                autocomplete="off"
+                required
+              />
+              <p class="field-hint">
+                修正输错的邮箱后，用户可用新邮箱登录并通过 Resend 找回密码。
+              </p>
+            </div>
+
+            <div class="field">
+              <label for="edit-user-new-password" class="field-label">重置密码（留空则不修改）</label>
+              <div class="input-action-row">
+                <input
+                  id="edit-user-new-password"
+                  type="text"
+                  class="input mono"
+                  placeholder="输入至少 6 位新密码，留空保持原密码不变"
+                  autocomplete="new-password"
+                  spellcheck="false"
+                />
+                <button type="button" class="btn btn-secondary btn-sm" id="edit-user-gen-password">随机生成</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="edit-user-copy-password">复制密码</button>
+              </div>
+              <p class="field-hint">
+                设置新密码后将立即踢出该账号所有在线设备。
+              </p>
+            </div>
+
+            <div class="form-section-divider"></div>
+
+            <div class="field">
+              <label for="edit-user-plan" class="field-label">会员类型</label>
+              <select id="edit-user-plan" class="select">
+                <option value="none">未激活</option>
+                <option value="monthly">月卡</option>
+                <option value="yearly">年卡</option>
+                <option value="permanent">永久激活</option>
+              </select>
+            </div>
+
+            <div id="edit-user-expiry-group" class="field">
+              <label for="edit-user-expires" class="field-label">到期时间</label>
+              <input id="edit-user-expires" type="datetime-local" class="input tabular-nums" />
+              <div class="quick-extend-row">
+                <span class="muted-meta">快捷延期：</span>
+                <button type="button" class="chip-btn" id="edit-user-add-30">+30天</button>
+                <button type="button" class="chip-btn" id="edit-user-add-365">+365天</button>
+              </div>
+              <p class="field-hint">
+                在当前有效到期时间与此刻较晚者基础上自动顺延；也可直接指定具体到期时间。
+              </p>
+            </div>
+
+            <div class="field">
+              <label for="edit-user-max-devices" class="field-label">最大同时在线设备数（1 - 10）</label>
+              <input
+                id="edit-user-max-devices"
+                type="number"
+                min="1"
+                max="10"
+                step="1"
+                class="input tabular-nums"
+                required
+              />
+            </div>
+
+            <div id="edit-user-error" class="alert alert-danger" role="alert" hidden></div>
+          </div>
+
+          <div class="modal-footer">
+            <button type="button" class="btn btn-ghost" data-close-modal="modal-edit-user">取消</button>
+            <button id="edit-user-submit" type="submit" class="btn btn-primary">保存修改</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Modal: Generic Confirmation / Input Dialog -->
+    <div id="modal-confirm" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="confirm-title" hidden>
+      <div class="modal-dialog modal-sm">
+        <div class="modal-header">
+          <h3 id="confirm-title" class="modal-title">确认操作</h3>
+          <button type="button" class="btn btn-ghost btn-sm" data-close-modal="modal-confirm">关闭</button>
+        </div>
+
+        <form id="confirm-form">
+          <div class="modal-body form-stack">
+            <p id="confirm-message" class="confirm-message"></p>
+            <div id="confirm-input-group" class="field" hidden>
+              <label id="confirm-input-label" for="confirm-input" class="field-label"></label>
+              <input id="confirm-input" type="text" class="input" />
+            </div>
+            <div id="confirm-error" class="alert alert-danger" role="alert" hidden></div>
+          </div>
+
+          <div class="modal-footer">
+            <button type="button" class="btn btn-ghost" data-close-modal="modal-confirm">取消</button>
+            <button id="confirm-submit-btn" type="submit" class="btn btn-danger">确认</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Toast Container -->
+    <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+    <script src="/app.js" defer></script>
+  </body>
+</html>

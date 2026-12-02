@@ -1,6 +1,7 @@
 import base64
 import gc
 import hashlib
+import hmac
 import io
 import itertools
 import json
@@ -15,6 +16,7 @@ import time
 from collections import Counter, OrderedDict
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 import uuid
 import shutil
@@ -8154,15 +8156,474 @@ def run_unlock_batch(files, output_dir, options, progress_callback, input_callba
     return run_generic_batch("unlock", files, output_dir, options, progress_callback, input_callback)
 
 
-def run(payload, progress_callback=None, input_callback=None):
+WORKER_PRODUCT_ID = "pdf-guard-remover"
+WORKER_TRIAL_LIMIT = 1
+WORKER_TRIAL_CHECKSUM_SALT = "pdf-guard-remover-trial-v2"
+WORKER_CLOCK_ROLLBACK_TOLERANCE_MS = 5 * 60 * 1000
+WORKER_IPC_MAX_SKEW_MS = 120 * 1000
+WORKER_IPC_SECRET = "pdfgr-worker-ipc-hmac-2026-9f4c2b8e7a1d6035"
+WORKER_WINDOWS_REG_KEY = r"Software\PDFGuardRemover"
+WORKER_LEGACY_PDFGR1_PUBLIC_KEY_PEM = """-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAfcyDVCbH9FZvXrWpQrt+bAuR1QkUdk7KLUQx1gd7OI0=
+-----END PUBLIC KEY-----"""
+WORKER_CLOUD_LEASE_PUBLIC_KEY_PEM = """-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEA+hmOcGnvXjRhtaQsT26p0N5ceOk33FQKBZrk6m0bRq0=
+-----END PUBLIC KEY-----"""
+
+
+def _b64url_decode(value: str) -> bytes:
+    raw = str(value or "").strip()
+    padding = "=" * ((4 - len(raw) % 4) % 4)
+    return base64.urlsafe_b64decode((raw + padding).encode("ascii"))
+
+
+def _normalize_worker_machine_code(value: str) -> str:
+    hex_chars = re.sub(r"[^0-9A-F]", "", str(value or "").strip().upper())
+    if not hex_chars:
+        return ""
+    return "-".join(hex_chars[i : i + 4] for i in range(0, len(hex_chars), 4))
+
+
+def _is_valid_worker_machine_code(value: str) -> bool:
+    return bool(re.fullmatch(r"(?:[0-9A-F]{4}-){7}[0-9A-F]{4}", _normalize_worker_machine_code(value)))
+
+
+def _parse_iso_or_ms(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value) if math.isfinite(value) else None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return int(text)
+    try:
+        iso_text = text[:-1] + "+00:00" if text.endswith("Z") else text
+        dt = datetime.fromisoformat(iso_text)
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return None
+
+
+def _worker_backup_dirs(extra_dirs=None) -> list[str]:
+    if extra_dirs is not None:
+        raw_dirs = [str(d) for d in extra_dirs if d]
+    elif sys.platform == "win32":
+        local_app_data = os.environ.get("LOCALAPPDATA") or os.path.join(
+            os.path.expanduser("~"), "AppData", "Local"
+        )
+        raw_dirs = [
+            os.path.join(local_app_data, "PDF Guard Remover", "activation-backup"),
+            os.path.join(local_app_data, "PDF Guard Remover"),
+        ]
+    elif sys.platform == "darwin":
+        home = os.path.expanduser("~")
+        raw_dirs = [
+            os.path.join(home, "Library", "Preferences", "PDF Guard Remover Activation"),
+            os.path.join(home, "Library", "Application Support", "PDF Guard Remover"),
+            os.path.join(home, ".pdf-guard-remover", "activation-backup"),
+        ]
+    else:
+        raw_dirs = [os.path.join(os.path.expanduser("~"), ".pdf-guard-remover", "activation-backup")]
+
+    seen = set()
+    unique = []
+    for d in raw_dirs:
+        norm = os.path.normpath(d).lower()
+        if norm not in seen:
+            seen.add(norm)
+            unique.append(d)
+    return unique
+
+
+def _read_win_reg_str(value_name: str):
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WORKER_WINDOWS_REG_KEY, 0, winreg.KEY_READ) as key:
+            val, _ = winreg.QueryValueEx(key, value_name)
+            return str(val).strip() if val is not None else None
+    except Exception:
+        return None
+
+
+def _write_win_reg_str(value_name: str, value_data: str) -> bool:
+    if sys.platform != "win32" or value_data is None:
+        return False
+    try:
+        import winreg
+
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, WORKER_WINDOWS_REG_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, value_name, 0, winreg.REG_SZ, str(value_data))
+        return True
+    except Exception:
+        return False
+
+
+def _read_worker_max_observed_utc_ms(extra_dirs=None, use_registry: bool = True) -> int:
+    best = 0
+    for dir_path in _worker_backup_dirs(extra_dirs):
+        cfg_path = os.path.join(dir_path, "cloud-clock-guard.json")
+        try:
+            if os.path.isfile(cfg_path):
+                with open(cfg_path, "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                ms = _parse_iso_or_ms((data or {}).get("maxObservedUtcMs"))
+                if ms is not None and ms > best:
+                    best = ms
+        except Exception:
+            pass
+    if use_registry and sys.platform == "win32":
+        reg_ms = _parse_iso_or_ms(_read_win_reg_str("LastCloudSyncMs"))
+        if reg_ms is not None and reg_ms > best:
+            best = reg_ms
+    return best
+
+
+def _verify_ed25519_signature(public_key_pem: str, payload_bytes: bytes, signature_bytes: bytes) -> bool:
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+        key = load_pem_public_key(public_key_pem.encode("utf-8"))
+        if not isinstance(key, Ed25519PublicKey):
+            return False
+        key.verify(signature_bytes, payload_bytes)
+        return True
+    except Exception:
+        return False
+
+
+def _verify_worker_ipc_token(ipc_obj, now_ms=None) -> bool:
+    if not isinstance(ipc_obj, dict):
+        return False
+    ts = ipc_obj.get("ts")
+    nonce = str(ipc_obj.get("nonce") or "").strip()
+    sig = str(ipc_obj.get("sig") or "").strip().lower()
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+        return False
+    if len(nonce) < 8 or len(nonce) > 128 or not re.fullmatch(r"[0-9a-fA-F]+", sig):
+        return False
+    current_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    if abs(current_ms - int(ts)) > WORKER_IPC_MAX_SKEW_MS:
+        return False
+    expected = hmac.new(
+        WORKER_IPC_SECRET.encode("utf-8"),
+        f"pdfgr-ipc-v1|{int(ts)}|{nonce}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(expected, sig)
+
+
+def _verify_cloud_lease_token(
+    lease_token: str,
+    machine_code: str,
+    *,
+    now_ms=None,
+    public_key_pem=None,
+    max_observed_utc_ms=None,
+    extra_dirs=None,
+    use_registry: bool = True,
+) -> tuple[bool, str]:
+    normalized_token = str(lease_token or "").strip()
+    parts = normalized_token.split(".")
+    if len(parts) != 3 or parts[0] != "LEASE1" or not parts[1] or not parts[2]:
+        return False, "云端离线授权凭据无效，请重新登录后重试"
+
+    effective_pem = (
+        WORKER_CLOUD_LEASE_PUBLIC_KEY_PEM
+        if getattr(sys, "frozen", False)
+        else (public_key_pem or WORKER_CLOUD_LEASE_PUBLIC_KEY_PEM)
+    )
+    try:
+        payload_bytes = _b64url_decode(parts[1])
+        sig_bytes = _b64url_decode(parts[2])
+    except Exception:
+        return False, "云端离线授权凭据格式损坏，请重新登录后重试"
+
+    if not _verify_ed25519_signature(effective_pem, payload_bytes, sig_bytes):
+        return False, "云端离线授权签名校验失败，请通过官方客户端联网验证"
+
+    try:
+        payload = json.loads(payload_bytes.decode("utf-8"))
+    except Exception:
+        return False, "云端离线授权内容损坏，请重新登录后重试"
+
+    if not isinstance(payload, dict) or payload.get("v") != 1 or payload.get("product") != WORKER_PRODUCT_ID:
+        return False, "云端离线授权不适用于当前软件"
+
+    norm_mc = _normalize_worker_machine_code(machine_code)
+    if not norm_mc or _normalize_worker_machine_code(payload.get("deviceId") or "") != norm_mc:
+        return False, "云端离线授权与当前设备不匹配，请重新登录后重试"
+
+    issued_ms = _parse_iso_or_ms(payload.get("issuedAt"))
+    grace_ms = _parse_iso_or_ms(payload.get("graceUntil"))
+    expires_ms = _parse_iso_or_ms(payload.get("expiresAt")) if payload.get("expiresAt") else None
+    if issued_ms is None or grace_ms is None or grace_ms < issued_ms:
+        return False, "云端离线授权时间戳无效，请重新登录后重试"
+
+    current_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    observed = (
+        int(max_observed_utc_ms)
+        if max_observed_utc_ms is not None
+        else _read_worker_max_observed_utc_ms(extra_dirs=extra_dirs, use_registry=use_registry)
+    )
+    watermark = max(observed, issued_ms)
+    if current_ms + WORKER_CLOCK_ROLLBACK_TOLERANCE_MS < watermark:
+        return False, "检测到系统时间异常回拨，请校准系统时间并联网刷新授权"
+
+    if current_ms > grace_ms:
+        return False, "离线授权已超过 24 小时宽限期，请联网验证后重试"
+
+    permanent = bool(payload.get("permanent") is True or payload.get("planType") == "permanent")
+    entitled = permanent or (expires_ms is not None and current_ms <= expires_ms)
+    if not entitled:
+        return False, "当前账号授权已到期或未激活，请兑换卡密后重试"
+
+    return True, "OK"
+
+
+def _verify_signed_legacy_license_key(
+    license_key: str,
+    machine_code: str,
+    *,
+    remote_public_key_pem=None,
+) -> tuple[bool, str]:
+    normalized_key = re.sub(r"\s+", "", str(license_key or ""))
+    if normalized_key.startswith("PLAIN1."):
+        return False, "旧版无签名离线密钥已停用，请登录账号兑换卡密或联系客服换发签名密钥"
+
+    parts = normalized_key.split(".")
+    if len(parts) != 3 or not parts[1] or not parts[2]:
+        return False, "离线激活密钥格式不正确"
+
+    prefix = parts[0]
+    if prefix == "PDFGR1":
+        pem = WORKER_LEGACY_PDFGR1_PUBLIC_KEY_PEM
+        expected_v = 1
+    elif prefix == "PDFGR2":
+        pem = (
+            WORKER_CLOUD_LEASE_PUBLIC_KEY_PEM
+            if getattr(sys, "frozen", False)
+            else (remote_public_key_pem or WORKER_CLOUD_LEASE_PUBLIC_KEY_PEM)
+        )
+        expected_v = 2
+    else:
+        return False, "离线激活密钥格式不正确"
+
+    try:
+        payload_bytes = _b64url_decode(parts[1])
+        sig_bytes = _b64url_decode(parts[2])
+    except Exception:
+        return False, "离线激活密钥内容损坏"
+
+    if not _verify_ed25519_signature(pem, payload_bytes, sig_bytes):
+        return False, "离线激活密钥签名校验失败"
+
+    try:
+        payload = json.loads(payload_bytes.decode("utf-8"))
+    except Exception:
+        return False, "离线激活密钥内容损坏"
+
+    if (
+        not isinstance(payload, dict)
+        or payload.get("v") != expected_v
+        or payload.get("product") != WORKER_PRODUCT_ID
+        or payload.get("license") != "permanent"
+    ):
+        return False, "离线激活密钥不适用于此软件"
+
+    norm_mc = _normalize_worker_machine_code(machine_code)
+    if not norm_mc or _normalize_worker_machine_code(payload.get("machineCode") or "") != norm_mc:
+        return False, "离线激活密钥与当前设备机器码不匹配"
+
+    return True, "OK"
+
+
+def _worker_trial_checksum(machine_code: str, trial_exports: int) -> str:
+    return hashlib.sha256(
+        f"{WORKER_TRIAL_CHECKSUM_SALT}|{machine_code}|{trial_exports}".encode("utf-8")
+    ).hexdigest()
+
+
+def _read_worker_trial_used(machine_code: str, *, extra_dirs=None, use_registry: bool = True) -> int:
+    norm_mc = _normalize_worker_machine_code(machine_code)
+    best_exports = None
+    for dir_path in _worker_backup_dirs(extra_dirs):
+        trial_path = os.path.join(dir_path, "activation-trial-v2.json")
+        if not os.path.exists(trial_path):
+            continue
+        try:
+            with open(trial_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            exports = (data or {}).get("trialExports")
+            if (
+                not isinstance(exports, int)
+                or isinstance(exports, bool)
+                or data.get("machineCode") != norm_mc
+                or data.get("checksum") != _worker_trial_checksum(norm_mc, exports)
+            ):
+                if best_exports is None or WORKER_TRIAL_LIMIT > best_exports:
+                    best_exports = WORKER_TRIAL_LIMIT
+                continue
+            normalized = max(0, min(WORKER_TRIAL_LIMIT, exports))
+            if best_exports is None or normalized > best_exports:
+                best_exports = normalized
+        except Exception:
+            if best_exports is None or WORKER_TRIAL_LIMIT > best_exports:
+                best_exports = WORKER_TRIAL_LIMIT
+
+    if use_registry and sys.platform == "win32":
+        reg_mc = _read_win_reg_str("TrialMachineCode")
+        reg_used_raw = _read_win_reg_str("TrialUsed")
+        reg_cs = _read_win_reg_str("TrialChecksum")
+        if reg_mc or reg_used_raw is not None or reg_cs:
+            try:
+                reg_used = int(str(reg_used_raw or ""))
+                if reg_mc == norm_mc and reg_cs == _worker_trial_checksum(norm_mc, reg_used):
+                    normalized_reg = max(0, min(WORKER_TRIAL_LIMIT, reg_used))
+                    if best_exports is None or normalized_reg > best_exports:
+                        best_exports = normalized_reg
+                elif reg_mc == norm_mc and (best_exports is None or WORKER_TRIAL_LIMIT > best_exports):
+                    best_exports = WORKER_TRIAL_LIMIT
+            except Exception:
+                if reg_mc == norm_mc and (best_exports is None or WORKER_TRIAL_LIMIT > best_exports):
+                    best_exports = WORKER_TRIAL_LIMIT
+
+    return best_exports if best_exports is not None else 0
+
+
+def _record_worker_trial_export(machine_code: str, count: int = 1, *, extra_dirs=None, use_registry: bool = True) -> int:
+    norm_mc = _normalize_worker_machine_code(machine_code)
+    current = _read_worker_trial_used(norm_mc, extra_dirs=extra_dirs, use_registry=use_registry)
+    next_val = max(0, min(WORKER_TRIAL_LIMIT, current + max(0, int(count))))
+    checksum = _worker_trial_checksum(norm_mc, next_val)
+    record = {
+        "machineCode": norm_mc,
+        "trialExports": next_val,
+        "checksum": checksum,
+    }
+    for dir_path in _worker_backup_dirs(extra_dirs):
+        target = os.path.join(dir_path, "activation-trial-v2.json")
+        tmp_path = f"{target}.{os.getpid()}.tmp"
+        try:
+            os.makedirs(dir_path, exist_ok=True)
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(record, fh)
+            os.replace(tmp_path, target)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except Exception:
+                pass
+    if use_registry and sys.platform == "win32":
+        _write_win_reg_str("TrialMachineCode", norm_mc)
+        _write_win_reg_str("TrialUsed", str(next_val))
+        _write_win_reg_str("TrialChecksum", checksum)
+    return next_val
+
+
+def _should_enforce_worker_auth(enforce_auth=None) -> bool:
+    if enforce_auth is not None:
+        return bool(enforce_auth)
+    if getattr(sys, "frozen", False):
+        return True
+    return os.environ.get("PDF_GUARD_WORKER_ENFORCE_AUTH") == "1"
+
+
+def verify_worker_auth(
+    payload: dict,
+    *,
+    action: str = "export",
+    now_ms=None,
+    enforce_auth=None,
+    public_key_pem=None,
+    extra_dirs=None,
+    use_registry: bool = True,
+) -> dict:
+    if not _should_enforce_worker_auth(enforce_auth):
+        return {"allowed": True, "activated": True, "proofType": "dev_bypass"}
+
+    auth = payload.get("_workerAuth")
+    if not isinstance(auth, dict) or not _verify_worker_ipc_token(auth.get("ipc"), now_ms=now_ms):
+        if action == "recover":
+            return {"allowed": True, "activated": False, "proofType": "trial"}
+        raise RuntimeError("授权校验失败，请通过官方客户端启动处理任务")
+
+    proof_type = str(auth.get("proofType") or "").strip()
+    machine_code = _normalize_worker_machine_code(auth.get("machineCode") or "")
+
+    if proof_type == "cloud_lease":
+        ok, err_msg = _verify_cloud_lease_token(
+            auth.get("leaseToken") or "",
+            machine_code,
+            now_ms=now_ms,
+            public_key_pem=public_key_pem,
+            extra_dirs=extra_dirs,
+            use_registry=use_registry,
+        )
+        if ok:
+            return {"allowed": True, "activated": True, "proofType": "cloud_lease", "machineCode": machine_code}
+        if action == "recover":
+            return {"allowed": True, "activated": False, "proofType": "trial"}
+        raise RuntimeError(err_msg)
+
+    if proof_type == "legacy_license":
+        ok, err_msg = _verify_signed_legacy_license_key(
+            auth.get("licenseKey") or "",
+            machine_code,
+            remote_public_key_pem=public_key_pem,
+        )
+        if ok:
+            return {"allowed": True, "activated": True, "proofType": "legacy_license", "machineCode": machine_code}
+        if action == "recover":
+            return {"allowed": True, "activated": False, "proofType": "trial"}
+        raise RuntimeError(err_msg)
+
+    if action == "recover":
+        return {"allowed": True, "activated": False, "proofType": "trial"}
+
+    if proof_type == "trial":
+        if not _is_valid_worker_machine_code(machine_code):
+            raise RuntimeError("设备识别信息无效，请通过官方客户端重试")
+        files = payload.get("files") or []
+        used = _read_worker_trial_used(machine_code, extra_dirs=extra_dirs, use_registry=use_registry)
+        remaining = max(0, WORKER_TRIAL_LIMIT - used)
+        if remaining <= 0:
+            raise RuntimeError(
+                f"未激活版本的 {WORKER_TRIAL_LIMIT} 次试用导出额度已用完，请先登录账号并兑换卡密激活"
+            )
+        if len(files) > remaining:
+            raise RuntimeError(f"未激活版本还可试用导出 {remaining} 个文件，请减少本次任务数量或先激活软件")
+        return {"allowed": True, "activated": False, "proofType": "trial", "machineCode": machine_code}
+
+    raise RuntimeError("软件尚未激活，请先登录账号并兑换卡密后再导出")
+
+
+def run(payload, progress_callback=None, input_callback=None, enforce_auth=None):
     mode = payload.get("mode")
     if mode == "unload-lama":
         return unload_lama_sessions()
     if mode == "recover-password":
         # 找回口令不产生输出文件，也不需要输出目录，故在通用批处理校验之前处理。
+        recover_auth = verify_worker_auth(payload, action="recover", enforce_auth=enforce_auth)
+        recover_options = dict(payload.get("options") or {})
+        if not recover_auth.get("activated"):
+            requested_limit = recover_options.get("recoverTimeLimitSeconds")
+            try:
+                parsed_limit = int(float(requested_limit)) if requested_limit is not None else 300
+            except Exception:
+                parsed_limit = 300
+            recover_options["recoverTimeLimitSeconds"] = max(1, min(300, parsed_limit if parsed_limit > 0 else 300))
         return recover_pdf_password(
             payload.get("file") or "",
-            payload.get("options") or {},
+            recover_options,
             progress_callback,
         )
     if mode == "check-password":
@@ -8232,10 +8693,12 @@ def run(payload, progress_callback=None, input_callback=None):
     if not output_dir and not replace_original and not (len(files) == 1 and target_output_file):
         raise RuntimeError("请选择输出目录")
 
+    auth_decision = verify_worker_auth(payload, action="export", enforce_auth=enforce_auth)
+
     modes = payload.get("modes")
     if (modes and isinstance(modes, list) and len(modes) > 0) or mode == "pipeline":
         pipeline_modes = modes if (modes and isinstance(modes, list) and len(modes) > 0) else (options.get("modes") or ["unlock"])
-        return run_pipeline_batch(
+        result = run_pipeline_batch(
             pipeline_modes,
             files,
             output_dir,
@@ -8243,9 +8706,8 @@ def run(payload, progress_callback=None, input_callback=None):
             progress_callback,
             input_callback,
         )
-
-    if mode in ("unlock", "watermark", "annotations"):
-        return run_generic_batch(
+    elif mode in ("unlock", "watermark", "annotations"):
+        result = run_generic_batch(
             mode,
             files,
             output_dir,
@@ -8253,115 +8715,124 @@ def run(payload, progress_callback=None, input_callback=None):
             progress_callback,
             input_callback,
         )
-
-    results = []
-    total_files = len(files)
-    subfolder_map = get_output_subfolder_map(files) if (preserve_dir_structure and not replace_original) else {}
-    reserved_paths = set()
-    for index, file_path in enumerate(files):
-        output = None
-        if progress_callback:
-            progress_callback({
-                "file": file_path,
-                "status": "processing",
-                "index": index,
-                "total": total_files,
-            })
-        try:
-            if not os.path.isfile(file_path):
-                raise RuntimeError("文件不存在")
-            source_password, skipped = resolve_source_password(
-                file_path,
-                source_password_for_file(options, file_path),
-                input_callback,
-            )
-            if skipped:
-                item = Result(file_path, False, "", "已跳过：需要打开密码").__dict__
-                results.append(item)
-                if progress_callback:
-                    progress_callback({
-                        "file": file_path,
-                        "status": "completed",
-                        "index": index,
-                        "total": total_files,
-                        "item": item,
-                    })
-                continue
-            if mode == "hardWatermark":
-                if len(files) == 1 and target_output_file:
-                    target_dir = os.path.dirname(target_output_file)
-                    Path(target_dir).mkdir(parents=True, exist_ok=True)
-                    output = target_output_file
-                elif replace_original:
-                    source_dir = str(Path(file_path).parent)
-                    temp_tag = f".tmp_replace_{os.getpid()}_{uuid.uuid4().hex[:6]}"
-                    output = safe_output_path(file_path, source_dir, temp_tag, reserved_paths)
-                else:
-                    subfolder = subfolder_map.get(file_path, "")
-                    target_dir = os.path.join(output_dir, subfolder) if subfolder else output_dir
-                    suffix = "-hard-watermark-removed" if append_suffix else ""
-                    output = safe_output_path(file_path, target_dir, suffix, reserved_paths)
-
-                def emit_page_progress(page_number, page_total):
+    else:
+        results = []
+        total_files = len(files)
+        subfolder_map = get_output_subfolder_map(files) if (preserve_dir_structure and not replace_original) else {}
+        reserved_paths = set()
+        for index, file_path in enumerate(files):
+            output = None
+            if progress_callback:
+                progress_callback({
+                    "file": file_path,
+                    "status": "processing",
+                    "index": index,
+                    "total": total_files,
+                })
+            try:
+                if not os.path.isfile(file_path):
+                    raise RuntimeError("文件不存在")
+                source_password, skipped = resolve_source_password(
+                    file_path,
+                    source_password_for_file(options, file_path),
+                    input_callback,
+                )
+                if skipped:
+                    item = Result(file_path, False, "", "已跳过：需要打开密码").__dict__
+                    results.append(item)
                     if progress_callback:
                         progress_callback({
                             "file": file_path,
-                            "status": "processing",
+                            "status": "completed",
                             "index": index,
                             "total": total_files,
-                            "page": page_number,
-                            "pageTotal": page_total,
+                            "item": item,
                         })
+                    continue
+                if mode == "hardWatermark":
+                    if len(files) == 1 and target_output_file:
+                        target_dir = os.path.dirname(target_output_file)
+                        Path(target_dir).mkdir(parents=True, exist_ok=True)
+                        output = target_output_file
+                    elif replace_original:
+                        source_dir = str(Path(file_path).parent)
+                        temp_tag = f".tmp_replace_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+                        output = safe_output_path(file_path, source_dir, temp_tag, reserved_paths)
+                    else:
+                        subfolder = subfolder_map.get(file_path, "")
+                        target_dir = os.path.join(output_dir, subfolder) if subfolder else output_dir
+                        suffix = "-hard-watermark-removed" if append_suffix else ""
+                        output = safe_output_path(file_path, target_dir, suffix, reserved_paths)
 
-                native_resolution_pages, fallback_pages, fallback_dpi = remove_hard_watermark(
-                    file_path,
-                    output,
-                    source_password,
-                    options,
-                    emit_page_progress,
-                    source_file_path=file_path,
-                )
-                if replace_original:
-                    os.replace(output, file_path)
-                    final_output = file_path
-                else:
-                    final_output = output
+                    def emit_page_progress(page_number, page_total):
+                        if progress_callback:
+                            progress_callback({
+                                "file": file_path,
+                                "status": "processing",
+                                "index": index,
+                                "total": total_files,
+                                "page": page_number,
+                                "pageTotal": page_total,
+                            })
 
-                skip_pages_count = len(resolve_hard_watermark_skip_pages(options, file_path))
-                if options.get("hardWatermarkAiEnabled"):
-                    message = "已使用 AI 修复清理硬水印"
-                    if options.get("hardWatermarkLevelsEnabled"):
-                        message += "（联合色阶差）"
-                elif options.get("hardWatermarkColors"):
-                    message = f"已按 {len(options['hardWatermarkColors'])} 个分析色阶清理硬水印"
+                    native_resolution_pages, fallback_pages, fallback_dpi = remove_hard_watermark(
+                        file_path,
+                        output,
+                        source_password,
+                        options,
+                        emit_page_progress,
+                        source_file_path=file_path,
+                    )
+                    if replace_original:
+                        os.replace(output, file_path)
+                        final_output = file_path
+                    else:
+                        final_output = output
+
+                    skip_pages_count = len(resolve_hard_watermark_skip_pages(options, file_path))
+                    if options.get("hardWatermarkAiEnabled"):
+                        message = "已使用 AI 修复清理硬水印"
+                        if options.get("hardWatermarkLevelsEnabled"):
+                            message += "（联合色阶差）"
+                    elif options.get("hardWatermarkColors"):
+                        message = f"已按 {len(options['hardWatermarkColors'])} 个分析色阶清理硬水印"
+                    else:
+                        message = "已按色阶差清理硬水印"
+                    if native_resolution_pages:
+                        message += f"，{native_resolution_pages} 页保持原图分辨率"
+                    if fallback_pages:
+                        message += f"，{fallback_pages} 页按 {fallback_dpi} DPI 处理"
+                    if skip_pages_count:
+                        message += f"，已跳过 {skip_pages_count} 页"
+                    results.append(Result(file_path, True, final_output, message).__dict__)
                 else:
-                    message = "已按色阶差清理硬水印"
-                if native_resolution_pages:
-                    message += f"，{native_resolution_pages} 页保持原图分辨率"
-                if fallback_pages:
-                    message += f"，{fallback_pages} 页按 {fallback_dpi} DPI 处理"
-                if skip_pages_count:
-                    message += f"，已跳过 {skip_pages_count} 页"
-                results.append(Result(file_path, True, final_output, message).__dict__)
-            else:
-                raise RuntimeError("未知处理模式")
-        except Exception as exc:
-            if replace_original and output and os.path.exists(output):
-                try:
-                    os.unlink(output)
-                except Exception:
-                    pass
-            results.append(Result(file_path, False, "", str(exc)).__dict__)
-        if progress_callback:
-            item = results[-1]
-            progress_callback({
-                "file": file_path,
-                "status": "completed" if item["ok"] else "failed",
-                "index": index,
-                "total": total_files,
-                "item": item,
-            })
-    return {"ok": True, "items": results}
+                    raise RuntimeError("未知处理模式")
+            except Exception as exc:
+                if replace_original and output and os.path.exists(output):
+                    try:
+                        os.unlink(output)
+                    except Exception:
+                        pass
+                results.append(Result(file_path, False, "", str(exc)).__dict__)
+            if progress_callback:
+                item = results[-1]
+                progress_callback({
+                    "file": file_path,
+                    "status": "completed" if item["ok"] else "failed",
+                    "index": index,
+                    "total": total_files,
+                    "item": item,
+                })
+        result = {"ok": True, "items": results}
+
+    if auth_decision.get("proofType") == "trial":
+        successful_exports = sum(
+            1 for item in (result.get("items") or []) if item.get("ok") and item.get("output")
+        )
+        if successful_exports > 0:
+            _record_worker_trial_export(auth_decision["machineCode"], successful_exports)
+
+    return result
 
 
 def daemon_main():

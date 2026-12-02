@@ -3146,6 +3146,390 @@ class TestPasswordRecovery(unittest.TestCase):
         self.assertTrue(info["encryption"]["encrypted"])
 
 
+class TestWorkerAuthEnforcement(unittest.TestCase):
+    def setUp(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.dir_path = self.temp_dir.name
+        self.auth_dir = os.path.join(self.dir_path, "auth-backup")
+        self.out_dir = os.path.join(self.dir_path, "out")
+        os.makedirs(self.auth_dir, exist_ok=True)
+        os.makedirs(self.out_dir, exist_ok=True)
+
+        self.priv_key = Ed25519PrivateKey.generate()
+        self.pub_pem = self.priv_key.public_key().public_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("utf-8")
+        self.wrong_priv_key = Ed25519PrivateKey.generate()
+        self.machine_code = "1111-2222-3333-4444-5555-6666-7777-8888"
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def create_sample_pdf(self, name="auth_sample.pdf"):
+        pdf_path = os.path.join(self.dir_path, name)
+        doc = fitz.open()
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((50, 100), "Auth Test PDF", fontsize=20, color=(0, 0, 0))
+        doc.save(pdf_path)
+        doc.close()
+        return pdf_path
+
+    def make_ipc(self, ts_ms=None, bad_sig=False):
+        import hashlib
+        import hmac as _hmac
+        import time as _time
+
+        ts = int(ts_ms if ts_ms is not None else _time.time() * 1000)
+        nonce = "0123456789abcdef01234567"
+        sig = _hmac.new(
+            worker.WORKER_IPC_SECRET.encode("utf-8"),
+            f"pdfgr-ipc-v1|{ts}|{nonce}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if bad_sig:
+            sig = "0" * len(sig)
+        return {"ts": ts, "nonce": nonce, "sig": sig}
+
+    def sign_lease(self, overrides=None, priv_key=None):
+        import time as _time
+
+        now_ms = int(_time.time() * 1000)
+        payload = {
+            "v": 1,
+            "product": "pdf-guard-remover",
+            "userId": "usr_test",
+            "email": "user@example.com",
+            "sessionId": "sess_test",
+            "deviceId": self.machine_code,
+            "planType": "monthly",
+            "activated": True,
+            "permanent": False,
+            "expiresAt": str(now_ms + 7 * 86400 * 1000),
+            "maxOnlineDevices": 1,
+            "issuedAt": str(now_ms - 1000),
+            "graceUntil": str(now_ms + 24 * 3600 * 1000),
+        }
+        if overrides:
+            payload.update(overrides)
+        payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        key = priv_key or self.priv_key
+        sig_bytes = key.sign(payload_bytes)
+        b64_payload = base64.urlsafe_b64encode(payload_bytes).rstrip(b"=").decode("ascii")
+        b64_sig = base64.urlsafe_b64encode(sig_bytes).rstrip(b"=").decode("ascii")
+        return f"LEASE1.{b64_payload}.{b64_sig}"
+
+    def sign_pdfgr2(self, machine_code=None, priv_key=None):
+        payload = {
+            "v": 2,
+            "product": "pdf-guard-remover",
+            "license": "permanent",
+            "machineCode": machine_code or self.machine_code,
+            "grantId": "grant_worker_test",
+        }
+        payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        key = priv_key or self.priv_key
+        sig_bytes = key.sign(payload_bytes)
+        b64_payload = base64.urlsafe_b64encode(payload_bytes).rstrip(b"=").decode("ascii")
+        b64_sig = base64.urlsafe_b64encode(sig_bytes).rstrip(b"=").decode("ascii")
+        return f"PDFGR2.{b64_payload}.{b64_sig}"
+
+    def test_rejects_missing_or_invalid_ipc(self):
+        pdf_path = self.create_sample_pdf()
+        with self.assertRaises(RuntimeError) as ctx1:
+            worker.run({"mode": "unlock", "files": [pdf_path], "outputDir": self.out_dir}, enforce_auth=True)
+        self.assertIn("授权校验失败", str(ctx1.exception))
+
+        with self.assertRaises(RuntimeError):
+            worker.run({
+                "mode": "unlock",
+                "files": [pdf_path],
+                "outputDir": self.out_dir,
+                "_workerAuth": {
+                    "ipc": self.make_ipc(bad_sig=True),
+                    "proofType": "trial",
+                    "machineCode": self.machine_code,
+                },
+            }, enforce_auth=True)
+
+        import time as _time
+
+        stale_ts = int(_time.time() * 1000) - 300_000
+        with self.assertRaises(RuntimeError):
+            worker.run({
+                "mode": "unlock",
+                "files": [pdf_path],
+                "outputDir": self.out_dir,
+                "_workerAuth": {
+                    "ipc": self.make_ipc(ts_ms=stale_ts),
+                    "proofType": "trial",
+                    "machineCode": self.machine_code,
+                },
+            }, enforce_auth=True)
+
+    def test_cloud_lease_verification_and_rejection_cases(self):
+        import time as _time
+
+        pdf_path = self.create_sample_pdf()
+        now_ms = int(_time.time() * 1000)
+        valid_lease = self.sign_lease()
+
+        with mock.patch.object(worker, "WORKER_CLOUD_LEASE_PUBLIC_KEY_PEM", self.pub_pem), \
+             mock.patch.object(worker, "_worker_backup_dirs", return_value=[self.auth_dir]), \
+             mock.patch.object(worker, "_read_win_reg_str", return_value=None):
+            res = worker.run({
+                "mode": "unlock",
+                "files": [pdf_path],
+                "outputDir": self.out_dir,
+                "_workerAuth": {
+                    "ipc": self.make_ipc(ts_ms=now_ms),
+                    "proofType": "cloud_lease",
+                    "machineCode": self.machine_code,
+                    "leaseToken": valid_lease,
+                },
+            }, enforce_auth=True)
+            self.assertTrue(res.get("ok"))
+            self.assertTrue(res["items"][0]["ok"])
+
+            # Wrong signature
+            bad_sig_lease = self.sign_lease(priv_key=self.wrong_priv_key)
+            with self.assertRaises(RuntimeError):
+                worker.run({
+                    "mode": "unlock",
+                    "files": [pdf_path],
+                    "outputDir": self.out_dir,
+                    "_workerAuth": {
+                        "ipc": self.make_ipc(ts_ms=now_ms),
+                        "proofType": "cloud_lease",
+                        "machineCode": self.machine_code,
+                        "leaseToken": bad_sig_lease,
+                    },
+                }, enforce_auth=True)
+
+            # Tampered payload
+            parts = valid_lease.split(".")
+            tampered_b64 = base64.urlsafe_b64encode(b'{"v":1,"permanent":true}').rstrip(b"=").decode("ascii")
+            with self.assertRaises(RuntimeError):
+                worker.run({
+                    "mode": "unlock",
+                    "files": [pdf_path],
+                    "outputDir": self.out_dir,
+                    "_workerAuth": {
+                        "ipc": self.make_ipc(ts_ms=now_ms),
+                        "proofType": "cloud_lease",
+                        "machineCode": self.machine_code,
+                        "leaseToken": f"{parts[0]}.{tampered_b64}.{parts[2]}",
+                    },
+                }, enforce_auth=True)
+
+            # Expired 24h grace
+            expired_grace = self.sign_lease({
+                "issuedAt": str(now_ms - 25 * 3600 * 1000),
+                "graceUntil": str(now_ms - 1000),
+            })
+            with self.assertRaises(RuntimeError):
+                worker.run({
+                    "mode": "unlock",
+                    "files": [pdf_path],
+                    "outputDir": self.out_dir,
+                    "_workerAuth": {
+                        "ipc": self.make_ipc(ts_ms=now_ms),
+                        "proofType": "cloud_lease",
+                        "machineCode": self.machine_code,
+                        "leaseToken": expired_grace,
+                    },
+                }, enforce_auth=True)
+
+            # Expired plan inside grace
+            expired_plan = self.sign_lease({
+                "expiresAt": str(now_ms - 1000),
+            })
+            with self.assertRaises(RuntimeError):
+                worker.run({
+                    "mode": "unlock",
+                    "files": [pdf_path],
+                    "outputDir": self.out_dir,
+                    "_workerAuth": {
+                        "ipc": self.make_ipc(ts_ms=now_ms),
+                        "proofType": "cloud_lease",
+                        "machineCode": self.machine_code,
+                        "leaseToken": expired_plan,
+                    },
+                }, enforce_auth=True)
+
+            # Clock rollback beyond 5 min behind clock-guard watermark
+            with open(os.path.join(self.auth_dir, "cloud-clock-guard.json"), "w", encoding="utf-8") as fh:
+                json.dump({"maxObservedUtcMs": now_ms + 20 * 60 * 1000}, fh)
+            with self.assertRaises(RuntimeError):
+                worker.run({
+                    "mode": "unlock",
+                    "files": [pdf_path],
+                    "outputDir": self.out_dir,
+                    "_workerAuth": {
+                        "ipc": self.make_ipc(ts_ms=now_ms),
+                        "proofType": "cloud_lease",
+                        "machineCode": self.machine_code,
+                        "leaseToken": valid_lease,
+                    },
+                }, enforce_auth=True)
+
+    def test_legacy_signed_vs_unsigned_plain1(self):
+        pdf_path = self.create_sample_pdf()
+        valid_pdfgr2 = self.sign_pdfgr2()
+        plain1_payload = base64.urlsafe_b64encode(json.dumps({
+            "v": 2,
+            "product": "pdf-guard-remover",
+            "license": "permanent",
+            "machineCode": self.machine_code,
+        }).encode("utf-8")).rstrip(b"=").decode("ascii")
+        plain1_key = f"PLAIN1.{plain1_payload}"
+
+        with mock.patch.object(worker, "WORKER_CLOUD_LEASE_PUBLIC_KEY_PEM", self.pub_pem):
+            res = worker.run({
+                "mode": "unlock",
+                "files": [pdf_path],
+                "outputDir": self.out_dir,
+                "_workerAuth": {
+                    "ipc": self.make_ipc(),
+                    "proofType": "legacy_license",
+                    "machineCode": self.machine_code,
+                    "licenseKey": valid_pdfgr2,
+                },
+            }, enforce_auth=True)
+            self.assertTrue(res.get("ok"))
+
+            with self.assertRaises(RuntimeError):
+                worker.run({
+                    "mode": "unlock",
+                    "files": [pdf_path],
+                    "outputDir": self.out_dir,
+                    "_workerAuth": {
+                        "ipc": self.make_ipc(),
+                        "proofType": "legacy_license",
+                        "machineCode": self.machine_code,
+                        "licenseKey": plain1_key,
+                    },
+                }, enforce_auth=True)
+
+    def test_trial_quota_persisted_and_enforced_by_worker(self):
+        pdf1 = self.create_sample_pdf("trial1.pdf")
+        pdf2 = self.create_sample_pdf("trial2.pdf")
+
+        with mock.patch.object(worker, "_worker_backup_dirs", return_value=[self.auth_dir]), \
+             mock.patch.object(worker, "_read_win_reg_str", return_value=None), \
+             mock.patch.object(worker, "_write_win_reg_str", return_value=True):
+            # Batch of 2 files exceeds trial limit of 1
+            with self.assertRaises(RuntimeError):
+                worker.run({
+                    "mode": "unlock",
+                    "files": [pdf1, pdf2],
+                    "outputDir": self.out_dir,
+                    "_workerAuth": {
+                        "ipc": self.make_ipc(),
+                        "proofType": "trial",
+                        "machineCode": self.machine_code,
+                    },
+                }, enforce_auth=True)
+
+            # Single file succeeds once and writes trial file
+            res1 = worker.run({
+                "mode": "unlock",
+                "files": [pdf1],
+                "outputDir": self.out_dir,
+                "_workerAuth": {
+                    "ipc": self.make_ipc(),
+                    "proofType": "trial",
+                    "machineCode": self.machine_code,
+                },
+            }, enforce_auth=True)
+            self.assertTrue(res1.get("ok"))
+            self.assertTrue(os.path.isfile(os.path.join(self.auth_dir, "activation-trial-v2.json")))
+
+            # Second trial export is blocked by worker directly
+            with self.assertRaises(RuntimeError) as ctx2:
+                worker.run({
+                    "mode": "unlock",
+                    "files": [pdf2],
+                    "outputDir": self.out_dir,
+                    "_workerAuth": {
+                        "ipc": self.make_ipc(),
+                        "proofType": "trial",
+                        "machineCode": self.machine_code,
+                    },
+                }, enforce_auth=True)
+            self.assertIn("试用导出额度已用完", str(ctx2.exception))
+
+    def test_recover_password_time_limit_enforcement(self):
+        pdf_path = self.create_sample_pdf("recover.pdf")
+        captured = []
+
+        def fake_recover(file_path, options, progress_callback=None):
+            captured.append(dict(options))
+            return {"ok": True, "found": False, "password": "", "tried": 0}
+
+        with mock.patch.object(worker, "recover_pdf_password", side_effect=fake_recover), \
+             mock.patch.object(worker, "WORKER_CLOUD_LEASE_PUBLIC_KEY_PEM", self.pub_pem), \
+             mock.patch.object(worker, "_worker_backup_dirs", return_value=[self.auth_dir]), \
+             mock.patch.object(worker, "_read_win_reg_str", return_value=None):
+            # Unactivated caller trying to request 86400s gets clamped to 300s
+            worker.run({
+                "mode": "recover-password",
+                "file": pdf_path,
+                "options": {"recoverTimeLimitSeconds": 86400},
+            }, enforce_auth=True)
+            self.assertEqual(captured[-1]["recoverTimeLimitSeconds"], 300)
+
+            # Activated caller with valid LEASE1 keeps 86400s
+            worker.run({
+                "mode": "recover-password",
+                "file": pdf_path,
+                "options": {"recoverTimeLimitSeconds": 86400},
+                "_workerAuth": {
+                    "ipc": self.make_ipc(),
+                    "proofType": "cloud_lease",
+                    "machineCode": self.machine_code,
+                    "leaseToken": self.sign_lease(),
+                },
+            }, enforce_auth=True)
+            self.assertEqual(captured[-1]["recoverTimeLimitSeconds"], 86400)
+
+    def test_subprocess_enforced_auth_and_empty_smoke_test(self):
+        pdf_path = self.create_sample_pdf("subproc.pdf")
+        worker_script = str(Path(__file__).resolve().parent.parent / "scripts" / "pdf_worker.py")
+        env = {**os.environ, "PDF_GUARD_WORKER_ENFORCE_AUTH": "1"}
+
+        # Empty payload smoke check (matches CI echo '{}' | pdf-worker)
+        smoke = subprocess.run(
+            [sys.executable, worker_script],
+            input="{}\n",
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(smoke.returncode, 0)
+        smoke_json = json.loads(smoke.stdout.strip())
+        self.assertFalse(smoke_json.get("ok"))
+        self.assertEqual(smoke_json.get("error"), "请选择至少一个 PDF 文件")
+
+        # Direct export without _workerAuth must be rejected
+        unauth = subprocess.run(
+            [sys.executable, worker_script],
+            input=json.dumps({"mode": "unlock", "files": [pdf_path], "outputDir": self.out_dir}) + "\n",
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(unauth.returncode, 0)
+        unauth_json = json.loads(unauth.stdout.strip())
+        self.assertFalse(unauth_json.get("ok"))
+        self.assertIn("授权校验失败", unauth_json.get("error", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
 

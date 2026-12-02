@@ -75,7 +75,6 @@ import {
   Camera,
   FileUp,
   Sparkles,
-  ClipboardPaste,
   Paintbrush,
   Eraser,
   RotateCcw,
@@ -91,6 +90,7 @@ import "./styles.css";
 import { StartupAnimation } from "./StartupAnimation";
 import { ShinyButton } from "@/components/ui/shiny-button";
 import { PasswordRecoveryModal } from "@/components/PasswordRecoveryModal";
+import { AccountActivationModal } from "@/components/AccountActivationModal";
 
 const COLOR_PICKER_MIN_ZOOM = 10;
 const COLOR_PICKER_MAX_ZOOM = 3000;
@@ -176,11 +176,17 @@ const pdfTool =
     getActivationState: async () => ({
       activated: false,
       permanent: false,
+      authMode: "trial" as const,
       machineCode: "",
       hardwareComplete: false,
       trialLimit: 1,
       trialUsed: 0,
       trialRemaining: 1,
+      loggedIn: false,
+      user: null,
+      hasLegacyLicense: false,
+      legacyKeyType: null,
+      networkVerificationRequired: false,
     }),
     activateLicense: async () => ({
       ok: false,
@@ -188,13 +194,131 @@ const pdfTool =
       state: {
         activated: false,
         permanent: false,
+        authMode: "trial" as const,
         machineCode: "",
         hardwareComplete: false,
         trialLimit: 1,
         trialUsed: 0,
         trialRemaining: 1,
+        loggedIn: false,
+        user: null,
+        hasLegacyLicense: false,
+        legacyKeyType: null,
+        networkVerificationRequired: false,
       },
     }),
+    authRegister: async () => ({
+      ok: false,
+      error: "请在 Electron 应用中注册账号",
+      state: {
+        activated: false,
+        permanent: false,
+        authMode: "trial" as const,
+        machineCode: "",
+        hardwareComplete: false,
+        trialLimit: 1,
+        trialUsed: 0,
+        trialRemaining: 1,
+        loggedIn: false,
+        user: null,
+        hasLegacyLicense: false,
+        legacyKeyType: null,
+        networkVerificationRequired: false,
+      },
+    }),
+    authLogin: async () => ({
+      ok: false,
+      error: "请在 Electron 应用中登录账号",
+      state: {
+        activated: false,
+        permanent: false,
+        authMode: "trial" as const,
+        machineCode: "",
+        hardwareComplete: false,
+        trialLimit: 1,
+        trialUsed: 0,
+        trialRemaining: 1,
+        loggedIn: false,
+        user: null,
+        hasLegacyLicense: false,
+        legacyKeyType: null,
+        networkVerificationRequired: false,
+      },
+    }),
+    authLogout: async () => ({
+      ok: true,
+      state: {
+        activated: false,
+        permanent: false,
+        authMode: "trial" as const,
+        machineCode: "",
+        hardwareComplete: false,
+        trialLimit: 1,
+        trialUsed: 0,
+        trialRemaining: 1,
+        loggedIn: false,
+        user: null,
+        hasLegacyLicense: false,
+        legacyKeyType: null,
+        networkVerificationRequired: false,
+      },
+    }),
+    authSendResetCode: async () => ({ ok: false, error: "请在 Electron 应用中找回密码" }),
+    authResetPassword: async () => ({ ok: false, error: "请在 Electron 应用中重置密码" }),
+    authRedeemCard: async () => ({
+      ok: false,
+      error: "请在 Electron 应用中兑换卡密",
+      state: {
+        activated: false,
+        permanent: false,
+        authMode: "trial" as const,
+        machineCode: "",
+        hardwareComplete: false,
+        trialLimit: 1,
+        trialUsed: 0,
+        trialRemaining: 1,
+        loggedIn: false,
+        user: null,
+        hasLegacyLicense: false,
+        legacyKeyType: null,
+        networkVerificationRequired: false,
+      },
+    }),
+    authMigrateLegacy: async () => ({
+      ok: false,
+      error: "请在 Electron 应用中升级存量离线授权",
+      state: {
+        activated: false,
+        permanent: false,
+        authMode: "trial" as const,
+        machineCode: "",
+        hardwareComplete: false,
+        trialLimit: 1,
+        trialUsed: 0,
+        trialRemaining: 1,
+        loggedIn: false,
+        user: null,
+        hasLegacyLicense: false,
+        legacyKeyType: null,
+        networkVerificationRequired: false,
+      },
+    }),
+    authRefreshState: async () => ({
+      activated: false,
+      permanent: false,
+      authMode: "trial" as const,
+      machineCode: "",
+      hardwareComplete: false,
+      trialLimit: 1,
+      trialUsed: 0,
+      trialRemaining: 1,
+      loggedIn: false,
+      user: null,
+      hasLegacyLicense: false,
+      legacyKeyType: null,
+      networkVerificationRequired: false,
+    }),
+    onSessionEvent: () => () => undefined,
     onActivationStateChanged: () => () => undefined,
     getUpdateMetadata: async () => ({ ok: false }),
     getAnnouncement: async () => ({ ok: false, message: "请在 Electron 应用中查看公告" }),
@@ -259,7 +383,15 @@ function segmentedTooltipLabel(label: string, description: string) {
   );
 }
 
-function ActivationSuccessAnimation({ onFinished }: { onFinished: () => void }) {
+function ActivationSuccessAnimation({
+  onFinished,
+  title = "激活完成",
+  subtitle = "会员权益已生效 · 全部功能已解锁",
+}: {
+  onFinished: () => void;
+  title?: string;
+  subtitle?: string;
+}) {
   useEffect(() => {
     const timer = window.setTimeout(onFinished, 4200);
     return () => window.clearTimeout(timer);
@@ -303,8 +435,8 @@ function ActivationSuccessAnimation({ onFinished }: { onFinished: () => void }) 
           </g>
         </svg>
         <div className="activation-success-copy">
-          <strong>永久激活完成</strong>
-          <span><i /> 授权已写入本机 · 全部功能已解锁</span>
+          <strong>{title}</strong>
+          <span><i /> {subtitle}</span>
         </div>
       </div>
     </div>
@@ -470,6 +602,15 @@ function App() {
   const [pickedColorTolerance, setPickedColorTolerance] = useState(24);
   const [colorPickerOpened, setColorPickerOpened] = useState(false);
   const [colorPickerGuideOpened, setColorPickerGuideOpened] = useState(false);
+  const [colorPickerGuideDismissed, setColorPickerGuideDismissed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("pdfTool.colorPickerGuideDismissed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [colorPickerTutorialOpened, setColorPickerTutorialOpened] = useState(false);
+  const [colorPickerTutorialReplayKey, setColorPickerTutorialReplayKey] = useState(0);
   const [previewFile, setPreviewFile] = useState("");
   const [previewPage, setPreviewPage] = useState(0);
   const [previewPageInput, setPreviewPageInput] = useState("1");
@@ -559,14 +700,14 @@ function App() {
   });
   const [activationState, setActivationState] = useState<ActivationState | null>(null);
   const [activationOpened, setActivationOpened] = useState(false);
-  const [activationKey, setActivationKey] = useState("");
-  const [activationError, setActivationError] = useState("");
-  const [activating, setActivating] = useState(false);
   const [activationSuccessVisible, setActivationSuccessVisible] = useState(
     () => import.meta.env.DEV && new URLSearchParams(window.location.search).has("previewActivation"),
   );
-  const [machineCodeCopied, setMachineCodeCopied] = useState(false);
-  const [activationKeyPasted, setActivationKeyPasted] = useState(false);
+  const [activationSuccessCopy, setActivationSuccessCopy] = useState<{ title: string; subtitle: string }>({
+    title: "激活完成",
+    subtitle: "会员权益已生效 · 全部功能已解锁",
+  });
+  const [sessionNotice, setSessionNotice] = useState<SessionEvent | null>(null);
   const [announcementOpened, setAnnouncementOpened] = useState(false);
   const [announcement, setAnnouncement] = useState<AnnouncementResponse | null>(null);
   const [announcementLoading, setAnnouncementLoading] = useState(false);
@@ -732,9 +873,11 @@ function App() {
         : manualColorGuardError
           ? manualColorGuardError
           : !licenseAllowsRun
-          ? trialRemaining > 0
-            ? `未激活版本支持试用导出 ${trialRemaining} 个文件，当前任务包含 ${files.length} 个文件，请减少文件数量或先激活软件`
-            : "未激活版本的试用导出额度已用完（支持试用导出 1 次），导出保存文件需先激活软件"
+          ? activationState?.networkVerificationRequired
+            ? "无法连接激活服务器，请检查网络连接后打开账号窗口点击刷新重试"
+            : trialRemaining > 0
+              ? `未激活版本支持试用导出 ${trialRemaining} 个文件，当前任务包含 ${files.length} 个文件，请减少文件数量或先激活软件`
+              : "未激活版本的试用导出额度已用完（支持试用导出 1 次），导出保存文件需先登录并激活软件"
           : "";
 
   useEffect(() => pdfTool.onFilesDropped((paths) => { void addFiles(paths, false); }), []);
@@ -808,6 +951,9 @@ function App() {
       if (typeof cfg.customLamaModelPath === "string") {
         setCustomLamaModelPath(cfg.customLamaModelPath);
       }
+      if (typeof cfg.colorPickerGuideDismissed === "boolean") {
+        setColorPickerGuideDismissed(cfg.colorPickerGuideDismissed);
+      }
       if (typeof cfg.hardWatermarkAiEnabled === "boolean") {
         setHardWatermarkAiEnabled(infoRes?.aiSupported === false ? false : cfg.hardWatermarkAiEnabled);
       }
@@ -847,6 +993,7 @@ function App() {
         hardWatermarkBrushScope,
         excludeDarkColorsOnAnalyze,
         customLamaModelPath,
+        colorPickerGuideDismissed,
       });
     }, 400);
     return () => window.clearTimeout(timer);
@@ -868,8 +1015,17 @@ function App() {
     hardWatermarkBrushScope,
     excludeDarkColorsOnAnalyze,
     customLamaModelPath,
+    colorPickerGuideDismissed,
   ]);
   useEffect(() => pdfTool.onActivationStateChanged(setActivationState), []);
+  useEffect(() => {
+    if (!pdfTool.onSessionEvent) return undefined;
+    return pdfTool.onSessionEvent((event) => {
+      setSessionNotice(event);
+      void pdfTool.getActivationState().then(setActivationState).catch(() => undefined);
+      setActivationOpened(true);
+    });
+  }, []);
   useEffect(() => {
     if (!startupVisible && activationState !== null) {
       if (!activationState.activated && !activationState.blacklisted) {
@@ -959,7 +1115,7 @@ function App() {
       if (dismissedUntil && Date.parse(dismissedUntil) > Date.now()) return;
       const response = await pdfTool.getAnnouncement().catch((): AnnouncementResponse => ({ ok: false, message: "暂时无法获取公告" }));
       if (cancelled) return;
-      if (response.ok) {
+      if (response.ok && response.enabled !== false && Boolean(response.content?.trim())) {
         setAnnouncement(response);
         setAnnouncementOpened(true);
       }
@@ -1150,62 +1306,6 @@ function App() {
       return;
     }
     await pdfTool.openExternal(url);
-  };
-
-  const copyMachineCode = async () => {
-    if (!activationState?.machineCode) return;
-    await navigator.clipboard.writeText(activationState.machineCode);
-    setMachineCodeCopied(true);
-    window.setTimeout(() => setMachineCodeCopied(false), 1600);
-  };
-
-  const pasteActivationKey = async () => {
-    if (activating) return;
-    let text = "";
-    try {
-      if (pdfTool.readClipboard) {
-        text = await pdfTool.readClipboard();
-      } else if (navigator.clipboard?.readText) {
-        text = await navigator.clipboard.readText();
-      }
-    } catch {
-      if (navigator.clipboard?.readText) {
-        try {
-          text = await navigator.clipboard.readText();
-        } catch {
-          // ignore
-        }
-      }
-    }
-    const trimmed = (text || "").trim();
-    if (trimmed) {
-      setActivationKey(trimmed);
-      setActivationError("");
-      setActivationKeyPasted(true);
-      window.setTimeout(() => setActivationKeyPasted(false), 1600);
-    } else {
-      setActivationError("剪贴板中未检测到有效内容，请先复制卖家提供的激活密钥");
-    }
-  };
-
-  const submitActivation = async () => {
-    if (!activationKey.trim() || activating) return;
-    setActivating(true);
-    setActivationError("");
-    const response = await pdfTool.activateLicense(activationKey.trim()).catch((): ActivationResponse => ({
-      ok: false,
-      error: "激活校验失败，请稍后重试",
-      state: activationState!,
-    }));
-    if (response.state) setActivationState(response.state);
-    if (response.ok) {
-      setActivationKey("");
-      setActivationOpened(false);
-      setActivationSuccessVisible(true);
-    } else {
-      setActivationError(response.error || "激活密钥无效");
-    }
-    setActivating(false);
   };
 
   const resetSoftWatermarkTargetsToDefault = useCallback(() => {
@@ -2042,6 +2142,16 @@ function App() {
     }
   };
 
+  const updateColorPickerGuideDismissed = (dismissed: boolean) => {
+    setColorPickerGuideDismissed(dismissed);
+    try {
+      window.localStorage.setItem("pdfTool.colorPickerGuideDismissed", dismissed ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+    void pdfTool.saveConfig?.({ colorPickerGuideDismissed: dismissed });
+  };
+
   const openColorPicker = () => {
     const file = previewFile && files.includes(previewFile) ? previewFile : files[0];
     if (!file) return;
@@ -2049,7 +2159,9 @@ function App() {
     setColorAnalysisDraft(null);
     setColorAnalysisError("");
     setColorPickerOpened(true);
-    setColorPickerGuideOpened(true);
+    if (!colorPickerGuideDismissed) {
+      setColorPickerGuideOpened(true);
+    }
     void loadPreview(file, 0);
   };
 
@@ -3331,161 +3443,76 @@ function App() {
     <MantineProvider defaultColorScheme="dark" theme={{ primaryColor: "teal", radius: { md: "8px", lg: "8px" } }}>
       {startupVisible && <StartupAnimation onFinished={finishStartup} />}
       {activationSuccessVisible && (
-        <ActivationSuccessAnimation onFinished={closeActivationSuccess} />
+        <ActivationSuccessAnimation
+          onFinished={closeActivationSuccess}
+          title={activationSuccessCopy.title}
+          subtitle={activationSuccessCopy.subtitle}
+        />
       )}
-      <Modal
+      <AccountActivationModal
         opened={activationOpened}
-        onClose={() => !activating && setActivationOpened(false)}
-        title={
-          isActivated && !isBlacklisted ? (
-            <Group gap="xs">
-              <ThemeIcon size={28} radius="md" color="teal" variant="light">
-                <ShieldCheck size={16} />
-              </ThemeIcon>
-              <Text fw={700} size="md">
-                本机授权信息 · 已永久激活
-              </Text>
-            </Group>
-          ) : (
-            "软件激活"
-          )
-        }
-        centered
-        closeOnClickOutside={!activating}
-        closeOnEscape={!activating}
-      >
-        <Stack gap="sm">
-          {isActivated && !isBlacklisted ? (
-            <>
-              <Alert color="teal" variant="light" icon={<ShieldCheck size={20} />} title="已完成永久激活授权">
-                当前设备已完成永久授权绑定，所有 PDF 批处理及导出功能已全部解锁，支持终身无限制使用。
-              </Alert>
-              <TextInput
-                label="本机机器码"
-                description="当前电脑的唯一硬件识别码"
-                value={activationState?.machineCode || "正在读取硬件信息..."}
-                readOnly
-                rightSectionWidth={92}
-                rightSection={
-                  <Button size="compact-xs" variant="subtle" onClick={() => void copyMachineCode()} disabled={!activationState?.machineCode}>
-                    {machineCodeCopied ? "已复制" : "复制机器码"}
-                  </Button>
-                }
-              />
-              {activationState?.licensedAt && (
-                <Text size="xs" c="dimmed">
-                  激活时间：{new Date(activationState.licensedAt).toLocaleString()}
-                </Text>
-              )}
-              <Group justify="flex-end" pt="xs">
-                <Button variant="light" color="teal" onClick={() => setActivationOpened(false)}>
-                  完成
-                </Button>
-              </Group>
-            </>
-          ) : (
-            <>
-              <Text size="sm" c="dimmed">
-                将机器码提供给店家，将店家提供的永久激活密钥粘贴到下方进行激活(一个订单只支持激活一台电脑，一机一码)。
-              </Text>
-              <TextInput
-                label="本机机器码"
-                value={activationState?.machineCode || "正在读取硬件信息..."}
-                readOnly
-                rightSectionWidth={92}
-                rightSection={
-                  <Button size="compact-xs" variant="subtle" onClick={() => void copyMachineCode()} disabled={!activationState?.machineCode}>
-                    {machineCodeCopied ? "已复制" : "复制机器码"}
-                  </Button>
-                }
-              />
-              <div>
-                <Group justify="space-between" align="center" mb={4}>
-                  <Text size="sm" fw={500}>
-                    永久激活密钥
-                  </Text>
-                  <Group gap={6}>
-                    {activationKey && (
-                      <Button
-                        size="compact-xs"
-                        variant="subtle"
-                        color="gray"
-                        onClick={() => {
-                          setActivationKey("");
-                          setActivationError("");
-                        }}
-                        disabled={activating}
-                      >
-                        清空
-                      </Button>
-                    )}
-                    <Button
-                      size="compact-xs"
-                      variant="subtle"
-                      color={activationKeyPasted ? "teal" : undefined}
-                      leftSection={<ClipboardPaste size={13} />}
-                      onClick={() => void pasteActivationKey()}
-                      disabled={activating}
-                    >
-                      {activationKeyPasted ? "已粘贴" : "已复制激活码，点击粘贴"}
-                    </Button>
-                  </Group>
-                </Group>
-                <Textarea
-                  placeholder="粘贴卖家提供的激活密钥"
-                  value={activationKey}
-                  onChange={(event) => {
-                    setActivationKey(event.currentTarget.value);
-                    if (activationError) setActivationError("");
-                  }}
-                  autosize
-                  minRows={3}
-                  maxRows={6}
-                  error={activationError || undefined}
-                  disabled={activating}
-                />
-              </div>
-              <Text size="xs" c="dimmed">
-                {trialRemaining > 0
-                  ? `未激活支持试用导出 1 次（当前剩余 ${trialRemaining} 次）；永久激活后支持终身无限制批量导出。`
-                  : "未激活试用导出额度已用完（支持试用导出 1 次）；永久激活后支持终身无限制批量导出。"}
-              </Text>
-              <Group justify="flex-end">
-                <Button variant="subtle" color="gray" onClick={() => setActivationOpened(false)} disabled={activating}>取消</Button>
-                <Button leftSection={<KeyRound size={16} />} onClick={() => void submitActivation()} loading={activating} disabled={!activationKey.trim()}>
-                  验证并永久激活
-                </Button>
-              </Group>
-            </>
-          )}
-        </Stack>
-      </Modal>
+        onClose={() => setActivationOpened(false)}
+        activationState={activationState}
+        api={pdfTool}
+        onActivationStateUpdate={setActivationState}
+        onActivatedSuccess={(info) => {
+          setActivationSuccessCopy(info);
+          setActivationSuccessVisible(true);
+        }}
+        sessionNotice={sessionNotice}
+        onDismissSessionNotice={() => setSessionNotice(null)}
+      />
       <Modal
         opened={announcementOpened}
         onClose={closeAnnouncement}
-        title={announcement?.title || "公告发布"}
+        title={
+          !announcementLoading && !announcementError && announcement && announcement.enabled !== false && announcement.content?.trim()
+            ? announcement.title || "公告发布"
+            : "公告发布"
+        }
         centered
         size="min(640px, calc(100vw - 32px))"
       >
         <Stack gap="sm">
-          {announcement?.publishedAt && (
-            <Text size="xs" c="dimmed">发布于 {announcement.publishedAt}</Text>
-          )}
+          {!announcementLoading &&
+            !announcementError &&
+            announcement &&
+            announcement.enabled !== false &&
+            announcement.content?.trim() &&
+            announcement.publishedAt && (
+              <Text size="xs" c="dimmed" className="account-tabular-text">
+                发布于 {announcement.publishedAt}
+              </Text>
+            )}
           {announcementLoading ? (
             <Text size="sm" c="dimmed">正在加载公告...</Text>
           ) : announcementError ? (
             <Text size="sm" c="red">{announcementError}</Text>
-          ) : announcement ? (
+          ) : announcement && announcement.enabled !== false && announcement.content?.trim() ? (
             <Text size="sm" style={{ whiteSpace: "pre-line" }}>{announcement.content}</Text>
           ) : (
-            <Text size="sm" c="dimmed">暂无公告</Text>
+            <Paper withBorder radius="md" p="lg" className="account-surface-card">
+              <Stack align="center" gap={4} py="xs">
+                <Text size="sm" fw={500}>
+                  当前暂无最新公告
+                </Text>
+                <Text size="xs" c="dimmed">
+                  有新的使用说明或版本通知时会在此处展示
+                </Text>
+              </Stack>
+            </Paper>
           )}
-          <Checkbox
-            label="不再显示（15天）"
-            checked={announcementDismissedChecked}
-            onChange={(event) => setAnnouncementDismissedChecked(event.currentTarget.checked)}
-            disabled={announcementLoading || Boolean(announcementError)}
-          />
+          {!announcementLoading &&
+            !announcementError &&
+            announcement &&
+            announcement.enabled !== false &&
+            Boolean(announcement.content?.trim()) && (
+              <Checkbox
+                label="不再显示（15天）"
+                checked={announcementDismissedChecked}
+                onChange={(event) => setAnnouncementDismissedChecked(event.currentTarget.checked)}
+              />
+            )}
         </Stack>
       </Modal>
       <Modal
@@ -3629,6 +3656,7 @@ function App() {
         opened={colorPickerOpened}
         onClose={() => {
           setColorPickerGuideOpened(false);
+          setColorPickerTutorialOpened(false);
           setColorPickerOpened(false);
         }}
         title="框选硬水印区域分析色阶"
@@ -3685,28 +3713,52 @@ function App() {
             </Group>
           </Group>
 
-          <Group justify="flex-end" gap="xs" className="preview-zoom-toolbar">
-            <Tooltip label="缩小（Ctrl + 滚轮）">
-              <ActionIcon variant="light" aria-label="缩小预览" disabled={previewZoom <= COLOR_PICKER_MIN_ZOOM} onClick={() => changePreviewZoom(previewZoom - COLOR_PICKER_ZOOM_STEP)}>
-                <ZoomOut size={18} />
-              </ActionIcon>
-            </Tooltip>
-            <Text size="sm" className="preview-zoom-value">{Math.round(previewZoom)}%</Text>
-            <Tooltip label="放大（Ctrl + 滚轮）">
-              <ActionIcon variant="light" aria-label="放大预览" disabled={previewZoom >= COLOR_PICKER_MAX_ZOOM} onClick={() => changePreviewZoom(previewZoom + COLOR_PICKER_ZOOM_STEP)}>
-                <ZoomIn size={18} />
-              </ActionIcon>
-            </Tooltip>
-            <Tooltip label="原始像素（1:1）">
-              <ActionIcon variant="subtle" color="gray" aria-label="原始像素预览" onClick={() => changePreviewZoom(100)}>
-                <Scan size={17} />
-              </ActionIcon>
-            </Tooltip>
-            <Tooltip label="适应窗口">
-              <ActionIcon variant="subtle" color="gray" aria-label="适应窗口" onClick={() => changePreviewZoom(previewFitZoom)}>
-                <Maximize2 size={17} />
-              </ActionIcon>
-            </Tooltip>
+          <Group justify="space-between" align="center" gap="xs" className="preview-zoom-toolbar">
+            <Group gap="xs">
+              <Button
+                size="xs"
+                variant="light"
+                color="teal"
+                leftSection={<Play size={14} />}
+                onClick={() => {
+                  setColorPickerTutorialReplayKey((k) => k + 1);
+                  setColorPickerTutorialOpened(true);
+                }}
+              >
+                操作演示动画
+              </Button>
+              <Button
+                size="xs"
+                variant="subtle"
+                color="gray"
+                onClick={() => setColorPickerGuideOpened(true)}
+              >
+                使用提示
+              </Button>
+            </Group>
+            <Group gap="xs">
+              <Tooltip label="缩小（Ctrl + 滚轮）">
+                <ActionIcon variant="light" aria-label="缩小预览" disabled={previewZoom <= COLOR_PICKER_MIN_ZOOM} onClick={() => changePreviewZoom(previewZoom - COLOR_PICKER_ZOOM_STEP)}>
+                  <ZoomOut size={18} />
+                </ActionIcon>
+              </Tooltip>
+              <Text size="sm" className="preview-zoom-value">{Math.round(previewZoom)}%</Text>
+              <Tooltip label="放大（Ctrl + 滚轮）">
+                <ActionIcon variant="light" aria-label="放大预览" disabled={previewZoom >= COLOR_PICKER_MAX_ZOOM} onClick={() => changePreviewZoom(previewZoom + COLOR_PICKER_ZOOM_STEP)}>
+                  <ZoomIn size={18} />
+                </ActionIcon>
+              </Tooltip>
+              <Tooltip label="原始像素（1:1）">
+                <ActionIcon variant="subtle" color="gray" aria-label="原始像素预览" onClick={() => changePreviewZoom(100)}>
+                  <Scan size={17} />
+                </ActionIcon>
+              </Tooltip>
+              <Tooltip label="适应窗口">
+                <ActionIcon variant="subtle" color="gray" aria-label="适应窗口" onClick={() => changePreviewZoom(previewFitZoom)}>
+                  <Maximize2 size={17} />
+                </ActionIcon>
+              </Tooltip>
+            </Group>
           </Group>
 
           {previewError && <Alert color="red">{previewError}</Alert>}
@@ -3851,6 +3903,7 @@ function App() {
                 color="teal"
                 onClick={() => {
                   setColorPickerGuideOpened(false);
+                  setColorPickerTutorialOpened(false);
                   setColorPickerOpened(false);
                 }}
               >
@@ -3873,8 +3926,71 @@ function App() {
           <Text size="sm">2. 框选完成后，软件会自动分析水印中的所有色阶。然后请手动删除属于正文的色阶（一般是接近深黑色的色阶），避免去除水印时伤及正文内容；如果水印和正文颜色基本相同，就不用试了，去了也没法用。</Text>
           <Text size="sm">3. 颜色容差请先使用默认值；水印去除过度时调低容差，去除不干净时调高容差。</Text>
           <Text size="sm">4. 设置会自动保存，框选完成后关闭分析窗口即可。</Text>
-          <Group justify="flex-end">
+          <Checkbox
+            size="xs"
+            label="不再显示此提示"
+            checked={colorPickerGuideDismissed}
+            onChange={(event) => updateColorPickerGuideDismissed(event.currentTarget.checked)}
+            mt={2}
+          />
+          <Group justify="space-between" align="center" mt={4}>
+            <Button
+              variant="light"
+              color="teal"
+              leftSection={<Play size={14} />}
+              onClick={() => {
+                setColorPickerGuideOpened(false);
+                setColorPickerTutorialReplayKey((k) => k + 1);
+                setColorPickerTutorialOpened(true);
+              }}
+            >
+              观看操作演示动画
+            </Button>
             <Button onClick={() => setColorPickerGuideOpened(false)}>知道了</Button>
+          </Group>
+        </Stack>
+      </Modal>
+      <Modal
+        opened={colorPickerTutorialOpened}
+        onClose={() => setColorPickerTutorialOpened(false)}
+        title="手动框选去硬水印 · 操作演示"
+        centered
+        size="min(960px, calc(100vw - 40px))"
+        zIndex={420}
+      >
+        <Stack gap="sm">
+          <div className="tutorial-gif-frame">
+            {colorPickerTutorialOpened && (
+              <img
+                key={colorPickerTutorialReplayKey}
+                src={`./hard-watermark-manual-select.gif?r=${colorPickerTutorialReplayKey}`}
+                alt="手动框选去硬水印操作演示动画"
+                className="tutorial-gif-media"
+              />
+            )}
+          </div>
+          <Group justify="space-between" align="center" wrap="wrap" gap="xs">
+            <Text size="xs" c="dimmed">
+              演示完整流程：切换手动框选、拖框提取色阶、删除深黑正文色阶并微调颜色容差。
+            </Text>
+            <Group gap="xs">
+              <Button
+                size="xs"
+                variant="subtle"
+                color="gray"
+                leftSection={<RotateCcw size={14} />}
+                onClick={() => setColorPickerTutorialReplayKey((k) => k + 1)}
+              >
+                从头重播
+              </Button>
+              <Button
+                size="xs"
+                color="teal"
+                onClick={() => setColorPickerTutorialOpened(false)}
+              >
+                关闭
+              </Button>
+            </Group>
           </Group>
         </Stack>
       </Modal>
@@ -5825,17 +5941,17 @@ function App() {
                       第 3 步
                     </Badge>
                     <Text fw={700} size="sm">
-                      {trialRemaining > 0 ? "体验 1 次试用导出或永久激活" : "获取永久激活授权批量导出"}
+                      {trialRemaining > 0 ? "体验 1 次试用导出或登录激活" : "登录账号并兑换卡密批量导出"}
                     </Text>
                   </Group>
                   <Text size="xs" c="dimmed">
                     {trialRemaining > 0 ? (
                       <>
-                        在效果预览窗口或任务列表中确认去除效果满意后，可点击【导出此 PDF 文件】体验 <strong>1 次免费试用导出</strong>；若需继续批量处理，可点击右上角【软件激活】获取永久激活授权。
+                        在效果预览窗口或任务列表中确认去除效果满意后，可点击【导出此 PDF 文件】体验 <strong>1 次免费试用导出</strong>；若需继续批量处理，可点击右上角登录账号并兑换卡密激活。
                       </>
                     ) : (
                       <>
-                        在效果预览窗口中确认去除效果满意后，若需导出处理后的文件或进行批量处理，可点击右上角【软件激活】输入授权码获取永久激活授权。
+                        在效果预览窗口中确认去除效果满意后，若需导出处理后的文件或进行批量处理，可点击右上角登录账号并兑换卡密激活。
                       </>
                     )}
                   </Text>
@@ -5849,13 +5965,13 @@ function App() {
               variant="subtle"
               color="gray"
               size="xs"
-              leftSection={<KeyRound size={14} />}
+              leftSection={<KeyRound size={14} strokeWidth={1.75} />}
               onClick={() => {
                 setTrialGuideOpened(false);
                 setActivationOpened(true);
               }}
             >
-              查看本机机器码，去激活
+              登录账号 / 兑换卡密激活
             </Button>
 
             <Group gap="xs">
@@ -6012,20 +6128,54 @@ function App() {
               <Button
                 size="xs"
                 variant="subtle"
-                color={isBlacklisted ? "red" : !activationState?.activated ? "yellow" : "gray"}
-                leftSection={activationState?.activated && !isBlacklisted ? <ShieldCheck size={14} className="rainbow-icon" /> : <KeyRound size={14} />}
+                color={
+                  isBlacklisted
+                    ? "red"
+                    : activationState?.networkVerificationRequired
+                      ? "orange"
+                      : !activationState?.activated
+                        ? "yellow"
+                        : "gray"
+                }
+                leftSection={
+                  activationState?.activated && !isBlacklisted ? (
+                    <ShieldCheck size={14} strokeWidth={1.75} className="rainbow-icon" />
+                  ) : (
+                    <KeyRound size={14} strokeWidth={1.75} />
+                  )
+                }
                 onClick={() => setActivationOpened(true)}
                 disabled={isBlacklisted}
-                className={activationState?.activated && !isBlacklisted ? "rainbow-active-button" : undefined}
-                title={activationState?.activated && !isBlacklisted ? "点击查看本机机器码与授权信息" : undefined}
+                className={
+                  activationState?.activated && !isBlacklisted
+                    ? "header-activation-btn rainbow-active-button"
+                    : "header-activation-btn"
+                }
+                title={isBlacklisted ? "当前设备已被封禁" : "点击管理账号与激活状态"}
               >
-                {activationState
-                  ? isBlacklisted
+                {!activationState
+                  ? "读取中..."
+                  : isBlacklisted
                     ? "设备已封禁"
                     : activationState.activated
-                      ? <span className="rainbow-text">已永久激活</span>
-                      : <span className="shake-activation-text">软件激活</span>
-                  : "读取中..."}
+                      ? (
+                          <span className="rainbow-text">
+                            {activationState.authMode === "legacy_offline"
+                              ? "离线永久激活"
+                              : activationState.authMode === "cloud"
+                                ? "尊贵SVIP"
+                                : activationState.permanent
+                                  ? "永久会员"
+                                  : "已激活"}
+                          </span>
+                        )
+                      : activationState.loggedIn
+                        ? activationState.networkVerificationRequired
+                          ? "连接受限 · 点击重试"
+                          : "未激活 · 兑换卡密"
+                        : trialRemaining > 0
+                          ? `试用剩余 ${trialRemaining} 次 · 登录/激活`
+                          : "未激活 · 登录/激活"}
               </Button>
               {isBlacklisted && (
                 <Badge size="sm" variant="light" color="red">
@@ -6059,6 +6209,35 @@ function App() {
 
         <AppShell.Main>
           <Container size="xl" py="md">
+            {sessionNotice && (
+              <Alert
+                color="orange"
+                variant="light"
+                mb="md"
+                withCloseButton
+                onClose={() => setSessionNotice(null)}
+                icon={<AlertCircle size={18} strokeWidth={1.75} />}
+                title={
+                  sessionNotice.type === "SESSION_KICKED"
+                    ? "账号已在其他设备登录"
+                    : sessionNotice.type === "USER_BANNED"
+                      ? "账号状态受限"
+                      : "登录状态已失效"
+                }
+              >
+                <Group justify="space-between" align="center" gap="sm" wrap="wrap">
+                  <Text size="sm">{sessionNotice.message}</Text>
+                  <Button
+                    size="xs"
+                    variant="light"
+                    color="orange"
+                    onClick={() => setActivationOpened(true)}
+                  >
+                    重新登录
+                  </Button>
+                </Group>
+              </Alert>
+            )}
             {updateInfo?.updateAvailable && !updateBannerDismissed && (
               <Alert
                 color="teal"

@@ -145,6 +145,8 @@ if not exist "node_modules\.bin\electron-builder.cmd" exit /b 1
 if not exist "node_modules\electron\package.json" exit /b 1
 if not exist "node_modules\electron\dist\electron.exe" exit /b 1
 if not exist "node_modules\three\package.json" exit /b 1
+if not exist "node_modules\javascript-obfuscator\package.json" exit /b 1
+if not exist "node_modules\@electron\fuses\package.json" exit /b 1
 exit /b 0
 
 :failed

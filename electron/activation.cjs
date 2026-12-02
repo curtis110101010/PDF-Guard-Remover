@@ -8,13 +8,44 @@ const { promisify } = require("util");
 const execFileAsync = promisify(execFile);
 const PRODUCT_ID = "pdf-guard-remover";
 const LICENSE_PREFIX = "PDFGR1";
+const REMOTE_LICENSE_PREFIX = "PDFGR2";
 const PLAIN_LICENSE_PREFIX = "PLAIN1";
 const TRIAL_LIMIT = 1;
 const PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAfcyDVCbH9FZvXrWpQrt+bAuR1QkUdk7KLUQx1gd7OI0=
 -----END PUBLIC KEY-----`;
+const REMOTE_PUBLIC_KEY_PEM = `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEA+hmOcGnvXjRhtaQsT26p0N5ceOk33FQKBZrk6m0bRq0=
+-----END PUBLIC KEY-----`;
 const TRIAL_CHECKSUM_SALT = "pdf-guard-remover-trial-v2";
+const HARDWARE_ANCHOR_SALT = "pdf-guard-remover-hw-anchor-v1";
 const WINDOWS_REG_KEY = "HKCU\\Software\\PDFGuardRemover";
+
+function isPackagedApp() {
+  try {
+    if (!process.versions || !process.versions.electron) return false;
+    const electronMod = require("electron");
+    return Boolean(electronMod && electronMod.app && electronMod.app.isPackaged);
+  } catch {
+    return false;
+  }
+}
+
+function getRemotePublicKeyPem(overridePem, options = {}) {
+  const allowOverrides = options?.allowOverrides !== undefined
+    ? Boolean(options.allowOverrides)
+    : !isPackagedApp();
+  if (!allowOverrides) {
+    return REMOTE_PUBLIC_KEY_PEM;
+  }
+  if (typeof overridePem === "string" && overridePem.trim()) {
+    return overridePem.replace(/\\n/g, "\n").trim();
+  }
+  if (typeof process.env.PDF_GUARD_LEASE_PUBLIC_KEY === "string" && process.env.PDF_GUARD_LEASE_PUBLIC_KEY.trim()) {
+    return process.env.PDF_GUARD_LEASE_PUBLIC_KEY.replace(/\\n/g, "\n").trim();
+  }
+  return REMOTE_PUBLIC_KEY_PEM;
+}
 
 function normalizeMachineCode(value) {
   return String(value || "").trim().toUpperCase().replace(/[^0-9A-F]/g, "").match(/.{1,4}/g)?.join("-") || "";
@@ -105,6 +136,27 @@ function writeWindowsRegistryValue(valueName, valueData) {
   } catch {
     return false;
   }
+}
+
+function deleteWindowsRegistryValue(valueName) {
+  if (process.platform !== "win32" || !valueName) return false;
+  try {
+    const result = spawnSync("reg.exe", ["delete", WINDOWS_REG_KEY, "/v", valueName, "/f"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 3000,
+    });
+    return result.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+function detectLegacyKeyType(licenseKey) {
+  const normalized = String(licenseKey || "").replace(/\s+/g, "");
+  if (normalized.startsWith(`${LICENSE_PREFIX}.`)) return LICENSE_PREFIX;
+  if (normalized.startsWith(`${REMOTE_LICENSE_PREFIX}.`)) return REMOTE_LICENSE_PREFIX;
+  return null;
 }
 
 async function windowsHardwareIdentity() {
@@ -305,6 +357,68 @@ function identityCachePaths() {
   return uniquePaths(paths);
 }
 
+function extractStableHardwareParts(hardware = {}) {
+  const board = normalizedHardwareValue(
+    hardware.board,
+    normalizedHardwareValue(os.hostname(), "NO-BOARD-SN"),
+  );
+  const cpu = normalizedHardwareValue(
+    hardware.cpu,
+    normalizedHardwareValue(os.cpus()[0]?.model, "NO-CPU-ID"),
+  );
+  const uuid = isValidSystemUuid(hardware.uuid)
+    ? normalizedHardwareValue(hardware.uuid, "")
+    : "";
+  return { board, cpu, uuid };
+}
+
+function computeHardwareAnchor(hardware = {}, platform = process.platform) {
+  const { board, cpu, uuid } = extractStableHardwareParts(hardware);
+  return crypto
+    .createHash("sha256")
+    .update(`${HARDWARE_ANCHOR_SALT}|${platform}|${board}|${cpu}|${uuid}`)
+    .digest("hex");
+}
+
+function computeIdentityBindingTag(hardwareAnchor, machineCode) {
+  return crypto
+    .createHash("sha256")
+    .update(`${HARDWARE_ANCHOR_SALT}|bind|${String(hardwareAnchor || "")}|${normalizeMachineCode(machineCode)}`)
+    .digest("hex");
+}
+
+function collectLiveCandidateMacs(hardware = {}, platform = process.platform) {
+  const candidates = [];
+  if (platform === "win32") {
+    if (hardware.mac) candidates.push(hardware.mac);
+    if (isValidSystemUuid(hardware.uuid)) {
+      candidates.push(`UUID-${hardware.uuid}`);
+    }
+    candidates.push(...allCandidateMacAddresses());
+  } else if (platform === "darwin") {
+    if (hardware.mac) candidates.push(hardware.mac);
+    candidates.push("DARWIN-PLATFORM");
+    candidates.push(...allCandidateMacAddresses());
+  } else {
+    if (hardware.mac) candidates.push(hardware.mac);
+    candidates.push(...allCandidateMacAddresses());
+  }
+  return Array.from(new Set(candidates.map((c) => normalizedHardwareValue(c, "")).filter(Boolean)));
+}
+
+function doesMachineCodeMatchLiveHardware(machineCode, hardware = {}, platform = process.platform) {
+  const normalizedTarget = normalizeMachineCode(machineCode);
+  if (!/^(?:[0-9A-F]{4}-){7}[0-9A-F]{4}$/.test(normalizedTarget)) return false;
+  const { board, cpu } = extractStableHardwareParts(hardware);
+  const candidateMacs = collectLiveCandidateMacs(hardware, platform);
+  for (const candidateMac of candidateMacs) {
+    if (computeMachineCode(board, cpu, candidateMac) === normalizedTarget) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function readCachedIdentity() {
   const paths = identityCachePaths();
   let found = null;
@@ -315,6 +429,8 @@ function readCachedIdentity() {
         found = {
           machineCode: data.machineCode,
           hardwareComplete: Boolean(data.hardwareComplete),
+          hardwareAnchor: typeof data.hardwareAnchor === "string" ? data.hardwareAnchor.trim() : "",
+          bindingTag: typeof data.bindingTag === "string" ? data.bindingTag.trim() : "",
         };
         break;
       }
@@ -330,62 +446,92 @@ function readCachedIdentity() {
       found = {
         machineCode: regMachineCode,
         hardwareComplete: true,
+        hardwareAnchor: readWindowsRegistryValue("HardwareAnchor") || "",
+        bindingTag: readWindowsRegistryValue("BindingTag") || "",
       };
     }
   }
 
-  if (found) {
-    // 冗余自愈：自动同步回写到所有镜像文件路径与 Windows 注册表
-    for (const filePath of paths) {
-      try {
-        if (!fs.existsSync(filePath)) {
-          safeWriteJson(filePath, found);
-        }
-      } catch {
-        // Ignore
-      }
-    }
-    if (process.platform === "win32") {
-      writeWindowsRegistryValue("MachineCode", found.machineCode);
-    }
-    return found;
-  }
-  return null;
+  return found;
 }
 
 function writeCachedIdentity(identity) {
+  if (!identity || !identity.machineCode) return;
+  const payload = {
+    machineCode: identity.machineCode,
+    hardwareComplete: Boolean(identity.hardwareComplete),
+    ...(identity.hardwareAnchor ? { hardwareAnchor: identity.hardwareAnchor } : {}),
+    ...(identity.bindingTag ? { bindingTag: identity.bindingTag } : {}),
+  };
   for (const filePath of identityCachePaths()) {
-    safeWriteJson(filePath, identity);
+    safeWriteJson(filePath, payload);
   }
-  if (process.platform === "win32" && identity?.machineCode) {
-    writeWindowsRegistryValue("MachineCode", identity.machineCode);
+  if (process.platform === "win32") {
+    writeWindowsRegistryValue("MachineCode", payload.machineCode);
+    if (payload.hardwareAnchor) writeWindowsRegistryValue("HardwareAnchor", payload.hardwareAnchor);
+    if (payload.bindingTag) writeWindowsRegistryValue("BindingTag", payload.bindingTag);
   }
 }
 
-async function queryHardwareIdentity() {
-  let hardware;
+async function probeLiveHardware() {
   try {
     if (process.platform === "win32") {
-      hardware = await windowsHardwareIdentity();
-    } else if (process.platform === "darwin") {
-      hardware = await darwinHardwareIdentity();
-    } else {
-      hardware = await genericHardwareIdentity();
+      return await windowsHardwareIdentity();
     }
+    if (process.platform === "darwin") {
+      return await darwinHardwareIdentity();
+    }
+    return await genericHardwareIdentity();
   } catch {
-    hardware = {};
+    return {};
   }
+}
+
+async function resolveMachineIdentity({
+  probeHardware = probeLiveHardware,
+  readCache = readCachedIdentity,
+  writeCache = writeCachedIdentity,
+  platform = process.platform,
+} = {}) {
+  const hardware = (await probeHardware()) || {};
   const hardwareComplete = Boolean(
     String(hardware.board || "").trim()
     && String(hardware.cpu || "").trim()
     && String(hardware.mac || hardware.uuid || "").trim(),
   );
-  const board = normalizedHardwareValue(hardware.board, normalizedHardwareValue(os.hostname(), "NO-BOARD-SN"));
-  const cpu = normalizedHardwareValue(hardware.cpu, normalizedHardwareValue(os.cpus()[0]?.model, "NO-CPU-ID"));
+  const { board, cpu } = extractStableHardwareParts(hardware);
+  const currentAnchor = computeHardwareAnchor(hardware, platform);
+
+  const cached = readCache();
+  if (cached && /^(?:[0-9A-F]{4}-){7}[0-9A-F]{4}$/.test(cached.machineCode)) {
+    const hasAnchorBinding = Boolean(cached.hardwareAnchor && cached.bindingTag);
+    if (hasAnchorBinding) {
+      const expectedTag = computeIdentityBindingTag(currentAnchor, cached.machineCode);
+      if (cached.hardwareAnchor === currentAnchor && cached.bindingTag === expectedTag) {
+        const verifiedIdentity = {
+          machineCode: cached.machineCode,
+          hardwareComplete: cached.hardwareComplete || hardwareComplete,
+          hardwareAnchor: currentAnchor,
+          bindingTag: expectedTag,
+        };
+        writeCache(verifiedIdentity);
+        return verifiedIdentity;
+      }
+    } else if (doesMachineCodeMatchLiveHardware(cached.machineCode, hardware, platform)) {
+      const upgradedIdentity = {
+        machineCode: cached.machineCode,
+        hardwareComplete: cached.hardwareComplete || hardwareComplete,
+        hardwareAnchor: currentAnchor,
+        bindingTag: computeIdentityBindingTag(currentAnchor, cached.machineCode),
+      };
+      writeCache(upgradedIdentity);
+      return upgradedIdentity;
+    }
+  }
 
   let targetMachineCode;
 
-  if (process.platform === "win32") {
+  if (platform === "win32") {
     // 改造 1：主板 UUID 兜底防线（彻底解决笔记本机器码漂移）
     // 逻辑：如果笔记本没有物理有线网卡（hardware.mac 为空），不要退回到动态 Wi-Fi 网卡，而是退回到主板出厂 UUID！
     let effectiveMac = hardware.mac;
@@ -400,7 +546,7 @@ async function queryHardwareIdentity() {
     if (healedCode) {
       targetMachineCode = healedCode;
     }
-  } else if (process.platform === "darwin") {
+  } else if (platform === "darwin") {
     const mac = normalizedHardwareValue(hardware.mac, fallbackMacAddress());
     targetMachineCode = computeMachineCode(board, cpu, mac);
     const healedCode = tryHealDarwinLegacyMachineCode(board, cpu);
@@ -415,34 +561,54 @@ async function queryHardwareIdentity() {
   const identity = {
     machineCode: targetMachineCode,
     hardwareComplete,
+    hardwareAnchor: currentAnchor,
+    bindingTag: computeIdentityBindingTag(currentAnchor, targetMachineCode),
   };
-  writeCachedIdentity(identity);
+  writeCache(identity);
   return identity;
 }
 
+let processIdentityPromise = null;
+
+function resetMachineIdentityCache() {
+  processIdentityPromise = null;
+}
+
 async function machineIdentity() {
-  const cached = readCachedIdentity();
-  if (cached) {
-    // 存在合法缓存，镜像同步到所有备份路径（及注册表），绝不重新覆写！
-    writeCachedIdentity(cached);
-    return cached;
+  if (!processIdentityPromise) {
+    processIdentityPromise = resolveMachineIdentity().catch((err) => {
+      processIdentityPromise = null;
+      throw err;
+    });
   }
-  return await queryHardwareIdentity();
+  return processIdentityPromise;
 }
 
 function decodeBase64Url(value) {
   return Buffer.from(value, "base64url");
 }
 
-function verifyLicenseKey(licenseKey, machineCode) {
+function verifyLicenseKey(licenseKey, machineCode, options = {}) {
   const normalizedKey = String(licenseKey || "").replace(/\s+/g, "");
   if (normalizedKey.startsWith(`${PLAIN_LICENSE_PREFIX}.`)) {
+    return { valid: false, error: "旧版无签名离线密钥已停用，请登录账号兑换卡密或联系客服换发签名密钥" };
+  }
+  if (normalizedKey.startsWith(`${REMOTE_LICENSE_PREFIX}.`)) {
     const parts = normalizedKey.split(".");
-    if (parts.length !== 2) {
+    if (parts.length !== 3) {
       return { valid: false, error: "激活密钥格式不正确" };
     }
     try {
-      const payload = JSON.parse(decodeBase64Url(parts[1]).toString("utf8"));
+      const payloadBytes = decodeBase64Url(parts[1]);
+      const signature = decodeBase64Url(parts[2]);
+      const validSignature = crypto.verify(
+        null,
+        payloadBytes,
+        getRemotePublicKeyPem(options?.remotePublicKeyPem, { allowOverrides: options?.allowOverrides }),
+        signature,
+      );
+      if (!validSignature) return { valid: false, error: "激活密钥签名无效" };
+      const payload = JSON.parse(payloadBytes.toString("utf8"));
       if (payload.v !== 2 || payload.product !== PRODUCT_ID || payload.license !== "permanent") {
         return { valid: false, error: "激活密钥不适用于此软件" };
       }
@@ -524,12 +690,15 @@ function createActivationManager({
   getUserDataPath,
   getInstallDir = () => "",
   getBackupDir = () => activationBackupDir(),
+  getIdentity = () => machineIdentity(),
   enableRegistry,
+  allowOverrides,
   log = () => undefined,
 }) {
+  const effectiveAllowOverrides = allowOverrides !== undefined ? Boolean(allowOverrides) : !isPackagedApp();
   let identityPromise;
   const identity = () => {
-    if (!identityPromise) identityPromise = machineIdentity();
+    if (!identityPromise) identityPromise = Promise.resolve(getIdentity());
     return identityPromise;
   };
 
@@ -550,6 +719,7 @@ function createActivationManager({
   };
   const licensePaths = () => activationPaths("activation-license.json");
   const trialPaths = () => activationPaths("activation-trial-v2.json");
+  const migratedMarkerPaths = () => activationPaths("legacy-license-migrated.json");
 
   function syncJsonToPaths(paths, value) {
     for (const filePath of paths) safeWriteJson(filePath, value, log);
@@ -561,7 +731,7 @@ function createActivationManager({
     for (const filePath of paths) {
       try {
         const value = readJsonFile(filePath);
-        const verification = verifyLicenseKey(value.licenseKey, machineCode);
+        const verification = verifyLicenseKey(value.licenseKey, machineCode, { allowOverrides: effectiveAllowOverrides });
         if (verification.valid) {
           syncJsonToPaths(paths, value);
           // 确保注册表也镜像同步一份
@@ -582,7 +752,7 @@ function createActivationManager({
     if (useRegistry && process.platform === "win32") {
       const regLicenseKey = readWindowsRegistryValue("LicenseKey");
       if (regLicenseKey) {
-        const verification = verifyLicenseKey(regLicenseKey, machineCode);
+        const verification = verifyLicenseKey(regLicenseKey, machineCode, { allowOverrides: effectiveAllowOverrides });
         if (verification.valid) {
           const activatedAt = readWindowsRegistryValue("ActivatedAt") || new Date().toISOString();
           const restoredValue = {
@@ -625,6 +795,32 @@ function createActivationManager({
         }
       }
     }
+    if (useRegistry && process.platform === "win32") {
+      const regMachineCode = readWindowsRegistryValue("TrialMachineCode");
+      const regUsedRaw = readWindowsRegistryValue("TrialUsed");
+      const regChecksum = readWindowsRegistryValue("TrialChecksum");
+      if (regMachineCode || regUsedRaw !== null || regChecksum) {
+        const regUsed = Number.parseInt(String(regUsedRaw ?? ""), 10);
+        if (
+          regMachineCode === machineCode
+          && Number.isInteger(regUsed)
+          && regChecksum === trialChecksum(machineCode, regUsed)
+        ) {
+          const normalizedReg = Math.max(0, Math.min(TRIAL_LIMIT, regUsed));
+          if (bestExports === null || normalizedReg > bestExports) {
+            bestExports = normalizedReg;
+            bestValue = {
+              machineCode,
+              trialExports: normalizedReg,
+              checksum: trialChecksum(machineCode, normalizedReg),
+            };
+          }
+        } else if (regMachineCode === machineCode && (bestExports === null || TRIAL_LIMIT > bestExports)) {
+          bestExports = TRIAL_LIMIT;
+          bestValue = null;
+        }
+      }
+    }
     if (bestExports === null) return 0;
     const restoredValue = bestValue || {
       machineCode,
@@ -632,16 +828,27 @@ function createActivationManager({
       checksum: trialChecksum(machineCode, bestExports),
     };
     syncJsonToPaths(paths, restoredValue);
+    if (useRegistry && process.platform === "win32") {
+      writeWindowsRegistryValue("TrialMachineCode", machineCode);
+      writeWindowsRegistryValue("TrialUsed", String(restoredValue.trialExports));
+      writeWindowsRegistryValue("TrialChecksum", restoredValue.checksum);
+    }
     return bestExports;
   }
 
   function writeTrial(machineCode, trialExports) {
     const normalized = Math.max(0, Math.min(TRIAL_LIMIT, trialExports));
+    const checksum = trialChecksum(machineCode, normalized);
     syncJsonToPaths(trialPaths(), {
       machineCode,
       trialExports: normalized,
-      checksum: trialChecksum(machineCode, normalized),
+      checksum,
     });
+    if (useRegistry && process.platform === "win32") {
+      writeWindowsRegistryValue("TrialMachineCode", machineCode);
+      writeWindowsRegistryValue("TrialUsed", String(normalized));
+      writeWindowsRegistryValue("TrialChecksum", checksum);
+    }
   }
 
   async function getState() {
@@ -661,7 +868,7 @@ function createActivationManager({
 
   async function activate(licenseKey) {
     const currentIdentity = await identity();
-    const verification = verifyLicenseKey(licenseKey, currentIdentity.machineCode);
+    const verification = verifyLicenseKey(licenseKey, currentIdentity.machineCode, { allowOverrides: effectiveAllowOverrides });
     if (!verification.valid) return { ok: false, error: verification.error, state: await getState() };
     const activatedAt = new Date().toISOString();
     syncJsonToPaths(licensePaths(), {
@@ -686,24 +893,102 @@ function createActivationManager({
     return getState();
   }
 
-  return { getState, activate, recordExports, trialLimit: TRIAL_LIMIT };
+  async function getLegacyLicenseInfo() {
+    const currentIdentity = await identity();
+    const license = readLicense(currentIdentity.machineCode);
+    if (!license || !license.licenseKey) {
+      return {
+        hasLegacyLicense: false,
+        licenseKey: null,
+        machineCode: currentIdentity.machineCode,
+        keyType: null,
+        activatedAt: null,
+      };
+    }
+    return {
+      hasLegacyLicense: true,
+      licenseKey: String(license.licenseKey).trim(),
+      machineCode: currentIdentity.machineCode,
+      keyType: detectLegacyKeyType(license.licenseKey),
+      activatedAt: license.activatedAt || null,
+    };
+  }
+
+  async function consumeLegacyLicense() {
+    const currentIdentity = await identity();
+    const existing = readLicense(currentIdentity.machineCode);
+    const keyType = existing ? detectLegacyKeyType(existing.licenseKey) : null;
+    for (const filePath of licensePaths()) {
+      try {
+        if (fs.existsSync(filePath)) {
+          fs.rmSync(filePath, { force: true });
+        }
+      } catch (error) {
+        log("activation:consume-legacy-delete-failed", { path: filePath, error: error.message });
+      }
+    }
+    if (useRegistry && process.platform === "win32") {
+      deleteWindowsRegistryValue("LicenseKey");
+      deleteWindowsRegistryValue("ActivatedAt");
+    }
+    const migratedAt = new Date().toISOString();
+    syncJsonToPaths(migratedMarkerPaths(), {
+      machineCode: currentIdentity.machineCode,
+      keyType,
+      migratedAt,
+    });
+    log("activation:legacy-consumed", {
+      machineCode: currentIdentity.machineCode,
+      keyType,
+      hadExisting: Boolean(existing),
+    });
+    return {
+      ok: true,
+      consumed: Boolean(existing),
+      machineCode: currentIdentity.machineCode,
+      keyType,
+      migratedAt,
+    };
+  }
+
+  return {
+    getState,
+    activate,
+    recordExports,
+    getLegacyLicenseInfo,
+    consumeLegacyLicense,
+    trialLimit: TRIAL_LIMIT,
+  };
 }
 
 module.exports = {
+  HARDWARE_ANCHOR_SALT,
   LICENSE_PREFIX,
+  PLAIN_LICENSE_PREFIX,
   PRODUCT_ID,
+  REMOTE_LICENSE_PREFIX,
+  REMOTE_PUBLIC_KEY_PEM,
   TRIAL_LIMIT,
   WINDOWS_REG_KEY,
   activationBackupDir,
   activationBackupDirs,
   allCandidateMacAddresses,
+  computeHardwareAnchor,
+  computeIdentityBindingTag,
   computeMachineCode,
   createActivationManager,
   darwinHardwareIdentity,
+  deleteWindowsRegistryValue,
+  detectLegacyKeyType,
+  doesMachineCodeMatchLiveHardware,
+  getRemotePublicKeyPem,
+  isPackagedApp,
   isValidSystemUuid,
   machineIdentity,
   normalizeMachineCode,
   readWindowsRegistryValue,
+  resetMachineIdentityCache,
+  resolveMachineIdentity,
   verifyLicenseKey,
   windowsHardwareIdentity,
   writeWindowsRegistryValue,

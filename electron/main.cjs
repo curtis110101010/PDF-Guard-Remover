@@ -1,4 +1,5 @@
 const { app, BrowserWindow, Menu, dialog, ipcMain, shell, net, clipboard } = require("electron");
+const crypto = require("crypto");
 const https = require("https");
 const http = require("http");
 const os = require("os");
@@ -7,6 +8,7 @@ const { spawn } = require("child_process");
 const fs = require("fs");
 const vm = require("vm");
 const { createActivationManager, normalizeMachineCode } = require("./activation.cjs");
+const { createCloudAuthManager } = require("./cloud-auth.cjs");
 const { createAppUpdater } = require("./updater.cjs");
 
 const isDev = !app.isPackaged;
@@ -19,12 +21,13 @@ const ANNOUNCEMENT_URLS = [
   `${GITCODE_RAW_DIRECT_BASE}/announcement.json5`,
   `${GITCODE_RAW_API_BASE}/announcement.json5?ref=main`,
 ];
-const MACHINE_BLACKLIST_URLS = process.env.PDF_GUARD_MACHINE_BLACKLIST_URL
+const MACHINE_BLACKLIST_URLS = (!app.isPackaged && process.env.PDF_GUARD_MACHINE_BLACKLIST_URL)
   ? [process.env.PDF_GUARD_MACHINE_BLACKLIST_URL]
   : [
       `${GITCODE_RAW_DIRECT_BASE}/machine-codes.txt`,
       `${GITCODE_RAW_API_BASE}/machine-codes.txt?ref=main`,
     ];
+const WORKER_IPC_SECRET = "pdfgr-worker-ipc-hmac-2026-9f4c2b8e7a1d6035";
 
 function cacheBustedUrl(url, timestamp = Date.now()) {
   return `${url}${url.includes("?") ? "&" : "?"}t=${timestamp}`;
@@ -51,6 +54,7 @@ function appendLog(scope, data) {
 const activationManager = createActivationManager({
   getUserDataPath: () => app.getPath("userData"),
   getInstallDir: () => app.isPackaged ? path.dirname(process.execPath) : "",
+  allowOverrides: !app.isPackaged,
   log: appendLog,
 });
 let reservedTrialExports = 0;
@@ -60,6 +64,32 @@ let machineBlacklistState = {
   blacklisted: false,
   reason: "",
 };
+
+function notifyActivationStateChanged(state) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("activation:state-changed", state);
+  }
+}
+
+function notifySessionEvent(event) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("auth:session-event", event);
+  }
+}
+
+const cloudAuthManager = createCloudAuthManager({
+  activationManager,
+  getUserDataPath: () => app.getPath("userData"),
+  allowOverrides: !app.isPackaged,
+  fetchImpl: (...args) => net.fetch(...args),
+  onSessionEvent: (event) => {
+    notifySessionEvent(event);
+  },
+  onStateChanged: (state) => {
+    notifyActivationStateChanged(enrichStateWithBlacklist(state));
+  },
+  log: appendLog,
+});
 
 function uniqueFilePaths(paths) {
   const seen = new Set();
@@ -143,13 +173,57 @@ function applyCachedMachineBlacklist(machineCode) {
 }
 function maskPayload(payload) {
   const sourcePasswords = payload.options?.sourcePasswords || {};
-  return {
+  const masked = {
     ...payload,
     options: {
       ...(payload.options || {}),
       sourcePassword: payload.options?.sourcePassword ? "***" : "",
       sourcePasswords: Object.fromEntries(Object.keys(sourcePasswords).map((file) => [file, "***"])),
     },
+  };
+  if (payload._workerAuth) {
+    masked._workerAuth = {
+      proofType: payload._workerAuth.proofType || "unknown",
+      masked: true,
+    };
+  }
+  return masked;
+}
+
+function createWorkerIpcToken() {
+  const ts = Date.now();
+  const nonce = crypto.randomBytes(12).toString("hex");
+  const sig = crypto
+    .createHmac("sha256", WORKER_IPC_SECRET)
+    .update(`pdfgr-ipc-v1|${ts}|${nonce}`)
+    .digest("hex");
+  return { ts, nonce, sig };
+}
+
+async function buildWorkerAuthProof(activationState) {
+  const base = {
+    ipc: createWorkerIpcToken(),
+    machineCode: activationState?.machineCode || "",
+  };
+  if (activationState?.activated && activationState?.authMode === "cloud") {
+    const session = cloudAuthManager.readSession();
+    return {
+      ...base,
+      proofType: "cloud_lease",
+      leaseToken: typeof session?.offlineLease === "string" ? session.offlineLease : "",
+    };
+  }
+  if (activationState?.activated && activationState?.authMode === "legacy_offline") {
+    const legacyInfo = await activationManager.getLegacyLicenseInfo();
+    return {
+      ...base,
+      proofType: "legacy_license",
+      licenseKey: typeof legacyInfo?.licenseKey === "string" ? legacyInfo.licenseKey : "",
+    };
+  }
+  return {
+    ...base,
+    proofType: "trial",
   };
 }
 
@@ -242,14 +316,49 @@ async function fetchMachineBlacklist(machineCode) {
 }
 
 let blacklistRefreshPromise = null;
+let remoteOfflineGrantPromise = null;
 
-async function getActivationStateWithBlacklist({ refreshBlacklist = false } = {}) {
-  const state = await activationManager.getState();
-  if (!machineBlacklistState.checkedAt) {
+async function tryAutoClaimRemoteOfflineGrant() {
+  if (remoteOfflineGrantPromise) return remoteOfflineGrantPromise;
+  remoteOfflineGrantPromise = (async () => {
+    try {
+      const legacyInfo = await activationManager.getLegacyLicenseInfo();
+      if (legacyInfo.hasLegacyLicense) {
+        return false;
+      }
+      const claimRes = await cloudAuthManager.claimRemoteOfflineGrant(legacyInfo.machineCode);
+      if (!claimRes?.ok || !claimRes.granted || !claimRes.licenseKey) {
+        return false;
+      }
+      const activateRes = await activationManager.activate(claimRes.licenseKey);
+      if (!activateRes?.ok) {
+        appendLog("activation:remote-offline-grant-verify-failed", {
+          machineCode: legacyInfo.machineCode,
+          error: activateRes?.error || "激活密钥验证失败",
+        });
+        return false;
+      }
+      appendLog("activation:remote-offline-grant-claimed", {
+        machineCode: legacyInfo.machineCode,
+        grantId: claimRes.grantId || "",
+      });
+      const updatedState = await getActivationStateWithBlacklist();
+      notifyActivationStateChanged(updatedState);
+      return true;
+    } catch (error) {
+      appendLog("activation:remote-offline-grant-error", { message: error?.message || String(error) });
+      return false;
+    }
+  })().finally(() => {
+    remoteOfflineGrantPromise = null;
+  });
+  return remoteOfflineGrantPromise;
+}
+
+function enrichStateWithBlacklist(state) {
+  if (!state || typeof state !== "object") return state;
+  if (!machineBlacklistState.checkedAt && state.machineCode) {
     applyCachedMachineBlacklist(state.machineCode);
-  }
-  if (refreshBlacklist || !machineBlacklistState.checkedAt) {
-    void refreshMachineBlacklist();
   }
   return {
     ...state,
@@ -258,6 +367,17 @@ async function getActivationStateWithBlacklist({ refreshBlacklist = false } = {}
     blacklistSource: machineBlacklistState.source,
     blacklistReason: machineBlacklistState.reason,
   };
+}
+
+async function getActivationStateWithBlacklist({ refreshBlacklist = false } = {}) {
+  const state = await cloudAuthManager.getState();
+  if (!machineBlacklistState.checkedAt) {
+    applyCachedMachineBlacklist(state.machineCode);
+  }
+  if (refreshBlacklist || !machineBlacklistState.checkedAt) {
+    void refreshMachineBlacklist();
+  }
+  return enrichStateWithBlacklist(state);
 }
 
 function refreshMachineBlacklist() {
@@ -278,6 +398,7 @@ function refreshMachineBlacklist() {
 const appUpdater = createAppUpdater({
   getUserDataPath: () => app.getPath("userData"),
   getCurrentVersion: () => app.getVersion(),
+  allowEnvOverrides: !app.isPackaged,
   openPath: (targetPath) => shell.openPath(targetPath),
   showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
   quitApp: () => app.quit(),
@@ -315,18 +436,17 @@ function normalizeAnnouncement(value) {
 }
 
 async function getAnnouncement() {
-  try {
-    const { body: rawText } = await fetchTextWithFallback(ANNOUNCEMENT_URLS, {
-      Accept: "text/plain, application/json, */*",
-      "Cache-Control": "no-cache",
-    });
-    const announcement = normalizeAnnouncement(parseAnnouncementData(rawText));
-    appendLog("announcement:fetch", { title: announcement.title });
-    return { ok: true, ...announcement };
-  } catch (error) {
-    appendLog("announcement:fetch-error", { message: error.message });
-    return { ok: false, message: "暂时无法获取公告" };
-  }
+  return cloudAuthManager.fetchAnnouncement({
+    fallback: async () => {
+      const { body: rawText } = await fetchTextWithFallback(ANNOUNCEMENT_URLS, {
+        Accept: "text/plain, application/json, */*",
+        "Cache-Control": "no-cache",
+      });
+      const announcement = normalizeAnnouncement(parseAnnouncementData(rawText));
+      appendLog("announcement:fetch", { source: "gitcode-fallback", title: announcement.title });
+      return { ok: true, enabled: true, ...announcement };
+    },
+  });
 }
 
 function announcementDismissPath() {
@@ -420,6 +540,8 @@ app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
   createWindow();
   void refreshMachineBlacklist();
+  void cloudAuthManager.startupSync();
+  void tryAutoClaimRemoteOfflineGrant();
   appUpdater.cleanupOldUpdates();
 });
 
@@ -725,6 +847,60 @@ ipcMain.handle("activation:activate", async (_event, licenseKey) => {
   };
 });
 
+ipcMain.handle("auth:register", async (_event, payload) => {
+  const res = await cloudAuthManager.register(payload?.email, payload?.password);
+  return {
+    ...res,
+    state: enrichStateWithBlacklist(res.state),
+  };
+});
+
+ipcMain.handle("auth:login", async (_event, payload) => {
+  const res = await cloudAuthManager.login(payload?.email, payload?.password);
+  return {
+    ...res,
+    state: enrichStateWithBlacklist(res.state),
+  };
+});
+
+ipcMain.handle("auth:logout", async () => {
+  const res = await cloudAuthManager.logout();
+  return {
+    ...res,
+    state: enrichStateWithBlacklist(res.state),
+  };
+});
+
+ipcMain.handle("auth:send-reset-code", async (_event, payload) => {
+  return cloudAuthManager.sendResetCode(payload?.email);
+});
+
+ipcMain.handle("auth:reset-password", async (_event, payload) => {
+  return cloudAuthManager.resetPassword(payload?.email, payload?.code, payload?.newPassword);
+});
+
+ipcMain.handle("auth:redeem-card", async (_event, payload) => {
+  const res = await cloudAuthManager.redeemCard(payload?.code);
+  return {
+    ...res,
+    state: enrichStateWithBlacklist(res.state),
+  };
+});
+
+ipcMain.handle("auth:migrate-legacy", async () => {
+  const res = await cloudAuthManager.migrateLegacy();
+  return {
+    ...res,
+    state: enrichStateWithBlacklist(res.state),
+  };
+});
+
+ipcMain.handle("auth:refresh-state", async () => {
+  await tryAutoClaimRemoteOfflineGrant();
+  const state = await cloudAuthManager.refreshState();
+  return enrichStateWithBlacklist(state);
+});
+
 ipcMain.handle("update:metadata", async (_event, force) => appUpdater.getUpdateMetadata(Boolean(force)));
 
 
@@ -823,6 +999,7 @@ function getDaemonWorker() {
       ...process.env,
       PYTHONIOENCODING: "utf-8",
       PYTHONUTF8: "1",
+      PDF_GUARD_WORKER_ENFORCE_AUTH: "1",
     },
   });
 
@@ -910,6 +1087,7 @@ function cancelCurrentTask() {
 }
 
 app.on("before-quit", () => {
+  cloudAuthManager.stopHeartbeatTimer();
   if (daemonWorker && !daemonWorker.killed) {
     try {
       daemonWorker.kill("SIGKILL");
@@ -943,6 +1121,7 @@ async function runPdfWorker(payload, scope = "pdf", onProgress, onPasswordRequir
       ...process.env,
       PYTHONIOENCODING: "utf-8",
       PYTHONUTF8: "1",
+      PDF_GUARD_WORKER_ENFORCE_AUTH: "1",
     },
   });
 
@@ -1117,10 +1296,11 @@ const RECOVER_TIME_LIMIT_TRIAL = 300;
 ipcMain.handle("pdf:recover-password", async (_event, payload) => {
   const file = typeof payload?.file === "string" ? payload.file : "";
   if (!file) return { ok: false, error: "请先选择需要找回密码的 PDF 文件" };
+  let activationState = null;
   let activated = false;
   try {
-    const state = await getActivationStateWithBlacklist();
-    activated = Boolean(state?.activated);
+    activationState = await getActivationStateWithBlacklist();
+    activated = Boolean(activationState?.activated);
   } catch {
     activated = false;
   }
@@ -1131,12 +1311,14 @@ ipcMain.handle("pdf:recover-password", async (_event, payload) => {
     ...(payload?.options || {}),
     recoverTimeLimitSeconds: Math.max(1, Math.min(ceiling, timeLimit)),
   };
+  const workerAuth = await buildWorkerAuthProof(activationState);
   return runPdfWorker(
     {
       mode: "recover-password",
       file,
       options,
       streamProgress: true,
+      _workerAuth: workerAuth,
     },
     "pdf-recover",
     (progress) => {
@@ -1150,11 +1332,20 @@ ipcMain.handle("pdf:cancel-recover", async () => cancelCurrentTask());
 
 ipcMain.handle("pdf:process", async (_event, payload) => {
   await refreshMachineBlacklist();
-  const activationState = await getActivationStateWithBlacklist();
+  const exportAccess = await cloudAuthManager.checkExportAccess();
+  const activationState = enrichStateWithBlacklist(exportAccess.state);
   if (activationState.blacklisted) {
     return {
       ok: false,
       error: activationState.blacklistReason || "当前设备已被封禁，无法继续处理 PDF",
+      items: [],
+      activationState,
+    };
+  }
+  if (!exportAccess.allowed && !exportAccess.trialEligible) {
+    return {
+      ok: false,
+      error: exportAccess.error || "无法连接激活服务器，请检查网络连接后重试",
       items: [],
       activationState,
     };
@@ -1168,7 +1359,7 @@ ipcMain.handle("pdf:process", async (_event, payload) => {
         ok: false,
         error: available > 0
           ? `未激活版本还可试用导出 ${available} 个文件，请减少本次任务数量或先激活软件`
-          : `未激活版本的 ${activationState.trialLimit} 次试用导出额度已用完，请先激活软件（可使用效果预览功能免费预览）`,
+          : `未激活版本的 ${activationState.trialLimit} 次试用导出额度已用完，请先登录账号并兑换卡密激活（可使用效果预览功能免费预览）`,
         items: [],
         activationState,
       };
@@ -1177,12 +1368,14 @@ ipcMain.handle("pdf:process", async (_event, payload) => {
     reservedTrialExports += reservation;
   }
 
+  const workerAuth = await buildWorkerAuthProof(activationState);
   const modelInfo = resolveLamaModel(payload?.options?.lamaModelPath);
   try {
     const result = await runPdfWorker(
       {
         ...payload,
         streamProgress: true,
+        _workerAuth: workerAuth,
         options: {
           ...(payload?.options || {}),
           lamaModelPath: modelInfo.exists ? modelInfo.path : (payload?.options?.lamaModelPath || ""),
@@ -1197,8 +1390,17 @@ ipcMain.handle("pdf:process", async (_event, payload) => {
     const successfulExports = (result.items || []).filter((item) => item.ok && item.output).length;
     let nextActivationState = activationState;
     if (!activationState.activated && successfulExports > 0) {
-      await activationManager.recordExports(successfulExports);
-      nextActivationState = await getActivationStateWithBlacklist();
+      const refreshedBeforeRecord = await getActivationStateWithBlacklist();
+      const targetTrialUsed = Math.min(
+        activationState.trialLimit,
+        activationState.trialUsed + successfulExports,
+      );
+      if (refreshedBeforeRecord.trialUsed < targetTrialUsed) {
+        await activationManager.recordExports(targetTrialUsed - refreshedBeforeRecord.trialUsed);
+        nextActivationState = await getActivationStateWithBlacklist();
+      } else {
+        nextActivationState = refreshedBeforeRecord;
+      }
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send("activation:state-changed", nextActivationState);
       }

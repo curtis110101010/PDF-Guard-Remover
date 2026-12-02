@@ -37,6 +37,19 @@ contextBridge.exposeInMainWorld("pdfTool", {
   notifyStartupReady: () => ipcRenderer.send("app:startup-ready"),
   getActivationState: () => ipcRenderer.invoke("activation:get-state"),
   activateLicense: (licenseKey) => ipcRenderer.invoke("activation:activate", licenseKey),
+  authRegister: (email, password) => ipcRenderer.invoke("auth:register", { email, password }),
+  authLogin: (email, password) => ipcRenderer.invoke("auth:login", { email, password }),
+  authLogout: () => ipcRenderer.invoke("auth:logout"),
+  authSendResetCode: (email) => ipcRenderer.invoke("auth:send-reset-code", { email }),
+  authResetPassword: (email, code, newPassword) => ipcRenderer.invoke("auth:reset-password", { email, code, newPassword }),
+  authRedeemCard: (code) => ipcRenderer.invoke("auth:redeem-card", { code }),
+  authMigrateLegacy: () => ipcRenderer.invoke("auth:migrate-legacy"),
+  authRefreshState: () => ipcRenderer.invoke("auth:refresh-state"),
+  onSessionEvent: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("auth:session-event", listener);
+    return () => ipcRenderer.removeListener("auth:session-event", listener);
+  },
   readClipboard: () => ipcRenderer.invoke("clipboard:read-text"),
   onActivationStateChanged: (callback) => {
     const listener = (_event, payload) => callback(payload);
