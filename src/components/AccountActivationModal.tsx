@@ -217,6 +217,7 @@ export function AccountActivationModal({
 
     let cancelled = false;
     const prevHasLegacy = Boolean(activationState.hasLegacyLicense);
+    const prevActivated = Boolean(activationState.activated);
     void api
       .authRefreshState()
       .then((nextState) => {
@@ -228,6 +229,12 @@ export function AccountActivationModal({
             tone: "success",
             message: "已检测到远程下发的离线永久激活授权，当前设备已永久激活",
           });
+          if (!prevActivated && nextState.activated) {
+            onActivatedSuccess?.({
+              title: "离线永久激活完成",
+              subtitle: "已检测到远程下发的离线永久激活授权 · 全部功能已解锁",
+            });
+          }
         }
       })
       .catch(() => undefined);
@@ -581,6 +588,7 @@ export function AccountActivationModal({
     setRefreshingGrant(true);
     setRemoteGrantNotice(null);
     const prevHasLegacy = Boolean(activationState?.hasLegacyLicense);
+    const prevActivated = Boolean(activationState?.activated);
     try {
       const nextState = await api.authRefreshState();
       if (nextState) {
@@ -591,6 +599,12 @@ export function AccountActivationModal({
             tone: "success",
             message: "已检测到远程下发的离线永久激活授权，当前设备已永久激活",
           });
+          if (!prevActivated && nextState.activated) {
+            onActivatedSuccess?.({
+              title: "离线永久激活完成",
+              subtitle: "已检测到远程下发的离线永久激活授权 · 全部功能已解锁",
+            });
+          }
         } else if (nextState.hasLegacyLicense) {
           setRemoteGrantNotice({
             tone: "info",
@@ -1036,9 +1050,19 @@ export function AccountActivationModal({
             <Divider />
 
             <Stack gap={8}>
+              {hasLegacyLicense && !currentUser.activated && (
+                <Group justify="space-between" align="center">
+                  <Text size="xs" c="dimmed">
+                    本机离线授权
+                  </Text>
+                  <Badge color="teal" variant="light" size="sm">
+                    离线永久激活（已生效）
+                  </Badge>
+                </Group>
+              )}
               <Group justify="space-between" align="center">
                 <Text size="xs" c="dimmed">
-                  会员状态
+                  {hasLegacyLicense ? "云端会员状态" : "会员状态"}
                 </Text>
                 <Badge color={planBadge.color} variant="light" size="sm">
                   {planBadge.label}

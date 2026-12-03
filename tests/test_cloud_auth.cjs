@@ -276,6 +276,7 @@ async function runTests() {
     status: "active",
   };
   let heartbeatCallCount = 0;
+  let migrateCallCount = 0;
 
   function makeLeaseForUser(user, deviceId, sessionId = "sess_1") {
     return signTestLease({
@@ -375,6 +376,24 @@ async function runTests() {
           },
         };
       }
+      if (body.code === "PDFG-PERM-0001") {
+        currentUser = {
+          ...currentUser,
+          planType: "permanent",
+          activated: true,
+          permanent: true,
+          expiresAt: null,
+        };
+        return {
+          status: 200,
+          json: {
+            ok: true,
+            user: currentUser,
+            offlineLease: makeLeaseForUser(currentUser, body.deviceId),
+            redeemed: { planType: "permanent", durationDays: null },
+          },
+        };
+      }
       return { status: 400, json: { ok: false, code: "INVALID_CARD_KEY", error: "卡密不存在或格式错误" } };
     }
     if (method === "POST" && url === "/api/v1/session/heartbeat") {
@@ -411,20 +430,32 @@ async function runTests() {
       };
     }
     if (method === "POST" && url === "/api/v1/legacy/migrate") {
+      migrateCallCount += 1;
       if (nextMigrateMode === "plain1_disabled") {
         return { status: 403, json: { ok: false, code: "PLAIN1_DISABLED", error: "当前暂不支持该类型离线凭据迁移" } };
       }
       if (nextMigrateMode === "already_claimed") {
         return { status: 409, json: { ok: false, code: "LEGACY_ALREADY_CLAIMED", error: "该设备的存量离线激活已迁移过云端账号，无法重复认领" } };
       }
-      currentUser = {
-        ...currentUser,
-        planType: "yearly",
-        activated: true,
-        permanent: false,
-        expiresAt: new Date(currentTimeMs + 365 * 86400000).toISOString(),
-        maxOnlineDevices: 1,
-      };
+      if (currentUser.planType === "permanent") {
+        currentUser = {
+          ...currentUser,
+          planType: "permanent",
+          activated: true,
+          permanent: true,
+          expiresAt: null,
+          maxOnlineDevices: Math.max(1, Number(currentUser.maxOnlineDevices) || 1),
+        };
+      } else {
+        currentUser = {
+          ...currentUser,
+          planType: "yearly",
+          activated: true,
+          permanent: false,
+          expiresAt: new Date(currentTimeMs + 365 * 86400000).toISOString(),
+          maxOnlineDevices: 1,
+        };
+      }
       return {
         status: 200,
         json: {
@@ -854,19 +885,89 @@ async function runTests() {
     assert.strictEqual(claimOk.licenseKey, pdfgr2Key);
     assert.strictEqual(claimOk.grantId, "grant_cloud_1");
 
-    // Verify activating the claimed PDFGR2 key turns logged-out device into legacy_offline permanent
+    // Verify activating the claimed PDFGR2 key works both when logged into an unactivated cloud account and when logged out
     const prevPubEnv = process.env.PDF_GUARD_LEASE_PUBLIC_KEY;
     try {
       process.env.PDF_GUARD_LEASE_PUBLIC_KEY = testPubPem;
-      await cloudAuth.logout();
+      currentUser = {
+        id: "usr_test_1",
+        email: "alice@example.com",
+        planType: "none",
+        activated: false,
+        permanent: false,
+        expiresAt: null,
+        maxOnlineDevices: 1,
+        status: "active",
+      };
+      await cloudAuth.login("alice@example.com", "newpass123");
       const actGrant = await activationManager.activate(claimOk.licenseKey);
       assert.strictEqual(actGrant.ok, true, "Claimed PDFGR2 key must activate cleanly");
+
+      const loggedInGrantState = await cloudAuth.refreshState();
+      assert.strictEqual(loggedInGrantState.loggedIn, true, "Cloud session should remain signed in");
+      assert.strictEqual(loggedInGrantState.authMode, "legacy_offline", "Unactivated cloud account must fall back to legacy_offline");
+      assert.strictEqual(loggedInGrantState.activated, true, "Device must report activated=true after claiming offline grant while logged in");
+      assert.strictEqual(loggedInGrantState.permanent, true);
+      assert.strictEqual(loggedInGrantState.hasLegacyLicense, true);
+      assert.strictEqual(loggedInGrantState.legacyKeyType, "PDFGR2");
+      assert.strictEqual(loggedInGrantState.networkVerificationRequired, false);
+
+      // Even after >24h offline while logged into an unactivated cloud account, offline permanent license must keep working
+      serverOnline = false;
+      currentTimeMs += 26 * 3600000;
+      const offlineGrantAccess = await cloudAuth.checkExportAccess();
+      assert.strictEqual(offlineGrantAccess.allowed, true, "Offline grant must keep working offline even with stale free cloud session");
+      assert.strictEqual(offlineGrantAccess.state.activated, true);
+      assert.strictEqual(offlineGrantAccess.state.authMode, "legacy_offline");
+      assert.strictEqual(offlineGrantAccess.state.networkVerificationRequired, false);
+      serverOnline = true;
+
+      await cloudAuth.logout();
       const grantState = await cloudAuth.getState();
       assert.strictEqual(grantState.authMode, "legacy_offline");
       assert.strictEqual(grantState.activated, true);
       assert.strictEqual(grantState.permanent, true);
       assert.strictEqual(grantState.hasLegacyLicense, true);
       assert.strictEqual(grantState.legacyKeyType, "PDFGR2");
+
+      // 7d. Redeeming a permanent card (or syncing an already-permanent cloud account) automatically reclaims local PDFGR2
+      nextMigrateMode = "ok";
+      const migrateBefore = migrateCallCount;
+      await cloudAuth.login("alice@example.com", "newpass123");
+      const permRedeem = await cloudAuth.redeemCard("PDFG-PERM-0001");
+      assert.strictEqual(permRedeem.ok, true);
+      assert.strictEqual(migrateCallCount, migrateBefore + 1, "Redeeming permanent card must auto-reclaim local PDFGR2");
+      assert.strictEqual(permRedeem.state.authMode, "cloud");
+      assert.strictEqual(permRedeem.state.activated, true);
+      assert.strictEqual(permRedeem.state.permanent, true);
+      assert.strictEqual(permRedeem.state.hasLegacyLicense, false, "Local PDFGR2 license must be consumed after permanent activation");
+
+      // Logging out afterwards must leave device unactivated (no leftover offline permanent copy)
+      await cloudAuth.logout();
+      const afterLogoutState = await cloudAuth.getState();
+      assert.strictEqual(afterLogoutState.activated, false);
+      assert.strictEqual(afterLogoutState.authMode, "trial");
+      assert.strictEqual(afterLogoutState.hasLegacyLicense, false);
+
+      // Also test startupSync/heartbeat auto-reclaim when an already-permanent account already had a leftover PDFGR2 on disk (including LEGACY_ALREADY_CLAIMED cleanup)
+      const actGrant2 = await activationManager.activate(claimOk.licenseKey);
+      assert.strictEqual(actGrant2.ok, true);
+      await cloudAuth.login("alice@example.com", "newpass123");
+      const afterLoginPermState = await cloudAuth.getState();
+      assert.strictEqual(afterLoginPermState.authMode, "cloud");
+      assert.strictEqual(afterLoginPermState.permanent, true);
+      assert.strictEqual(afterLoginPermState.hasLegacyLicense, false, "Login on permanent account must auto-reclaim local PDFGR2");
+
+      // Simulate LEGACY_ALREADY_CLAIMED on server with leftover PDFGR2 on disk -> heartbeat cleans up local file
+      const actGrant3 = await activationManager.activate(claimOk.licenseKey);
+      assert.strictEqual(actGrant3.ok, true);
+      nextMigrateMode = "already_claimed";
+      const hbReclaim = await cloudAuth.heartbeat({ force: true });
+      assert.strictEqual(hbReclaim.ok, true);
+      assert.strictEqual(hbReclaim.state.hasLegacyLicense, false, "Heartbeat must clean up leftover PDFGR2 even when server returns LEGACY_ALREADY_CLAIMED");
+      assert.strictEqual(hbReclaim.state.permanent, true);
+      await cloudAuth.logout();
+      nextMigrateMode = "ok";
     } finally {
       if (prevPubEnv === undefined) delete process.env.PDF_GUARD_LEASE_PUBLIC_KEY;
       else process.env.PDF_GUARD_LEASE_PUBLIC_KEY = prevPubEnv;

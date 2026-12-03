@@ -264,6 +264,7 @@ function createCloudAuthManager({
   let memoryMaxObservedUtcMs = 0;
   let heartbeatTimer = null;
   let heartbeatInFlight = null;
+  let reclaimInFlight = null;
 
   function storagePaths(fileName) {
     const list = [path.join(getUserDataPath(), fileName)];
@@ -547,37 +548,84 @@ function createCloudAuthManager({
         allowOverrides: effectiveAllowOverrides,
       });
 
+      let leaseUser = null;
+      let leaseActivated = false;
+      let leasePermanent = false;
       if (leaseCheck.valid) {
         const payload = leaseCheck.payload;
         const planType = normalizePlanType(payload.planType ?? baseUser?.planType);
-        const permanent = Boolean(leaseCheck.permanent);
-        const expiresAt = permanent ? null : (typeof payload.expiresAt === "string" ? payload.expiresAt : baseUser?.expiresAt ?? null);
-        const activated = Boolean(leaseCheck.entitled);
+        leasePermanent = Boolean(leaseCheck.permanent);
+        const expiresAt = leasePermanent
+          ? null
+          : (typeof payload.expiresAt === "string" ? payload.expiresAt : baseUser?.expiresAt ?? null);
+        leaseActivated = Boolean(leaseCheck.entitled) && baseUser?.status !== "banned";
         const maxOnlineDevices = Math.max(
           1,
           Number.parseInt(String(payload.maxOnlineDevices ?? baseUser?.maxOnlineDevices ?? 1), 10) || 1,
         );
-        const user = {
+        leaseUser = {
           id: String(payload.userId || baseUser?.id || ""),
           email: String(payload.email || baseUser?.email || ""),
           planType,
-          activated,
-          permanent,
+          activated: leaseActivated,
+          permanent: leasePermanent,
           expiresAt,
           maxOnlineDevices,
           status: baseUser?.status === "banned" ? "banned" : "active",
         };
+      }
+
+      if (leaseCheck.valid && leaseActivated) {
         return {
-          activated,
-          permanent,
+          activated: true,
+          permanent: leasePermanent,
           authMode: "cloud",
           machineCode: localState.machineCode,
           hardwareComplete: localState.hardwareComplete,
           trialLimit: localState.trialLimit,
           trialUsed: localState.trialUsed,
-          trialRemaining: activated ? localState.trialLimit : localState.trialRemaining,
+          trialRemaining: localState.trialLimit,
+          loggedIn: true,
+          user: leaseUser,
+          hasLegacyLicense: legacyInfo.hasLegacyLicense,
+          legacyKeyType: legacyInfo.keyType,
+          networkVerificationRequired: false,
+        };
+      }
+
+      if (legacyInfo.hasLegacyLicense && baseUser?.status !== "banned") {
+        const user = leaseUser
+          ? { ...leaseUser, activated: false }
+          : (baseUser ? { ...baseUser, activated: false } : null);
+        return {
+          activated: true,
+          permanent: true,
+          authMode: "legacy_offline",
+          machineCode: localState.machineCode,
+          hardwareComplete: localState.hardwareComplete,
+          trialLimit: localState.trialLimit,
+          trialUsed: localState.trialUsed,
+          trialRemaining: localState.trialLimit,
           loggedIn: true,
           user,
+          hasLegacyLicense: true,
+          legacyKeyType: legacyInfo.keyType,
+          networkVerificationRequired: false,
+        };
+      }
+
+      if (leaseCheck.valid) {
+        return {
+          activated: false,
+          permanent: leasePermanent,
+          authMode: "cloud",
+          machineCode: localState.machineCode,
+          hardwareComplete: localState.hardwareComplete,
+          trialLimit: localState.trialLimit,
+          trialUsed: localState.trialUsed,
+          trialRemaining: localState.trialRemaining,
+          loggedIn: true,
+          user: leaseUser,
           hasLegacyLicense: legacyInfo.hasLegacyLicense,
           legacyKeyType: legacyInfo.keyType,
           networkVerificationRequired: false,
@@ -733,7 +781,8 @@ function createCloudAuthManager({
       lastOnlineSyncMs: Number(now()),
     });
     startHeartbeatTimer();
-    const nextState = await emitStateChanged();
+    const reclaimedState = await reclaimRemoteOfflineGrantIfCloudPermanent(user);
+    const nextState = reclaimedState || (await emitStateChanged());
     return {
       ok: true,
       kickedCount: Number(kickedCount) || 0,
@@ -852,13 +901,15 @@ function createCloudAuthManager({
       };
     }
 
+    const verifiedUser = res.data.user || session.user;
     writeSession({
       ...session,
-      user: res.data.user || session.user,
+      user: verifiedUser,
       offlineLease: res.data.offlineLease || session.offlineLease,
       lastOnlineSyncMs: Number(now()),
     });
-    const nextState = await emitStateChanged();
+    const reclaimedState = await reclaimRemoteOfflineGrantIfCloudPermanent(verifiedUser);
+    const nextState = reclaimedState || (await emitStateChanged());
     return {
       ok: true,
       redeemed: res.data.redeemed
@@ -916,19 +967,86 @@ function createCloudAuthManager({
     // ONLY consume local offline license AFTER server confirms ok: true!
     await activationManager.consumeLegacyLicense();
 
+    const verifiedUser = res.data.user || session.user;
     writeSession({
       ...session,
-      user: res.data.user || session.user,
+      user: verifiedUser,
       offlineLease: res.data.offlineLease || session.offlineLease,
       lastOnlineSyncMs: Number(now()),
     });
-    const nextState = await emitStateChanged();
+    const reclaimedState = await reclaimRemoteOfflineGrantIfCloudPermanent(verifiedUser);
+    const nextState = reclaimedState || (await emitStateChanged());
     return {
       ok: true,
       addedDays: Number(res.data.addedDays ?? 365),
       claimedLegacyCount: Number(res.data.claimedLegacyCount ?? 1),
       state: nextState,
     };
+  }
+
+  async function reclaimRemoteOfflineGrantIfCloudPermanent(verifiedUser) {
+    const normalizedUser = normalizeCloudUser(verifiedUser);
+    if (
+      !normalizedUser
+      || normalizedUser.planType !== "permanent"
+      || !normalizedUser.activated
+      || normalizedUser.status === "banned"
+    ) {
+      return null;
+    }
+    const session = readSession();
+    if (!session?.token) return null;
+
+    if (reclaimInFlight) return reclaimInFlight;
+    reclaimInFlight = (async () => {
+      const legacyInfo = await activationManager.getLegacyLicenseInfo();
+      if (!legacyInfo.hasLegacyLicense || legacyInfo.keyType !== "PDFGR2" || !legacyInfo.licenseKey) {
+        return null;
+      }
+
+      const res = await apiRequest("/api/v1/legacy/migrate", {
+        method: "POST",
+        token: session.token,
+        body: {
+          licenseKey: legacyInfo.licenseKey,
+          machineCode: legacyInfo.machineCode,
+          deviceId: legacyInfo.machineCode,
+        },
+      });
+
+      if (res.ok) {
+        await activationManager.consumeLegacyLicense();
+        const currentSession = readSession() || session;
+        writeSession({
+          ...currentSession,
+          user: res.data.user || currentSession.user,
+          offlineLease: res.data.offlineLease || currentSession.offlineLease,
+          lastOnlineSyncMs: Number(now()),
+        });
+        log("cloud-auth:remote-offline-grant-reclaimed", {
+          machineCode: legacyInfo.machineCode,
+        });
+        return await emitStateChanged();
+      }
+
+      if (res.code === "LEGACY_ALREADY_CLAIMED") {
+        await activationManager.consumeLegacyLicense();
+        log("cloud-auth:remote-offline-grant-cleaned-already-claimed", {
+          machineCode: legacyInfo.machineCode,
+        });
+        return await emitStateChanged();
+      }
+
+      if (isSessionRevocationCode(res.code)) {
+        const revoked = await handleSessionRevocation(res.code, res.error);
+        return revoked.state;
+      }
+
+      return null;
+    })().finally(() => {
+      reclaimInFlight = null;
+    });
+    return reclaimInFlight;
   }
 
   async function performHeartbeat({ force = false } = {}) {
@@ -955,14 +1073,16 @@ function createCloudAuthManager({
     });
 
     if (res.ok) {
+      const verifiedUser = res.data.user || session.user;
       writeSession({
         ...session,
-        user: res.data.user || session.user,
+        user: verifiedUser,
         sessionId: res.data.session?.id || session.sessionId,
         offlineLease: res.data.offlineLease || session.offlineLease,
         lastOnlineSyncMs: Number(now()),
       });
-      const nextState = await emitStateChanged();
+      const reclaimedState = await reclaimRemoteOfflineGrantIfCloudPermanent(verifiedUser);
+      const nextState = reclaimedState || (await emitStateChanged());
       return { ok: true, synced: true, state: nextState };
     }
 

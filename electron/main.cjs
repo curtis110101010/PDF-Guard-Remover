@@ -317,11 +317,16 @@ async function fetchMachineBlacklist(machineCode) {
 
 let blacklistRefreshPromise = null;
 let remoteOfflineGrantPromise = null;
+let startupSyncAndClaimPromise = null;
 
 async function tryAutoClaimRemoteOfflineGrant() {
   if (remoteOfflineGrantPromise) return remoteOfflineGrantPromise;
   remoteOfflineGrantPromise = (async () => {
     try {
+      const currentState = await cloudAuthManager.getState();
+      if (currentState?.loggedIn && currentState?.authMode === "cloud" && currentState?.activated && currentState?.permanent) {
+        return false;
+      }
       const legacyInfo = await activationManager.getLegacyLicenseInfo();
       if (legacyInfo.hasLegacyLicense) {
         return false;
@@ -537,12 +542,26 @@ function createWindow() {
   });
 }
 
+function runStartupSyncAndClaim() {
+  if (startupSyncAndClaimPromise) return startupSyncAndClaimPromise;
+  startupSyncAndClaimPromise = (async () => {
+    try {
+      await cloudAuthManager.startupSync();
+    } catch {
+      // Ignore startup sync errors; local cached state remains available
+    }
+    await tryAutoClaimRemoteOfflineGrant();
+  })().finally(() => {
+    startupSyncAndClaimPromise = null;
+  });
+  return startupSyncAndClaimPromise;
+}
+
 app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
   createWindow();
   void refreshMachineBlacklist();
-  void cloudAuthManager.startupSync();
-  void tryAutoClaimRemoteOfflineGrant();
+  void runStartupSyncAndClaim();
   appUpdater.cleanupOldUpdates();
 });
 
@@ -838,7 +857,16 @@ ipcMain.on("app:startup-ready", (event) => {
   revealWindow(BrowserWindow.fromWebContents(event.sender));
 });
 
-ipcMain.handle("activation:get-state", async () => getActivationStateWithBlacklist());
+ipcMain.handle("activation:get-state", async () => {
+  const pending = startupSyncAndClaimPromise || remoteOfflineGrantPromise;
+  if (pending) {
+    await Promise.race([
+      pending.catch(() => false),
+      new Promise((resolve) => setTimeout(resolve, 2500)),
+    ]);
+  }
+  return getActivationStateWithBlacklist();
+});
 
 ipcMain.handle("activation:activate", async (_event, licenseKey) => {
   const response = await activationManager.activate(licenseKey);
@@ -897,8 +925,11 @@ ipcMain.handle("auth:migrate-legacy", async () => {
 });
 
 ipcMain.handle("auth:refresh-state", async () => {
-  await tryAutoClaimRemoteOfflineGrant();
   const state = await cloudAuthManager.refreshState();
+  const claimed = await tryAutoClaimRemoteOfflineGrant();
+  if (claimed) {
+    return getActivationStateWithBlacklist();
+  }
   return enrichStateWithBlacklist(state);
 });
 

@@ -881,8 +881,13 @@ function createActivationManager({
       writeWindowsRegistryValue("ActivatedAt", activatedAt);
       writeWindowsRegistryValue("MachineCode", currentIdentity.machineCode);
     }
+    const nextState = await getState();
+    if (!nextState.activated) {
+      log("activation:persist-failed", { machineCode: currentIdentity.machineCode });
+      return { ok: false, error: "本地激活凭据写入失败，请检查系统目录权限后重试", state: nextState };
+    }
     log("activation:success", { machineCode: currentIdentity.machineCode });
-    return { ok: true, state: await getState() };
+    return { ok: true, state: nextState };
   }
 
   async function recordExports(count) {

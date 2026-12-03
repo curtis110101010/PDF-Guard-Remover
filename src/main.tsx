@@ -1028,7 +1028,11 @@ function App() {
   }, []);
   useEffect(() => {
     if (!startupVisible && activationState !== null) {
-      if (!activationState.activated && !activationState.blacklisted) {
+      if (activationState.activated) {
+        setTrialGuideOpened(false);
+        return;
+      }
+      if (!activationState.blacklisted) {
         if (!startupGuideShownRef.current) {
           startupGuideShownRef.current = true;
           setTrialGuideOpened(true);
@@ -4038,21 +4042,6 @@ function App() {
                 </Text>
               </Alert>
             )}
-
-          {updateInfo?.packageInfo && (
-            <Paper withBorder p="xs" radius="md">
-              <Group justify="space-between" align="center" gap="xs">
-                <Text size="xs" fw={500} style={{ wordBreak: "break-all" }}>
-                  安装包：{updateInfo.packageInfo.filename}
-                </Text>
-                {updateInfo.packageInfo.size > 0 && (
-                  <Text size="xs" c="dimmed" style={{ fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" }}>
-                    {formatMegabytes(updateInfo.packageInfo.size)}
-                  </Text>
-                )}
-              </Group>
-            </Paper>
-          )}
 
           {updateInfo?.announcementContent?.trim() ? (
             <Text size="sm" style={{ whiteSpace: "pre-line", lineHeight: 1.7 }}>
