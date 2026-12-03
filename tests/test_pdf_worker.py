@@ -657,6 +657,108 @@ Q
         finally:
             prev_del_img.close()
 
+    def test_unlock_preserves_nested_bt_graphics_state_content_stream(self):
+        import io
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import (
+            ArrayObject,
+            DecodedStreamObject,
+            DictionaryObject,
+            NameObject,
+            NumberObject,
+            TextStringObject,
+        )
+
+        input_pdf = os.path.join(self.temp_dir.name, "nested_bt_unlock.pdf")
+        doc = fitz.open()
+        page = doc.new_page(width=400, height=500)
+        page.insert_text((40, 60), "Main Content", fontsize=14, color=(0, 0, 0))
+        buf = io.BytesIO(doc.tobytes())
+        doc.close()
+
+        reader = PdfReader(buf)
+        writer = PdfWriter()
+        writer.clone_document_from_reader(reader)
+        p0 = writer.pages[0]
+
+        font_dict = DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        })
+        font_ref = writer._add_object(font_dict)
+        if "/Resources" not in p0:
+            p0[NameObject("/Resources")] = DictionaryObject()
+        p0["/Resources"][NameObject("/Font")] = DictionaryObject({NameObject("/F_WM"): font_ref})
+
+        # 模拟社保/政务平台 PDF 中常见的非规范内容流：一对 BT...ET 包裹多个 q...cm...Tj...Q
+        nested_stream = DecodedStreamObject()
+        nested_stream.set_data(
+            b"q\n0.5 0.5 0.5 rg\nBT\n/F_WM 16 Tf\n"
+            b"q 1 0 0 1 40 120 cm 0 0 Td (WM_TILE_1)Tj Q\n"
+            b"q 1 0 0 1 40 260 cm 0 0 Td (WM_TILE_2)Tj Q\n"
+            b"q 1 0 0 1 40 400 cm 0 0 Td (WM_TILE_3)Tj Q\n"
+            b"ET\nQ\n"
+        )
+        nested_ref = writer._add_object(nested_stream)
+        existing_contents = p0["/Contents"]
+        if isinstance(existing_contents, ArrayObject):
+            existing_contents.append(nested_ref)
+        else:
+            p0[NameObject("/Contents")] = ArrayObject([existing_contents, nested_ref])
+
+        sig_val_ref = writer._add_object(DictionaryObject({NameObject("/Type"): NameObject("/Sig")}))
+        sig_widget = DictionaryObject({
+            NameObject("/Type"): NameObject("/Annot"),
+            NameObject("/Subtype"): NameObject("/Widget"),
+            NameObject("/FT"): NameObject("/Sig"),
+            NameObject("/T"): TextStringObject("Sig1"),
+            NameObject("/Rect"): ArrayObject([NumberObject(0), NumberObject(0), NumberObject(0), NumberObject(0)]),
+            NameObject("/V"): sig_val_ref,
+        })
+        sig_ref = writer._add_object(sig_widget)
+        p0[NameObject("/Annots")] = ArrayObject([sig_ref])
+        writer._root_object[NameObject("/AcroForm")] = writer._add_object(DictionaryObject({
+            NameObject("/SigFlags"): NumberObject(3),
+            NameObject("/Fields"): ArrayObject([sig_ref]),
+        }))
+        raw_pdf = os.path.join(self.temp_dir.name, "nested_bt_raw.pdf")
+        with open(raw_pdf, "wb") as f:
+            writer.write(f)
+        enc_doc = fitz.open(raw_pdf)
+        enc_doc.save(
+            input_pdf,
+            encryption=fitz.PDF_ENCRYPT_AES_256,
+            owner_pw="owner_pass",
+            permissions=fitz.PDF_PERM_PRINT,
+            garbage=0,
+            clean=False,
+        )
+        enc_doc.close()
+
+        output_pdf = os.path.join(self.temp_dir.name, "nested_bt_unlocked.pdf")
+        res = worker.remove_edit_lock_job(
+            input_pdf,
+            output_pdf,
+            "",
+            {"convertScreenAnnotations": False, "deleteAllSignatures": False},
+        )
+        self.assertTrue(res["ok"])
+
+        doc_in = fitz.open(input_pdf)
+        doc_out = fitz.open(output_pdf)
+        try:
+            self.assertFalse(worker.inspect_pdf_edit_lock(doc_out, input_path=output_pdf)["hasLock"])
+            out_text = doc_out[0].get_text()
+            for token in ("Main Content", "WM_TILE_1", "WM_TILE_2", "WM_TILE_3"):
+                self.assertIn(token, out_text)
+            pix_in = np.frombuffer(doc_in[0].get_pixmap(dpi=120, alpha=False).samples, dtype=np.uint8)
+            pix_out = np.frombuffer(doc_out[0].get_pixmap(dpi=120, alpha=False).samples, dtype=np.uint8)
+            self.assertEqual(int(np.sum(np.abs(pix_in.astype(int) - pix_out.astype(int)) > 10)), 0)
+        finally:
+            doc_in.close()
+            doc_out.close()
+
     def test_delete_all_signatures_sm2_parent_kid_and_pipeline(self):
         import io
         from pypdf import PdfReader, PdfWriter

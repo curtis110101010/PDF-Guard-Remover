@@ -621,12 +621,14 @@ def remove_edit_lock(
             raise RuntimeError("PDF 已加密，打开密码不正确或未提供")
         if convert_screens:
             converted_screens = convert_screen_annotations_to_images(document)
+        # 仅解锁必须保持页面内容流原样无损：clean=True 或 garbage>=1 会触发 MuPDF 重洗页面内容流，
+        # 导致将非规范嵌套（如 BT...ET 内嵌 q...cm...Q 平铺绘制）的后续文本/水印指令剥离到 BT 外而丢失。
         document.save(
             output_path,
             encryption=fitz.PDF_ENCRYPT_NONE,
-            garbage=4,
+            garbage=0,
             deflate=True,
-            clean=True,
+            clean=False,
         )
     except Exception:
         repaired_path = None
@@ -651,9 +653,9 @@ def remove_edit_lock(
                 repaired.save(
                     repaired_path,
                     encryption=fitz.PDF_ENCRYPT_NONE,
-                    garbage=4,
+                    garbage=0,
                     deflate=True,
-                    clean=True,
+                    clean=False,
                 )
             finally:
                 repaired.close()
